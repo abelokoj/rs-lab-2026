@@ -402,4 +402,26 @@ startxref\n0\n%%EOF\n";
             .expect("display list");
         assert!(!list.is_empty());
     }
+
+    #[test]
+    fn comb_field_with_huge_max_len_caps_cells_without_oom() {
+        // Comb flag is bit 25 (1 << 24 = 16_777_216).
+        let raw = b"%PDF-1.7\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /NeedAppearances true >> >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [4 0 R] >> endobj\n\
+4 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /Ff 16777216 /MaxLen 2147483647 /T (pin) /V (1234) /DA (/Helv 10 Tf 0 g) /MK << /BC [0 0 0] >> /BS << /W 1 /S /S >> /Rect [10 10 190 35] /F 4 >> endobj\n\
+startxref\n0\n%%EOF\n";
+        let file = File::open(Arc::from(&raw[..]), &OpenOptions::default()).expect("opens");
+        let options = LoaderOptions {
+            fonts: Arc::new(rupdf_font::FontLibrary::new()),
+            ..LoaderOptions::default()
+        };
+        let doc = PdfDocument::new(file, options.clone())
+            .with_appearance_builder(Arc::new(InteractiveAppearances::new(options)));
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("renders huge MaxLen comb widget within bounds");
+        assert!(!list.is_empty());
+    }
 }

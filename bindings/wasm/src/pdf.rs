@@ -8,6 +8,7 @@ use rupdf::{
     validate_pdf,
 };
 use rupdf_core::{CancelToken, Matrix, Rect};
+use rupdf_font::FontLibrary;
 use rupdf_pdf::content::{Recolorer, Sanitizer, TargetColors, TextOutliner, rewrite_pages};
 use rupdf_pdf::interactive::{
     Annotation, AnnotationEdit, AnnotationFlags, AnnotationKind, Appearances, Border, Color,
@@ -1402,6 +1403,7 @@ impl Story {
     #[must_use]
     pub fn new(html: &str, user_css: Option<String>, em: f32) -> Self {
         let mut opts = ReflowOpenOptions::default();
+        opts.fonts = Arc::new(FontLibrary::new().with_system_fonts());
         if em.is_finite() && em > 0.0 {
             opts.layout.font_size = em;
         }

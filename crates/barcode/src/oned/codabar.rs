@@ -123,16 +123,17 @@ fn decode_char(runs: &[Run]) -> Option<(char, f32)> {
     if min_b == 0 || min_s == 0 {
         return None;
     }
-    // Separate narrow and wide bars/spaces using their own midpoint thresholds.
-    let bar_thresh = if max_b * 2 >= min_b * 3 {
-        (min_b + max_b) as f32 * 0.5
-    } else {
-        (max_b as f32) * 1.5
-    };
-    let space_thresh = if max_s * 2 >= min_s * 3 {
+    // Every Codabar character has at least one narrow bar and at least one wide bar.
+    if max_b * 2 < min_b * 3 {
+        return None;
+    }
+    let bar_thresh = (min_b + max_b) as f32 * 0.5;
+    // Spaces may have 0, 1, or 2 wide elements (e.g., ':', '/', '.', '+' have 0 wide spaces).
+    // Only treat `max_s` as wide when it exceeds the narrow/wide bar midpoint `bar_thresh`.
+    let space_thresh = if max_s * 2 >= min_s * 3 && (max_s as f32) > bar_thresh {
         (min_s + max_s) as f32 * 0.5
     } else {
-        (max_s as f32) * 1.5
+        (max_s as f32) + 1.0
     };
     // Sanity check wide:narrow ratio bounded in [1.4, 4.5].
     if max_b as f32 > min_b as f32 * 4.5 || max_s as f32 > min_s as f32 * 4.5 {
@@ -216,4 +217,58 @@ pub(crate) fn decode_row(runs: &[Run]) -> Option<RowDecode> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_bc3_codabar_reference_modules_and_zero_wide_space_jitter() {
+        // 'A' = 0x1A (0011010 = N N W W N W N -> [1,1,2,2,1,2,1] = 1011001001)
+        let sym = encode("A40156B", &EncodeOptions::default()).expect("encode Codabar");
+        assert_eq!(&sym.modules()[..10], &[1, 0, 1, 1, 0, 0, 1, 0, 0, 1]);
+
+        // ':' (0x45 = W N N N W N W) has 3 wide bars [5, 2, 5, 5] and 3 narrow spaces.
+        // With 1-pixel quantization jitter [2, 2, 3], all 3 spaces must still classify as narrow.
+        let runs = [
+            Run {
+                start: 0,
+                len: 5,
+                dark: true,
+            },
+            Run {
+                start: 5,
+                len: 2,
+                dark: false,
+            },
+            Run {
+                start: 7,
+                len: 2,
+                dark: true,
+            },
+            Run {
+                start: 9,
+                len: 2,
+                dark: false,
+            },
+            Run {
+                start: 11,
+                len: 5,
+                dark: true,
+            },
+            Run {
+                start: 16,
+                len: 3,
+                dark: false,
+            },
+            Run {
+                start: 19,
+                len: 5,
+                dark: true,
+            },
+        ];
+        let (ch, _) = decode_char(&runs).expect("':' with 1px narrow-space jitter must decode");
+        assert_eq!(ch, ':');
+    }
 }

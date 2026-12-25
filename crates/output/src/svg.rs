@@ -1454,6 +1454,43 @@ mod tests {
     }
 
     #[test]
+    fn path_mode_stroked_text_scales_stroke_width_and_dashes_to_glyph_space() {
+        let font = squares("Squares", 1000.0, " A");
+        let mut builder = DisplayList::builder(Rect::new(0.0, 0.0, 100.0, 50.0));
+        let style = Arc::new(StrokeStyle {
+            width: 0.6,
+            dashes: vec![2.4, 1.2].into(),
+            dash_phase: 0.6,
+            ..StrokeStyle::default()
+        });
+        let text = Arc::new(Text {
+            spans: vec![text_span(&font, "A")],
+        });
+        builder.push(Event::StrokeText {
+            text: Arc::clone(&text),
+            style: Arc::clone(&style),
+            transform: Matrix::IDENTITY,
+            paint: Paint::rgb(0.1, 0.2, 0.3),
+        });
+        builder.push(Event::ClipStrokeText {
+            text,
+            style,
+            transform: Matrix::IDENTITY,
+        });
+        builder.push(Event::PopClip);
+        let page = builder.finish();
+
+        let svg = render_svg("text=path", &[(&page, PageExtras::default())]);
+        assert!(Document::parse(svg.as_bytes()).is_ok(), "{svg}");
+        // 12pt glyph matrix scales 1-em glyph outlines by 12, so a 0.6pt text-space stroke
+        // must be emitted as 0.6 / 12 = 0.05 in glyph space (both for StrokeText and ClipStrokeText).
+        assert_eq!(svg.matches("stroke-width=\"0.05\"").count(), 2, "{svg}");
+        assert!(!svg.contains("stroke-width=\"0.6\""), "{svg}");
+        assert!(svg.contains("stroke-dasharray=\"0.2 0.1\""), "{svg}");
+        assert!(svg.contains("stroke-dashoffset=\"0.05\""), "{svg}");
+    }
+
+    #[test]
     fn gradients_meshes_images_patterns_masks_groups_layers_and_links_work() {
         let mut builder = DisplayList::builder(Rect::new(0.0, 0.0, 200.0, 120.0));
         let image = two_pixels(false, None);

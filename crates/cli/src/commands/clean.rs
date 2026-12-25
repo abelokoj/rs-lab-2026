@@ -1,4 +1,4 @@
-//! `rupdf clean` — repair, rewrite, garbage-collect, compress/decompress, sanitize, linearize,
+//! `rupdf clean` -- repair, rewrite, garbage-collect, compress/decompress, sanitize, linearize,
 //! encrypt/decrypt, and subset pages of a PDF file.
 
 use std::fs;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rupdf_core::CancelToken;
 use rupdf_pdf::content::{Sanitizer, rewrite_pages};
 use rupdf_pdf::protect::{ResubsetOptions, resubset_fonts};
-use rupdf_pdf::resource::{Loader, LoaderOptions};
+use rupdf_pdf::resource::Loader;
 use rupdf_pdf::syntax::write::{
     Compression, EncryptionChange, Garbage, StreamMode, WriteMode, WriteOptions, save,
 };
@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::RunIo;
+use crate::output_fmt::{RunIo, build_loader_options};
 use crate::pages::parse_page_ranges;
 
 const CLEAN_SHORT: &str = "p:gzfidacslSDE:O:u:o:P:It";
@@ -32,6 +32,8 @@ const CLEAN_LONG: &[LongFlag] = &[
     LongFlag::switch("brotli"),
     LongFlag::value("user-password"),
     LongFlag::value("owner-password"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
 ];
 
 /// Runs the `clean` command.
@@ -91,7 +93,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     // Optional content-stream cleaning / sanitization (-c or -s).
     if parsed.has('c') || parsed.has('s') {
-        let loader = Loader::new(file.clone(), LoaderOptions::default());
+        let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
         let all_pages: Vec<usize> = (0..file.page_count()).collect();
         let mut edit = Edit::new(&file);
         let mut sanitizer = Sanitizer::new();
@@ -101,7 +103,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     // Optional font resubsetting (--subset-fonts).
     if parsed.has_long("subset-fonts") {
-        let loader = Loader::new(file.clone(), LoaderOptions::default());
+        let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
         let (resub, _) = resubset_fonts(&file, &loader, &ResubsetOptions::default(), &cancel)?;
         file = resub;
     }

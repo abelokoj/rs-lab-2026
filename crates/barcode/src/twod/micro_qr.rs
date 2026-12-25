@@ -3,12 +3,14 @@
 use rupdf_core::Quad;
 
 use crate::gf::Gf2m;
-use crate::image::{BitMatrix, PerspectiveTransform};
+use crate::image::{
+    BitMatrix, PerspectiveTransform, orientation_from_top_edge, trace_isolated_ring_quad,
+};
 use crate::rs::{gf256_decode, gf256_encode};
 use crate::twod::qr::{ALNUM_TABLE, find_qr_finders, push_bits, quad_from_homography};
 use crate::{
     BarcodeError, BarcodeFormat, BarcodeSymbol, DecodeOptions, DecodedBarcode, EccLevel,
-    EncodeOptions, SymbolGeometry, SymbolOrientation,
+    EncodeOptions, RotationMode, SymbolGeometry, SymbolOrientation,
 };
 
 /// Micro QR format information XOR mask (`100010001000101`).
@@ -159,26 +161,40 @@ fn count_bits_len(version: u8, mode: u8) -> Option<usize> {
         (3, 0) => Some(5),
         (3, 1) => Some(4),
         (3, 2) => Some(4),
+        (3, 3) => Some(3),
         (4, 0) => Some(6),
         (4, 1) => Some(5),
         (4, 2) => Some(5),
+        (4, 3) => Some(4),
         _ => None,
     }
 }
 
-fn encode_micro_bits(payload: &[u8], version: u8) -> Option<Vec<u8>> {
+fn encode_micro_bits(payload: &[u8], version: u8, eci: Option<u32>) -> Option<Vec<u8>> {
     let is_num = !payload.is_empty() && payload.iter().all(u8::is_ascii_digit);
     let is_alnum =
         !payload.is_empty() && !is_num && payload.iter().all(|b| ALNUM_TABLE.contains(b));
-    let mode: u8 = if is_num {
-        0
-    } else if is_alnum {
-        1
+    let kanji_codes = if !is_num
+        && !is_alnum
+        && version >= 3
+        && (eci == Some(20) || std::str::from_utf8(payload).is_err())
+    {
+        crate::eci::try_encode_kanji_stream(payload)
     } else {
-        2
+        None
+    };
+
+    let (mode, item_count): (u8, usize) = if is_num {
+        (0, payload.len())
+    } else if is_alnum {
+        (1, payload.len())
+    } else if let Some(ref codes) = kanji_codes {
+        (3, codes.len())
+    } else {
+        (2, payload.len())
     };
     let cbits = count_bits_len(version, mode)?;
-    if payload.len() >= (1_usize << cbits) {
+    if item_count >= (1_usize << cbits) {
         return None;
     }
 
@@ -187,7 +203,7 @@ fn encode_micro_bits(payload: &[u8], version: u8) -> Option<Vec<u8>> {
     if mbits > 0 {
         push_bits(&mut bits, u32::from(mode), mbits);
     }
-    push_bits(&mut bits, payload.len() as u32, cbits);
+    push_bits(&mut bits, item_count as u32, cbits);
 
     match mode {
         0 => {
@@ -212,6 +228,13 @@ fn encode_micro_bits(payload: &[u8], version: u8) -> Option<Vec<u8>> {
                     push_bits(&mut bits, v0 * 45 + v1, 11);
                 } else {
                     push_bits(&mut bits, v0, 6);
+                }
+            }
+        }
+        3 => {
+            if let Some(codes) = kanji_codes {
+                for code in codes {
+                    push_bits(&mut bits, u32::from(code), 13);
                 }
             }
         }
@@ -338,7 +361,7 @@ pub(crate) fn encode(
         {
             continue;
         }
-        if let Some(bits) = encode_micro_bits(payload, spec.version)
+        if let Some(bits) = encode_micro_bits(payload, spec.version, options.eci)
             && bits.len() <= spec.data_bits
         {
             chosen = Some((spec, bits));
@@ -348,7 +371,7 @@ pub(crate) fn encode(
     // Fallback ignoring ECC filter if requested ECC doesn't exist for smaller/fitting version.
     if chosen.is_none() && want_ecc.is_some() {
         for spec in SPECS {
-            if let Some(bits) = encode_micro_bits(payload, spec.version)
+            if let Some(bits) = encode_micro_bits(payload, spec.version, options.eci)
                 && bits.len() <= spec.data_bits
             {
                 chosen = Some((spec, bits));
@@ -395,22 +418,24 @@ pub(crate) fn encode(
         pi += 1;
     }
     if spec.has_half_cw {
+        // ISO/IEC 18004 Clause 7.5.2: M1 and M3 final 4-bit data codeword has 4 zero bits
+        // appended in the lower nibble (`half << 4`) for GF(256) Reed-Solomon calculation.
         let mut half = 0_u8;
         for i in 0..4 {
             let b = bits.get(p + i).copied().unwrap_or(0);
             half = (half << 1) | b;
         }
-        data_cw.push(half);
+        data_cw.push(half << 4);
     }
 
     let field = Gf2m::qr_256();
     let ec_cw = gf256_encode(&field, &data_cw, spec.ec_codewords);
 
-    // Flatten into exact symbol bit stream (last data codeword is 4 bits for M1/M3).
+    // Flatten into exact symbol bit stream (last data codeword is upper 4 bits for M1/M3).
     let mut sym_bits = Vec::with_capacity(spec.data_bits + spec.ec_codewords * 8);
     for (idx, &cw) in data_cw.iter().enumerate() {
         if spec.has_half_cw && idx == data_cw.len() - 1 {
-            push_bits(&mut sym_bits, u32::from(cw & 0x0F), 4);
+            push_bits(&mut sym_bits, u32::from(cw >> 4), 4);
         } else {
             push_bits(&mut sym_bits, u32::from(cw), 8);
         }
@@ -448,7 +473,7 @@ pub(crate) fn encode(
     )
 }
 
-fn decode_micro_bitstream(bits: &[u8], version: u8) -> Option<Vec<u8>> {
+fn decode_micro_bitstream(bits: &[u8], version: u8) -> Option<(Vec<u8>, String)> {
     let mut pos = 0_usize;
     let read = |pos: &mut usize, count: usize| -> Option<u32> {
         if *pos + count > bits.len() {
@@ -463,14 +488,24 @@ fn decode_micro_bitstream(bits: &[u8], version: u8) -> Option<Vec<u8>> {
     };
     let mbits = mode_bits_len(version);
     let term_len = usize::from(version) * 2 + 1;
-    let mut out = Vec::new();
-    while pos < bits.len() {
-        // Check for all-zero terminator or remaining padding.
-        if pos + mbits + 3 > bits.len() {
-            break;
+    let mut raw_out = Vec::new();
+    let mut byte_seg = Vec::new();
+    let mut text_out = String::new();
+    let flush_bytes = |seg: &mut Vec<u8>, raw: &mut Vec<u8>, txt: &mut String| {
+        if !seg.is_empty() {
+            txt.push_str(&crate::eci::decode_bytes(seg, None));
+            raw.extend_from_slice(seg);
+            seg.clear();
         }
-        let rem_check = term_len.min(bits.len() - pos);
-        if rem_check >= 3 && bits[pos..pos + rem_check].iter().all(|&b| b == 0) {
+    };
+
+    while pos < bits.len() {
+        let remaining = bits.len() - pos;
+        if remaining >= term_len {
+            if bits[pos..pos + term_len].iter().all(|&b| b == 0) {
+                break;
+            }
+        } else if bits[pos..].iter().all(|&b| b == 0) || remaining < mbits + 3 {
             break;
         }
         let mode = if mbits == 0 {
@@ -491,9 +526,9 @@ fn decode_micro_bitstream(bits: &[u8], version: u8) -> Option<Vec<u8>> {
                     if v >= 1000 {
                         return None;
                     }
-                    out.push(b'0' + (v / 100) as u8);
-                    out.push(b'0' + ((v / 10) % 10) as u8);
-                    out.push(b'0' + (v % 10) as u8);
+                    byte_seg.push(b'0' + (v / 100) as u8);
+                    byte_seg.push(b'0' + ((v / 10) % 10) as u8);
+                    byte_seg.push(b'0' + (v % 10) as u8);
                     rem -= 3;
                 }
                 if rem == 2 {
@@ -501,38 +536,55 @@ fn decode_micro_bitstream(bits: &[u8], version: u8) -> Option<Vec<u8>> {
                     if v >= 100 {
                         return None;
                     }
-                    out.push(b'0' + (v / 10) as u8);
-                    out.push(b'0' + (v % 10) as u8);
+                    byte_seg.push(b'0' + (v / 10) as u8);
+                    byte_seg.push(b'0' + (v % 10) as u8);
                 } else if rem == 1 {
                     let v = read(&mut pos, 4)?;
                     if v >= 10 {
                         return None;
                     }
-                    out.push(b'0' + v as u8);
+                    byte_seg.push(b'0' + v as u8);
                 }
             }
             1 => {
                 let mut rem = count;
                 while rem >= 2 {
                     let v = read(&mut pos, 11)? as usize;
-                    out.push(*ALNUM_TABLE.get(v / 45)?);
-                    out.push(*ALNUM_TABLE.get(v % 45)?);
+                    byte_seg.push(*ALNUM_TABLE.get(v / 45)?);
+                    byte_seg.push(*ALNUM_TABLE.get(v % 45)?);
                     rem -= 2;
                 }
                 if rem == 1 {
                     let v = read(&mut pos, 6)? as usize;
-                    out.push(*ALNUM_TABLE.get(v)?);
+                    byte_seg.push(*ALNUM_TABLE.get(v)?);
                 }
             }
             2 => {
                 for _ in 0..count {
-                    out.push(read(&mut pos, 8)? as u8);
+                    byte_seg.push(read(&mut pos, 8)? as u8);
                 }
+            }
+            3 => {
+                // Micro QR Kanji mode (M3 mode 11, M4 mode 011): 13-bit Shift-JIS characters.
+                flush_bytes(&mut byte_seg, &mut raw_out, &mut text_out);
+                let mut sjis_bytes = Vec::with_capacity(count * 2);
+                for _ in 0..count {
+                    let code13 = read(&mut pos, 13)? as u16;
+                    let pair = crate::eci::decode_kanji_13bit(code13)?;
+                    sjis_bytes.extend_from_slice(&pair);
+                }
+                text_out.push_str(&crate::eci::decode_shift_jis(&sjis_bytes));
+                raw_out.extend_from_slice(&sjis_bytes);
             }
             _ => return None,
         }
     }
-    if out.is_empty() { None } else { Some(out) }
+    flush_bytes(&mut byte_seg, &mut raw_out, &mut text_out);
+    if raw_out.is_empty() {
+        None
+    } else {
+        Some((raw_out, text_out))
+    }
 }
 
 /// Decodes a sampled Micro QR grid of size 11, 13, 15, or 17.
@@ -597,7 +649,7 @@ fn decode_micro_grid(
         for i in 0..4 {
             h = (h << 1) | sym_bits[p + i];
         }
-        codewords.push(h);
+        codewords.push(h << 4);
         p += 4;
     }
     for _ in 0..spec.ec_codewords {
@@ -611,17 +663,23 @@ fn decode_micro_grid(
 
     let field = Gf2m::qr_256();
     let errors_corrected = gf256_decode(&field, &mut codewords, spec.ec_codewords).ok()?;
+    // ISO/IEC 18004 Table 7: M1 has 2 error-detection codewords and 0 error-correction capacity.
+    if spec.version == 1 && errors_corrected > 0 {
+        return None;
+    }
+    if spec.has_half_cw && (codewords[spec.data_codewords - 1] & 0x0F) != 0 {
+        return None;
+    }
     // Reconstruct corrected data bits.
     let mut data_bits = Vec::with_capacity(spec.data_bits);
     for (idx, &cw) in codewords[..spec.data_codewords].iter().enumerate() {
         if spec.has_half_cw && idx == spec.data_codewords - 1 {
-            push_bits(&mut data_bits, u32::from(cw & 0x0F), 4);
+            push_bits(&mut data_bits, u32::from(cw >> 4), 4);
         } else {
             push_bits(&mut data_bits, u32::from(cw), 8);
         }
     }
-    let raw_bytes = decode_micro_bitstream(&data_bits, spec.version)?;
-    let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let (raw_bytes, text) = decode_micro_bitstream(&data_bits, spec.version)?;
     Some(DecodedBarcode {
         format: BarcodeFormat::MicroQrCode,
         text,
@@ -652,6 +710,7 @@ pub(crate) fn detect_and_decode(
         // Top-left finder center is at module (3.5, 3.5); symbol spans (0..size, 0..size).
         let x0 = f.x - 3.5 * u;
         let y0 = f.y - 3.5 * u;
+        let mut matched = false;
         for &size in &[11_u32, 13, 15, 17] {
             let s_f = f64::from(size);
             let x1 = x0 + s_f * u;
@@ -677,7 +736,46 @@ pub(crate) fn detect_and_decode(
             };
             if let Some(decoded) = decode_micro_grid(&grid, quad, SymbolOrientation::Deg0) {
                 results.push(decoded);
+                matched = true;
                 break;
+            }
+        }
+        // Perspective / non-cardinal skew fallback using the isolated 7x7 finder outer ring.
+        if !matched
+            && options.rotation == RotationMode::Auto
+            && let Some(seed) = find_finder_outer_ring_seed(matrix, f.x, f.y)
+        {
+            let max_r = ((u * 8.0).ceil() as i32).max(12);
+            let max_px = ((max_r as usize) * (max_r as usize)).min(32_768);
+            if let Some(finder_quad) =
+                trace_isolated_ring_quad(matrix, seed.0, seed.1, f.x, f.y, max_r, max_px)
+            {
+                'skew: for rot_idx in 0..4_usize {
+                    let c0 = finder_quad[rot_idx];
+                    let c1 = finder_quad[(rot_idx + 1) % 4];
+                    let c2 = finder_quad[(rot_idx + 2) % 4];
+                    let c3 = finder_quad[(rot_idx + 3) % 4];
+                    let Some(h) = PerspectiveTransform::quad_to_quad(
+                        [(0.0, 0.0), (7.0, 0.0), (7.0, 7.0), (0.0, 7.0)],
+                        [c0, c1, c2, c3],
+                    ) else {
+                        continue;
+                    };
+                    let ori = orientation_from_top_edge(c0, c1);
+                    for &size in &[11_u32, 13, 15, 17] {
+                        let Some(grid) = matrix.sample_grid(size, size, &h) else {
+                            continue;
+                        };
+                        let s_f = f64::from(size);
+                        let Some(quad) = quad_from_homography(&h, s_f, s_f) else {
+                            continue;
+                        };
+                        if let Some(decoded) = decode_micro_grid(&grid, quad, ori) {
+                            results.push(decoded);
+                            break 'skew;
+                        }
+                    }
+                }
             }
         }
         if results.len() >= options.max_results {
@@ -685,4 +783,118 @@ pub(crate) fn detect_and_decode(
         }
     }
     Ok(results)
+}
+
+/// Walks right from a 7x7 QR/MicroQR finder center `(cx, cy)` across the 3x3 center dot and
+/// 5x5 light ring to return a seed dark pixel on the 7x7 outer ring.
+fn find_finder_outer_ring_seed(matrix: &BitMatrix, cx: f64, cy: f64) -> Option<(i32, i32)> {
+    let y = cy.round() as i32;
+    let mut x = cx.round() as i32;
+    let w = matrix.width as i32;
+    if !matrix.get_i32(x, y) {
+        return None;
+    }
+    while x < w && matrix.get_i32(x, y) {
+        x += 1;
+    }
+    while x < w && !matrix.get_i32(x, y) {
+        x += 1;
+    }
+    (x < w && matrix.get_i32(x, y)).then_some((x, y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::rotate_pixmap_for_test;
+    use crate::{decode_pixmap, encode_bytes};
+
+    #[test]
+    fn iso_18004_micro_qr_m2l_01234567_and_m1_m3_half_codeword_vectors() {
+        // 1. Published ISO/IEC 18004 Micro QR M2-L worked example for "01234567":
+        //    5 data codewords must be [0x40, 0x18, 0xAC, 0xC3, 0x00].
+        let mut bits = encode_micro_bits(b"01234567", 2, None).expect("M2 numeric bits");
+        assert_eq!(bits.len(), 32); // 1(mode) + 4(count=8) + 10 + 10 + 7 = 32 bits
+        let term = (40 - bits.len()).min(5);
+        bits.resize(bits.len() + term, 0);
+        while bits.len() < 40 {
+            bits.push(0);
+        }
+        let mut data_cw = Vec::new();
+        for chunk in bits.as_chunks::<8>().0 {
+            let mut b = 0_u8;
+            for &bit in chunk {
+                b = (b << 1) | bit;
+            }
+            data_cw.push(b);
+        }
+        assert_eq!(data_cw, vec![0x40, 0x18, 0xAC, 0xC3, 0x00]);
+
+        // 2. ISO/IEC 18004 Clause 7.5.2 M1 4-bit final data codeword upper-nibble RS alignment:
+        //    "12345" in M1 uses 3(count=5) + 10("123") + 7("45") = 20 bits (non-zero final 4 bits!).
+        //    3(101) || 123(0001111011) || 45(0101101) = 10100011 11011010 1101 -> [0xA3, 0xDA, 0xD0].
+        let m1_bits = encode_micro_bits(b"12345", 1, None).expect("M1 12345");
+        assert_eq!(m1_bits.len(), 20);
+        let expected_m1_ec = gf256_encode(&Gf2m::qr_256(), &[0xA3, 0xDA, 0xD0], 2);
+        let wrong_low_nibble_ec = gf256_encode(&Gf2m::qr_256(), &[0xA3, 0xDA, 0x0D], 2);
+        assert_ne!(expected_m1_ec, wrong_low_nibble_ec);
+
+        let m1_sym = crate::encode(
+            BarcodeFormat::MicroQrCode,
+            "12345",
+            &EncodeOptions::default(),
+        )
+        .expect("encode M1 12345");
+        assert_eq!(m1_sym.version(), Some("M1"));
+        let m1_dec = decode_pixmap(&m1_sym.to_pixmap(5).expect("pm"), &DecodeOptions::default())
+            .expect("decode M1 12345");
+        assert_eq!(m1_dec[0].text, "12345");
+
+        // Build an external M1 symbol directly from [0xA3, 0xDA, 0xD0] + expected_m1_ec and decode it.
+        let mut sym_bits = Vec::new();
+        push_bits(&mut sym_bits, 0xA3, 8);
+        push_bits(&mut sym_bits, 0xDA, 8);
+        push_bits(&mut sym_bits, 0x0D, 4); // 4-bit codeword 1101 on grid
+        for &e in &expected_m1_ec {
+            push_bits(&mut sym_bits, u32::from(e), 8);
+        }
+        let (base, is_func) = build_micro_function_grid(11);
+        let mut ext_grid = place_micro_bits(&base, &is_func, &sym_bits, 0);
+        write_micro_format(&mut ext_grid, 0, 0);
+        let ext_dec = decode_micro_grid(&ext_grid, Quad::default(), SymbolOrientation::Deg0)
+            .expect("external ISO M1 grid must decode");
+        assert_eq!(ext_dec.text, "12345");
+    }
+
+    #[test]
+    fn bar11_bar15_micro_qr_kanji_and_tilted_detection() {
+        // BAR-11: Micro QR Kanji mode (Shift-JIS '点茗' = [0x93, 0x5F, 0xE4, 0xAA]).
+        let sym = encode_bytes(
+            BarcodeFormat::MicroQrCode,
+            &[0x93, 0x5F, 0xE4, 0xAA],
+            &EncodeOptions::default(),
+        )
+        .expect("encode Micro QR Kanji");
+        assert_eq!(sym.version(), Some("M3"));
+        let found = decode_pixmap(&sym.to_pixmap(5).expect("pm"), &DecodeOptions::default())
+            .expect("decode Micro QR Kanji");
+        assert_eq!(found[0].raw_bytes, vec![0x93, 0x5F, 0xE4, 0xAA]);
+        assert_eq!(found[0].text, "\u{70B9}\u{8317}");
+
+        // BAR-15: Tilted (22 degree) Micro QR decodes in RotationMode::Auto.
+        let mqr = crate::encode(
+            BarcodeFormat::MicroQrCode,
+            "MQR42",
+            &EncodeOptions::default(),
+        )
+        .expect("encode MQR");
+        let tilted = rotate_pixmap_for_test(&mqr.to_pixmap(7).expect("pm"), 22.0);
+        let opts = DecodeOptions {
+            formats: vec![BarcodeFormat::MicroQrCode],
+            ..Default::default()
+        };
+        let dec = decode_pixmap(&tilted, &opts).expect("decode tilted Micro QR");
+        assert_eq!(dec.len(), 1);
+        assert_eq!(dec[0].text, "MQR42");
+    }
 }

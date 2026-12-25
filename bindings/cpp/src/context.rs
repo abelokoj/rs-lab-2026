@@ -118,13 +118,13 @@ pub struct RupdfArchive {
 // Context C ABI
 // =========================================================================
 
-/// Creates a new thread-safe [`RupdfContext`] with default limits and font library.
+/// Creates a new thread-safe [`RupdfContext`] with default limits and system-backed font library.
 #[unsafe(no_mangle)]
 pub extern "C" fn rupdf_context_new() -> *mut RupdfContext {
     ffi_catch(ptr::null_mut(), || {
         Box::into_raw(Box::new(RupdfContext {
             limits: Mutex::new(Limits::default()),
-            fonts: Arc::new(FontLibrary::new()),
+            fonts: Arc::new(FontLibrary::new().with_system_fonts()),
             diagnostics: Diagnostics::new(),
             layout: Mutex::new(Layout::default()),
         }))

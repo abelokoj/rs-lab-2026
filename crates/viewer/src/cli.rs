@@ -405,7 +405,7 @@ impl ViewerConfig {
     #[must_use]
     pub fn help_text() -> &'static str {
         concat!(
-            "rupdf-viewer — Cross-platform pure-Rust document viewer\n\n",
+            "rupdf-viewer - Cross-platform pure-Rust document viewer\n\n",
             "USAGE:\n",
             "  rupdf-viewer [OPTIONS] <document | http(s)://url>[#page] [page]\n",
             "  rupdf-viewer [OPTIONS] --tabs <doc1> <doc2> ...\n\n",

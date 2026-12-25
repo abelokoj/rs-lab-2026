@@ -17,6 +17,7 @@ use rupdf_barcode::{
 };
 use rupdf_core::{Matrix, Rect};
 use rupdf_display::DisplayList;
+use rupdf_font::FontLibrary;
 use rupdf_ocr::{ModelStore, NeuralOcrEngine, OcrEngine, OcrOptions, OcrResult, TemplateOcrEngine};
 use rupdf_pdf::writer::PdfWriteOptions;
 use rupdf_reflow::OpenOptions as ReflowOpenOptions;
@@ -86,6 +87,7 @@ impl PyStory {
         archive: Option<&PyArchive>,
     ) -> Self {
         let mut opts = ReflowOpenOptions::default();
+        opts.fonts = Arc::new(FontLibrary::new().with_system_fonts());
         if font_size.is_finite() && font_size > 0.0 {
             opts.layout.font_size = font_size;
         }

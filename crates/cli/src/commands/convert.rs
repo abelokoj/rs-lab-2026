@@ -1,4 +1,4 @@
-//! `rupdf convert` — batch multi-format document conversion.
+//! `rupdf convert` -- batch multi-format document conversion.
 
 use std::fs::File as FsFile;
 use std::io::{BufWriter, Write};
@@ -11,19 +11,20 @@ use rupdf_output::{OutputFormat, WriterOptions};
 use serde_json::json;
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
-use crate::commands::draw::build_ocr_engine;
+use crate::commands::draw::{build_ocr_engine, resolve_ocr_model_dirs};
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::{
-    NullSink, OpenOptionFlags, RunIo, TargetFormat, build_open_options, is_null_output,
-};
+use crate::output_fmt::{OpenOptionFlags, RunIo, TargetFormat, build_open_options, is_null_output};
 use crate::pages::parse_page_ranges;
 
 const CONVERT_SHORT: &str = "o:F:O:W:H:S:U:XLp:l:d:";
 const CONVERT_LONG: &[LongFlag] = &[
     LongFlag::value("models"),
+    LongFlag::value("model-dir"),
     LongFlag::value("scope"),
     LongFlag::value("pdfa"),
     LongFlag::value("pdfua"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
 ];
 
 /// Runs the `convert` command.
@@ -59,6 +60,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         disable_doc_css: parsed.has('X'),
         low_memory: parsed.has('L'),
         memory_limit: None,
+        font_dirs: parsed.long_values("font-dir"),
+        cmap_dirs: parsed.long_values("cmap-dir"),
     })?;
 
     let doc = Document::open_with(input_path, &open_opts)?;
@@ -77,8 +80,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             if let Some(scope_name) = parsed.long_value("scope") {
                 ocr_opts.selective.scope = OcrScope::parse(scope_name)?;
             }
-            let model_dir = parsed.value('d').or_else(|| parsed.long_value("models"));
-            let engine = build_ocr_engine(model_dir, &ocr_opts.language, &doc.limits())?;
+            let model_dirs = resolve_ocr_model_dirs(&parsed);
+            let engine = build_ocr_engine(
+                &model_dirs,
+                &ocr_opts.language,
+                &doc.limits(),
+                &ocr_opts.diagnostics,
+                io,
+            )?;
             let result = ocr_document(&doc, Some(&selected), engine.as_ref(), &ocr_opts, None)?;
             let bytes =
                 write_ocr_output(&result, ocr_fmt, Vec::new(), &OcrWriteOptions::default())?;
@@ -114,7 +123,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             writer_opts.limits = doc.limits();
 
             let (sink, mem_buf) = match output_path {
-                Some(p) if is_null_output(p) => (Sink::stream(NullSink), None),
+                Some(p) if is_null_output(p) => (Sink::stream(std::io::sink()), None),
                 Some("-") | None => {
                     let (s, b) = Sink::memory();
                     (s, Some(b))

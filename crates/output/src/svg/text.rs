@@ -106,6 +106,36 @@ fn is_direct_xml_char(c: char) -> bool {
     (0x20..0xFFFE).contains(&code) && !(0xE000..=0xF8FF).contains(&code)
 }
 
+/// Computes the effective linear scale mapping 1-em glyph space into text space.
+fn glyph_to_text_scale(matrix: Matrix) -> f32 {
+    let exp = matrix.expansion();
+    if exp.is_finite() && exp > 1e-6 {
+        return exp;
+    }
+    let hypot = matrix.c.hypot(matrix.d).max(matrix.a.hypot(matrix.b));
+    if hypot.is_finite() && hypot > 1e-6 {
+        hypot
+    } else {
+        1.0
+    }
+}
+
+/// Scales text-space stroke widths, dash lengths, and dash phase into local element space.
+fn scale_stroke_style(style: &StrokeStyle, divisor: f32) -> StrokeStyle {
+    if !divisor.is_finite() || divisor <= 1e-6 || (divisor - 1.0).abs() <= 1e-6 {
+        return style.clone();
+    }
+    let mut scaled = style.clone();
+    if scaled.width > 0.0 {
+        scaled.width /= divisor;
+    }
+    if !scaled.dashes.is_empty() {
+        scaled.dashes = scaled.dashes.iter().map(|&d| d / divisor).collect();
+        scaled.dash_phase /= divisor;
+    }
+    scaled
+}
+
 impl FontCollector {
     /// Assigns a `(family_name, char)` for one glyph in an embedded subset font.
     pub(super) fn assign(
@@ -257,9 +287,11 @@ impl SvgBuilder {
                 if outline.is_empty() {
                     continue;
                 }
-                let matrix = span.glyph_matrix(glyph).concat(transform);
+                let glyph_matrix = span.glyph_matrix(glyph);
+                let matrix = glyph_matrix.concat(transform);
                 if let Some(style) = stroke {
-                    let attrs = self.stroke_attrs(style, "#ffffff", 1.0);
+                    let scaled = scale_stroke_style(style, glyph_to_text_scale(glyph_matrix));
+                    let attrs = self.stroke_attrs(&scaled, "#ffffff", 1.0);
                     let _ = writeln!(
                         shapes,
                         "<path d=\"{}\" fill=\"none\"{attrs}{}/>",
@@ -341,8 +373,24 @@ impl SvgBuilder {
             TextMode::Path => {
                 for glyph in glyphs {
                     let Some(id) = glyph.id else { continue };
-                    let matrix = span.glyph_matrix(glyph).concat(transform);
-                    self.emit_glyph_path(font, id, matrix, fill, stroke);
+                    let glyph_matrix = span.glyph_matrix(glyph);
+                    let matrix = glyph_matrix.concat(transform);
+                    let scaled_stroke = stroke.map(|(rgb, alpha, style)| {
+                        (
+                            rgb,
+                            alpha,
+                            scale_stroke_style(style, glyph_to_text_scale(glyph_matrix)),
+                        )
+                    });
+                    self.emit_glyph_path(
+                        font,
+                        id,
+                        matrix,
+                        fill,
+                        scaled_stroke
+                            .as_ref()
+                            .map(|(rgb, alpha, style)| (*rgb, *alpha, style)),
+                    );
                 }
             }
             TextMode::Text => {
@@ -430,7 +478,15 @@ impl SvgBuilder {
             && text_linear.b.abs() < 1e-3
             && text_linear.c.abs() < 1e-3
             && (text_linear.d - 1.0).abs() < 1e-3;
-        let paint_attrs = self.text_paint_attrs(fill, stroke);
+        let span_scale = glyph_to_text_scale(span.matrix);
+        let scaled_stroke = stroke
+            .map(|(rgb, alpha, style)| (rgb, alpha, scale_stroke_style(style, span_scale / size)));
+        let paint_attrs = self.text_paint_attrs(
+            fill,
+            scaled_stroke
+                .as_ref()
+                .map(|(rgb, alpha, style)| (*rgb, *alpha, style)),
+        );
 
         if self.options.embed_fonts {
             // Group consecutive glyphs that land in the same subset family.

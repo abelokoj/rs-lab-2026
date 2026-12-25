@@ -383,12 +383,16 @@ struct DesktopRunner {
 
 impl DesktopRunner {
     fn new(proxy: EventLoopProxy<ViewerEvent>, mut app: ViewerApp) -> Self {
-        let notify_proxy = proxy.clone();
+        let tile_proxy = proxy.clone();
         if let Ok(worker) = AsyncTileWorker::spawn(Some(Arc::new(move || {
-            let _ = notify_proxy.send_event(ViewerEvent::TileReady);
+            let _ = tile_proxy.send_event(ViewerEvent::TileReady);
         }))) {
             app.attach_tile_worker(worker);
         }
+        let http_proxy = proxy.clone();
+        app.attach_http_notifier(Arc::new(move || {
+            let _ = http_proxy.send_event(ViewerEvent::TileReady);
+        }));
         let clipboard = Clipboard::new().ok();
         let (w, h) = app.window_size;
         Self {
@@ -490,18 +494,16 @@ impl DesktopRunner {
                         .set_file_name(&suggested_name)
                         .add_filter("PDF Document", &["pdf"]);
                     if let Some(path) = dialog.save_file() {
-                        let res = self.app.active_tab_mut().map(|tab| tab.save_as(&path));
-                        match res {
-                            Some(Ok(())) => {
-                                self.app.announce(format!("Saved {}", path.display()));
-                                if let Some(host) = &self.host {
-                                    host.window.set_title(&self.app.window_title());
+                        match self.app.save_active_tab_as(&path) {
+                            Ok(follow_up) => {
+                                self.execute_commands(event_loop, follow_up);
+                                if self.should_exit {
+                                    return;
                                 }
                             }
-                            Some(Err(err)) => {
+                            Err(err) => {
                                 self.app.announce(format!("Save failed: {err}"));
                             }
-                            None => {}
                         }
                         need_redraw = true;
                     }
@@ -808,7 +810,7 @@ impl ApplicationHandler<ViewerEvent> for DesktopRunner {
             self.execute_commands(event_loop, cmds);
         }
 
-        if self.app.is_animating() {
+        if self.app.is_animating() || self.app.is_http_loading() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(16),
             ));

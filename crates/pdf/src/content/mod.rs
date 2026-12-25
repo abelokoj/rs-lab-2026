@@ -47,6 +47,7 @@ pub use operation::{
 };
 pub use outline_text::TextOutliner;
 pub use recolor::{Recolorer, TargetColors};
+pub(crate) use rewrite::inspect_page;
 pub use rewrite::{ContentFilter, FilterContext, ResourceKind, Step, StreamKind, rewrite_pages};
 pub use sanitize::Sanitizer;
 pub use state::{

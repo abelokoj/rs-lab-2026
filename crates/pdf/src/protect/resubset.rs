@@ -14,7 +14,7 @@ use super::ProtectError;
 use super::fields::form;
 use super::read;
 use crate::content::page_usage;
-use crate::resource::{Loader, PdfFont};
+use crate::resource::Loader;
 use crate::syntax::{Dict, Edit, File, ObjRef, Object, Stream};
 
 const FLATE_LEVEL: u8 = 6;
@@ -93,8 +93,15 @@ pub fn resubset_fonts(
         HashSet::new()
     };
 
-    // 1. Collect used glyph IDs per embedded font object across every page.
-    let mut glyphs_by_font: BTreeMap<u32, (ObjRef, Arc<PdfFont>, BTreeSet<u32>)> = BTreeMap::new();
+    // 1. Collect used glyph IDs per embedded font descriptor across every page so multiple font
+    // dictionaries sharing one `/FontDescriptor` union their glyph sets safely.
+    struct DescriptorUsage {
+        desc_ref: ObjRef,
+        font_name: String,
+        keep_cmap: bool,
+        used_glyphs: BTreeSet<u32>,
+    }
+    let mut by_descriptor: BTreeMap<u32, DescriptorUsage> = BTreeMap::new();
     for page_index in 0..file.page_count() {
         cancel.check()?;
         let usage = page_usage(&loader, page_index, cancel)?;
@@ -108,15 +115,43 @@ pub fn resubset_fonts(
             if protected_fonts.contains(&font_ref.number) {
                 continue;
             }
-            let entry = glyphs_by_font
-                .entry(font_ref.number)
-                .or_insert_with(|| (font_ref, Arc::clone(&fu.font), BTreeSet::new()));
-            entry.2.insert(0); // Always retain .notdef.
-            for code in fu.codes {
-                let bytes = encode_code_bytes(code);
-                for ch in fu.font.decode(&bytes) {
-                    if let Some(gid) = ch.glyph {
-                        entry.2.insert(gid.0);
+            let Object::Dict(font_dict) = file.object(font_ref) else {
+                continue;
+            };
+            let Some(desc_ref) = find_descriptor_ref(file, &font_dict) else {
+                continue;
+            };
+            let is_composite = is_composite_font(file, &font_dict);
+            let is_two_byte = is_two_byte_composite(file, &font_dict);
+            let entry = by_descriptor
+                .entry(desc_ref.number)
+                .or_insert_with(|| DescriptorUsage {
+                    desc_ref,
+                    font_name: fu.font.name().to_owned(),
+                    keep_cmap: false,
+                    used_glyphs: BTreeSet::new(),
+                });
+            if !is_composite {
+                entry.keep_cmap = true;
+            }
+            entry.used_glyphs.insert(0); // Always retain .notdef.
+            entry.used_glyphs.extend(&fu.glyphs);
+            if !fu.code_lengths.is_empty() {
+                for (code, byte_len) in fu.code_lengths {
+                    let bytes = encode_code_with_len(code, byte_len, is_two_byte);
+                    for ch in fu.font.decode(&bytes) {
+                        if let Some(gid) = ch.glyph {
+                            entry.used_glyphs.insert(gid.0);
+                        }
+                    }
+                }
+            } else {
+                for code in fu.codes {
+                    let bytes = encode_code_bytes(code, is_two_byte);
+                    for ch in fu.font.decode(&bytes) {
+                        if let Some(gid) = ch.glyph {
+                            entry.used_glyphs.insert(gid.0);
+                        }
                     }
                 }
             }
@@ -127,18 +162,9 @@ pub fn resubset_fonts(
     let mut report = ResubsetReport::default();
 
     // 2. Subset each font stream referenced by the font descriptor (or descendant font).
-    for (_, (font_ref, pdf_font, used_glyphs)) in glyphs_by_font {
+    for (_, entry) in by_descriptor {
         cancel.check()?;
-        let Object::Dict(font_dict) = file.object(font_ref) else {
-            continue;
-        };
-        let is_composite = read::name(file, &font_dict, "Subtype").as_deref() == Some("Type0")
-            || font_dict.contains_key("DescendantFonts");
-
-        let descriptor_ref = find_descriptor_ref(file, &font_dict);
-        let Some(desc_ref) = descriptor_ref else {
-            continue;
-        };
+        let desc_ref = entry.desc_ref;
         let Object::Dict(desc_dict) = file.object(desc_ref) else {
             continue;
         };
@@ -153,10 +179,10 @@ pub fn resubset_fonts(
         }
         let orig_subtype = read::name(file, &orig_stream.dict, "Subtype");
         let embed_opts = EmbedOptions {
-            cmap: if is_composite {
-                CmapPolicy::Drop
-            } else {
+            cmap: if entry.keep_cmap {
                 CmapPolicy::Keep
+            } else {
+                CmapPolicy::Drop
             },
             keying: CffKeying::Preserve,
             container: if orig_subtype.as_deref() == Some("OpenType") {
@@ -166,11 +192,11 @@ pub fn resubset_fonts(
             },
         };
 
-        let subsetted = match font_file(&raw_program, 0, &used_glyphs, &embed_opts) {
+        let subsetted = match font_file(&raw_program, 0, &entry.used_glyphs, &embed_opts) {
             Ok(built) => built,
             Err(error) => {
                 file.diagnostics()
-                    .warn(format!("font {} not resubsetted: {error}", pdf_font.name()));
+                    .warn(format!("font {} not resubsetted: {error}", entry.font_name));
                 continue;
             }
         };
@@ -209,8 +235,43 @@ pub fn resubset_fonts(
     Ok((edit.commit(), report))
 }
 
-fn encode_code_bytes(code: u32) -> Vec<u8> {
-    if code <= 0xFF {
+fn is_composite_font(file: &File, font_dict: &Dict) -> bool {
+    read::name(file, font_dict, "Subtype").as_deref() == Some("Type0")
+        || font_dict.contains_key("DescendantFonts")
+}
+
+fn is_two_byte_composite(file: &File, font_dict: &Dict) -> bool {
+    if !is_composite_font(file, font_dict) {
+        return false;
+    }
+    match read::name(file, font_dict, "Encoding").as_deref() {
+        Some("Identity-H" | "Identity-V") => true,
+        Some(name) if name.contains("UCS2") || name.contains("UTF16") => true,
+        None => true,
+        _ => false,
+    }
+}
+
+fn encode_code_with_len(code: u32, byte_len: u8, is_two_byte_composite: bool) -> Vec<u8> {
+    if is_two_byte_composite && code <= 0xFFFF {
+        return (code as u16).to_be_bytes().to_vec();
+    }
+    match byte_len {
+        1 => vec![code as u8],
+        2 => (code as u16).to_be_bytes().to_vec(),
+        3 => {
+            let b = code.to_be_bytes();
+            vec![b[1], b[2], b[3]]
+        }
+        4 => code.to_be_bytes().to_vec(),
+        _ => encode_code_bytes(code, is_two_byte_composite),
+    }
+}
+
+fn encode_code_bytes(code: u32, is_two_byte_composite: bool) -> Vec<u8> {
+    if is_two_byte_composite && code <= 0xFFFF {
+        (code as u16).to_be_bytes().to_vec()
+    } else if code <= 0xFF {
         vec![code as u8]
     } else if code <= 0xFFFF {
         (code as u16).to_be_bytes().to_vec()
@@ -323,6 +384,94 @@ mod tests {
         assert_eq!(report.fonts_resubsetted, 1);
         assert!(report.bytes_after < report.bytes_before);
         assert_eq!(out.page_count(), 1);
+    }
+
+    #[test]
+    fn resubsets_identity_h_composite_font_preserving_low_cids() {
+        // Verify encode_code_bytes encodes CIDs < 0x100 as 2 big-endian bytes for Identity-H.
+        assert_eq!(encode_code_bytes(0x0041, true), vec![0x00, 0x41]);
+        assert_eq!(encode_code_bytes(0x0001, true), vec![0x00, 0x01]);
+        assert_eq!(encode_code_bytes(0x0041, false), vec![0x41]);
+
+        // Build an embedded Type0 / Identity-H CIDFontType2 with 120 glyphs where the page uses
+        // 2-byte codes <0001> and <0002> (both < 0x100!).
+        let ttf = synthetic_ttf(120);
+        let mut edit = Edit::new(&page_file("", "", ""));
+        let mut ff_dict = Dict::new();
+        ff_dict.set("Length1", read::count(ttf.len()));
+        let ff_ref = edit.add(Stream::new(ff_dict, ttf));
+
+        let mut desc = Dict::new();
+        desc.set("Type", Object::name("FontDescriptor"));
+        desc.set("FontName", Object::name("TestCID"));
+        desc.set("Flags", 4);
+        desc.set("FontFile2", ff_ref);
+        let desc_ref = edit.add(desc);
+
+        let mut cid_font = Dict::new();
+        cid_font.set("Type", Object::name("Font"));
+        cid_font.set("Subtype", Object::name("CIDFontType2"));
+        cid_font.set("BaseFont", Object::name("TestCID"));
+        cid_font.set("CIDToGIDMap", Object::name("Identity"));
+        cid_font.set("FontDescriptor", desc_ref);
+        cid_font.set("DW", 500);
+        let cid_ref = edit.add(cid_font);
+
+        let mut type0 = Dict::new();
+        type0.set("Type", Object::name("Font"));
+        type0.set("Subtype", Object::name("Type0"));
+        type0.set("BaseFont", Object::name("TestCID"));
+        type0.set("Encoding", Object::name("Identity-H"));
+        type0.set("DescendantFonts", vec![Object::from(cid_ref)]);
+        let font_ref = edit.add(type0);
+
+        let mut fonts = Dict::new();
+        fonts.set("F1", font_ref);
+        let mut res = Dict::new();
+        res.set("Font", fonts);
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 12 Tf <00010002> Tj ET".to_vec(),
+        ));
+        let page_id = edit.file().page(0).expect("page").id().expect("id");
+        edit.update_dict(page_id, |d| {
+            d.set("Resources", res);
+            d.set("Contents", content_ref);
+        })
+        .expect("updates");
+        let file = edit.commit();
+
+        let loader = Loader::new(
+            file.clone(),
+            LoaderOptions {
+                fonts: Arc::new(FontLibrary::new()),
+                cmaps: Arc::new(NoCMaps),
+            },
+        );
+        let (out, report) = resubset_fonts(
+            &file,
+            &loader,
+            &ResubsetOptions::new(),
+            &CancelToken::default(),
+        )
+        .expect("resubsets Identity-H");
+        assert_eq!(report.fonts_resubsetted, 1);
+
+        // Reload the subsetted embedded font program and verify glyphs 1 and 2 still have outlines!
+        let Object::Dict(out_desc) = out.object(desc_ref) else {
+            panic!("descriptor");
+        };
+        let (_, stream) = find_font_stream(&out, &out_desc).expect("font stream");
+        let program_bytes = out.stream_bytes(&stream).data;
+        let parsed = rupdf_font::Font::from_bytes(Arc::from(program_bytes), 0).expect("parses ttf");
+        let g1 = parsed
+            .outline(rupdf_font::GlyphId(1))
+            .expect("glyph 1 outline");
+        let g2 = parsed
+            .outline(rupdf_font::GlyphId(2))
+            .expect("glyph 2 outline");
+        assert!(!g1.is_empty(), "glyph 1 (<0001>) must be retained");
+        assert!(!g2.is_empty(), "glyph 2 (<0002>) must be retained");
     }
 
     fn synthetic_ttf(glyphs: u16) -> Vec<u8> {

@@ -5,11 +5,11 @@ use std::cmp::Reverse;
 use rupdf_core::{Point, Quad};
 
 use crate::gf::Gf2m;
-use crate::image::{BitMatrix, PerspectiveTransform};
+use crate::image::{BitMatrix, PerspectiveTransform, orientation_from_top_edge};
 use crate::rs::{gf256_decode, gf256_encode};
 use crate::{
     BarcodeError, BarcodeFormat, BarcodeSymbol, DecodeOptions, DecodedBarcode, EccLevel,
-    EncodeOptions, SymbolGeometry, SymbolOrientation,
+    EncodeOptions, Gs1Mode, RotationMode, SymbolGeometry, SymbolOrientation,
 };
 
 /// QR Code error correction levels in canonical index order `[L, M, Q, H]`.
@@ -224,24 +224,33 @@ pub(crate) fn push_bits(out: &mut Vec<u8>, value: u32, count: usize) {
     }
 }
 
-/// Character count indicator bit width for `(version, mode)`.
+/// Character count indicator bit width for `(version, mode)` per ISO/IEC 18004 Table 3.
 fn char_count_bits(version: u8, mode: u8) -> usize {
     match (version, mode) {
         (1..=9, 1) => 10,
         (1..=9, 2) => 9,
         (1..=9, 4) => 8,
+        (1..=9, 8) => 8,
         (10..=26, 1) => 12,
         (10..=26, 2) => 11,
         (10..=26, 4) => 16,
+        (10..=26, 8) => 10,
         (_, 1) => 14,
         (_, 2) => 13,
+        (_, 8) => 12,
         _ => 16,
     }
 }
 
-/// Selects the optimal single-segment mode (Numeric, Alphanumeric, or Byte) and builds bits for `version`.
-fn encode_payload_bits(payload: &[u8], version: u8, eci: Option<u32>) -> Vec<u8> {
-    let mut bits = Vec::with_capacity(payload.len() * 8 + 32);
+/// Selects the optimal single-segment mode (Numeric, Alphanumeric, Kanji, or Byte) and builds
+/// bits for `version`, including optional ECI (`0b0111`) and GS1 FNC1 (`0b0101`).
+fn encode_payload_bits(
+    payload: &[u8],
+    version: u8,
+    eci: Option<u32>,
+    gs1: bool,
+) -> Option<Vec<u8>> {
+    let mut bits = Vec::with_capacity(payload.len() * 8 + 40);
     if let Some(eci_val) = eci {
         push_bits(&mut bits, 0b0111, 4);
         if eci_val < 128 {
@@ -252,14 +261,18 @@ fn encode_payload_bits(payload: &[u8], version: u8, eci: Option<u32>) -> Vec<u8>
             push_bits(&mut bits, 0xC0_0000 | (eci_val & 0x1F_FFFF), 24);
         }
     }
+    if gs1 {
+        push_bits(&mut bits, 0b0101, 4); // FNC1 in first position (GS1 QR Code).
+    }
 
     let is_num = !payload.is_empty() && payload.iter().all(u8::is_ascii_digit);
-    let is_alnum =
-        !payload.is_empty() && !is_num && payload.iter().all(|b| ALNUM_TABLE.contains(b));
-
     if is_num {
+        let cbits = char_count_bits(version, 1);
+        if payload.len() >= (1_usize << cbits) {
+            return None;
+        }
         push_bits(&mut bits, 0b0001, 4);
-        push_bits(&mut bits, payload.len() as u32, char_count_bits(version, 1));
+        push_bits(&mut bits, payload.len() as u32, cbits);
         for chunk in payload.chunks(3) {
             let mut val = 0_u32;
             for &b in chunk {
@@ -272,9 +285,53 @@ fn encode_payload_bits(payload: &[u8], version: u8, eci: Option<u32>) -> Vec<u8>
             };
             push_bits(&mut bits, val, w);
         }
-    } else if is_alnum {
+        return Some(bits);
+    }
+
+    if gs1
+        && !payload.is_empty()
+        && payload
+            .iter()
+            .all(|&b| b == 0x1D || ALNUM_TABLE.contains(&b))
+    {
+        // Per ISO/IEC 18004 Clause 7.4.8.3, in FNC1 Alphanumeric mode `%` encodes the FNC1
+        // separator (0x1D) and literal `%` is doubled as `%%`.
+        let mut escaped = Vec::with_capacity(payload.len() + 4);
+        for &b in payload {
+            if b == b'%' {
+                escaped.push(b'%');
+                escaped.push(b'%');
+            } else if b == 0x1D {
+                escaped.push(b'%');
+            } else {
+                escaped.push(b);
+            }
+        }
+        let cbits = char_count_bits(version, 2);
+        if escaped.len() < (1_usize << cbits) {
+            push_bits(&mut bits, 0b0010, 4);
+            push_bits(&mut bits, escaped.len() as u32, cbits);
+            for chunk in escaped.chunks(2) {
+                let v0 = ALNUM_TABLE.iter().position(|&c| c == chunk[0]).unwrap_or(0) as u32;
+                if chunk.len() == 2 {
+                    let v1 = ALNUM_TABLE.iter().position(|&c| c == chunk[1]).unwrap_or(0) as u32;
+                    push_bits(&mut bits, v0 * 45 + v1, 11);
+                } else {
+                    push_bits(&mut bits, v0, 6);
+                }
+            }
+            return Some(bits);
+        }
+    }
+
+    let is_alnum = !gs1 && !payload.is_empty() && payload.iter().all(|b| ALNUM_TABLE.contains(b));
+    if is_alnum {
+        let cbits = char_count_bits(version, 2);
+        if payload.len() >= (1_usize << cbits) {
+            return None;
+        }
         push_bits(&mut bits, 0b0010, 4);
-        push_bits(&mut bits, payload.len() as u32, char_count_bits(version, 2));
+        push_bits(&mut bits, payload.len() as u32, cbits);
         for chunk in payload.chunks(2) {
             let v0 = ALNUM_TABLE.iter().position(|&c| c == chunk[0]).unwrap_or(0) as u32;
             if chunk.len() == 2 {
@@ -284,14 +341,36 @@ fn encode_payload_bits(payload: &[u8], version: u8, eci: Option<u32>) -> Vec<u8>
                 push_bits(&mut bits, v0, 6);
             }
         }
-    } else {
-        push_bits(&mut bits, 0b0100, 4);
-        push_bits(&mut bits, payload.len() as u32, char_count_bits(version, 4));
-        for &b in payload {
-            push_bits(&mut bits, u32::from(b), 8);
+        return Some(bits);
+    }
+
+    // Use 13-bit Shift-JIS Kanji mode when Shift-JIS bytes are explicitly indicated (ECI 20)
+    // or when a non-UTF-8 byte stream consists strictly of valid Shift-JIS Kanji pairs.
+    if !gs1
+        && (eci == Some(20) || std::str::from_utf8(payload).is_err())
+        && let Some(kanji_codes) = crate::eci::try_encode_kanji_stream(payload)
+    {
+        let cbits = char_count_bits(version, 8);
+        if kanji_codes.len() < (1_usize << cbits) {
+            push_bits(&mut bits, 0b1000, 4);
+            push_bits(&mut bits, kanji_codes.len() as u32, cbits);
+            for code in kanji_codes {
+                push_bits(&mut bits, u32::from(code), 13);
+            }
+            return Some(bits);
         }
     }
-    bits
+
+    let cbits = char_count_bits(version, 4);
+    if payload.len() >= (1_usize << cbits) {
+        return None;
+    }
+    push_bits(&mut bits, 0b0100, 4);
+    push_bits(&mut bits, payload.len() as u32, cbits);
+    for &b in payload {
+        push_bits(&mut bits, u32::from(b), 8);
+    }
+    Some(bits)
 }
 
 /// Builds function-pattern mask and places fixed patterns for QR Version `version`.
@@ -599,16 +678,32 @@ fn place_codewords(base: &BitMatrix, is_func: &BitMatrix, codewords: &[u8], mask
     grid
 }
 
-/// Encodes `payload` into a QR Code (ISO/IEC 18004, Versions 1–40).
+/// Encodes `payload` into a QR Code (ISO/IEC 18004, Versions 1-40).
 pub(crate) fn encode(
     payload: &[u8],
     options: &EncodeOptions,
 ) -> Result<BarcodeSymbol, BarcodeError> {
+    if let Some(eci) = options.eci
+        && eci > 999_999
+    {
+        return Err(BarcodeError::InvalidOptions(format!(
+            "ECI designator {eci} exceeds maximum 999999"
+        )));
+    }
+    let gs1 = options.gs1 == Gs1Mode::Gs1;
+    let effective = if gs1 {
+        crate::gs1::prepare_gs1_bytes(BarcodeFormat::QrCode, payload)?
+    } else {
+        payload.to_vec()
+    };
+
     let ecc = QrEcc::from_option(options.ecc);
     // Find smallest version 1..=40 that fits.
     let mut chosen = None;
     for version in 1..=40_u8 {
-        let bits = encode_payload_bits(payload, version, options.eci);
+        let Some(bits) = encode_payload_bits(&effective, version, options.eci, gs1) else {
+            continue;
+        };
         let cap_bits = data_codewords(version, ecc) * 8;
         if bits.len() <= cap_bits {
             chosen = Some((version, bits, cap_bits));
@@ -678,8 +773,12 @@ pub(crate) fn encode(
 // QR Code Bitstream & Matrix Decoding
 // ---------------------------------------------------------------------------
 
-/// Decodes a QR Code data bitstream (Numeric, Alphanumeric, Byte, ECI, FNC1).
-pub(crate) fn decode_qr_bitstream(data: &[u8], version: u8) -> Option<(Vec<u8>, Option<u32>)> {
+/// Decodes a QR Code data bitstream (Numeric, Alphanumeric, Byte, Kanji, Structured Append,
+/// ECI, and FNC1), returning `(raw_bytes, decoded_utf8_text, optional_eci)`.
+pub(crate) fn decode_qr_bitstream(
+    data: &[u8],
+    version: u8,
+) -> Option<(Vec<u8>, String, Option<u32>)> {
     let total_bits = data.len() * 8;
     let mut pos = 0_usize;
     let read = |pos: &mut usize, count: usize| -> Option<u32> {
@@ -695,8 +794,21 @@ pub(crate) fn decode_qr_bitstream(data: &[u8], version: u8) -> Option<(Vec<u8>, 
         Some(val)
     };
 
-    let mut out = Vec::new();
-    let mut eci = None;
+    let mut raw_out = Vec::new();
+    let mut seg_buf = Vec::new();
+    let mut text_out = String::new();
+    let mut active_eci = None;
+    let mut last_eci = None;
+    let mut fnc1_active = false;
+
+    let flush_seg = |seg: &mut Vec<u8>, raw: &mut Vec<u8>, txt: &mut String, eci: Option<u32>| {
+        if !seg.is_empty() {
+            txt.push_str(&crate::eci::decode_bytes(seg, eci));
+            raw.extend_from_slice(seg);
+            seg.clear();
+        }
+    };
+
     while pos + 4 <= total_bits {
         let mode = read(&mut pos, 4)?;
         match mode {
@@ -710,9 +822,9 @@ pub(crate) fn decode_qr_bitstream(data: &[u8], version: u8) -> Option<(Vec<u8>, 
                     if v >= 1000 {
                         return None;
                     }
-                    out.push(b'0' + (v / 100) as u8);
-                    out.push(b'0' + ((v / 10) % 10) as u8);
-                    out.push(b'0' + (v % 10) as u8);
+                    seg_buf.push(b'0' + (v / 100) as u8);
+                    seg_buf.push(b'0' + ((v / 10) % 10) as u8);
+                    seg_buf.push(b'0' + (v % 10) as u8);
                     rem -= 3;
                 }
                 if rem == 2 {
@@ -720,64 +832,111 @@ pub(crate) fn decode_qr_bitstream(data: &[u8], version: u8) -> Option<(Vec<u8>, 
                     if v >= 100 {
                         return None;
                     }
-                    out.push(b'0' + (v / 10) as u8);
-                    out.push(b'0' + (v % 10) as u8);
+                    seg_buf.push(b'0' + (v / 10) as u8);
+                    seg_buf.push(b'0' + (v % 10) as u8);
                 } else if rem == 1 {
                     let v = read(&mut pos, 4)?;
                     if v >= 10 {
                         return None;
                     }
-                    out.push(b'0' + v as u8);
+                    seg_buf.push(b'0' + v as u8);
                 }
             }
             0b0010 => {
                 // Alphanumeric
                 let count = read(&mut pos, char_count_bits(version, 2))? as usize;
+                let mut alnum = Vec::with_capacity(count);
                 let mut rem = count;
                 while rem >= 2 {
                     let v = read(&mut pos, 11)? as usize;
                     let c0 = *ALNUM_TABLE.get(v / 45)?;
                     let c1 = *ALNUM_TABLE.get(v % 45)?;
-                    out.push(c0);
-                    out.push(c1);
+                    alnum.push(c0);
+                    alnum.push(c1);
                     rem -= 2;
                 }
                 if rem == 1 {
                     let v = read(&mut pos, 6)? as usize;
-                    out.push(*ALNUM_TABLE.get(v)?);
+                    alnum.push(*ALNUM_TABLE.get(v)?);
                 }
+                if fnc1_active {
+                    // ISO/IEC 18004 Clause 7.4.8.3: `%` is GS (0x1D), `%%` is literal `%`.
+                    let mut k = 0;
+                    while k < alnum.len() {
+                        if alnum[k] == b'%' {
+                            if k + 1 < alnum.len() && alnum[k + 1] == b'%' {
+                                seg_buf.push(b'%');
+                                k += 2;
+                            } else {
+                                seg_buf.push(0x1D);
+                                k += 1;
+                            }
+                        } else {
+                            seg_buf.push(alnum[k]);
+                            k += 1;
+                        }
+                    }
+                } else {
+                    seg_buf.extend_from_slice(&alnum);
+                }
+            }
+            0b0011 => {
+                // Structured Append header (ISO/IEC 18004 Clause 8.2):
+                // 4-bit symbol position + 4-bit total count + 8-bit parity data.
+                let _ = read(&mut pos, 16)?;
             }
             0b0100 => {
                 // Byte
                 let count = read(&mut pos, char_count_bits(version, 4))? as usize;
                 for _ in 0..count {
-                    out.push(read(&mut pos, 8)? as u8);
+                    seg_buf.push(read(&mut pos, 8)? as u8);
                 }
             }
             0b0111 => {
                 // ECI
+                flush_seg(&mut seg_buf, &mut raw_out, &mut text_out, active_eci);
                 let first = read(&mut pos, 8)?;
                 let val = if (first & 0x80) == 0 {
                     first
                 } else if (first & 0xC0) == 0x80 {
                     ((first & 0x3F) << 8) | read(&mut pos, 8)?
                 } else if (first & 0xE0) == 0xC0 {
-                    ((first & 0x1F) << 16) | read(&mut pos, 16)?
+                    let v = ((first & 0x1F) << 16) | read(&mut pos, 16)?;
+                    if v > 999_999 {
+                        return None;
+                    }
+                    v
                 } else {
                     return None;
                 };
-                eci = Some(val);
+                active_eci = Some(val);
+                last_eci = Some(val);
+            }
+            0b1000 => {
+                // Kanji mode (ISO/IEC 18004 Clause 7.4.6): 13-bit Shift-JIS double-byte characters.
+                flush_seg(&mut seg_buf, &mut raw_out, &mut text_out, active_eci);
+                let count = read(&mut pos, char_count_bits(version, 8))? as usize;
+                let mut sjis_bytes = Vec::with_capacity(count * 2);
+                for _ in 0..count {
+                    let code13 = read(&mut pos, 13)? as u16;
+                    let pair = crate::eci::decode_kanji_13bit(code13)?;
+                    sjis_bytes.extend_from_slice(&pair);
+                }
+                text_out.push_str(&crate::eci::decode_shift_jis(&sjis_bytes));
+                raw_out.extend_from_slice(&sjis_bytes);
             }
             0b0101 | 0b1001 => {
-                // FNC1 first / second position (metadata indicator).
+                // FNC1 first / second position.
                 if mode == 0b1001 {
                     let _ = read(&mut pos, 8)?;
                 }
+                fnc1_active = true;
             }
             _ => return None,
         }
     }
-    Some((out, eci))
+    flush_seg(&mut seg_buf, &mut raw_out, &mut text_out, active_eci);
+    Some((raw_out, text_out, last_eci))
 }
 
 /// Decodes a sampled `N × N` QR Code module matrix (handling format info, unmasking,
@@ -909,8 +1068,7 @@ pub(crate) fn decode_grid(
         data_stream.extend_from_slice(&buf[..dlen]);
     }
 
-    let (raw_bytes, eci) = decode_qr_bitstream(&data_stream, version)?;
-    let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let (raw_bytes, text, eci) = decode_qr_bitstream(&data_stream, version)?;
     Some(DecodedBarcode {
         format: BarcodeFormat::QrCode,
         text,
@@ -1243,7 +1401,7 @@ pub(crate) fn detect_and_decode(
             for k in (j + 1)..max_c {
                 options.cancel.check()?;
                 let triple = [centers[i], centers[j], centers[k]];
-                if let Some(decoded) = try_decode_triple(matrix, triple) {
+                if let Some(decoded) = try_decode_triple(matrix, triple, options.rotation) {
                     results.push(decoded);
                     if results.len() >= options.max_results {
                         break 'triples;
@@ -1255,7 +1413,11 @@ pub(crate) fn detect_and_decode(
     Ok(results)
 }
 
-fn try_decode_triple(matrix: &BitMatrix, pts: [FinderCenter; 3]) -> Option<DecodedBarcode> {
+fn try_decode_triple(
+    matrix: &BitMatrix,
+    pts: [FinderCenter; 3],
+    rotation_mode: RotationMode,
+) -> Option<DecodedBarcode> {
     // Module sizes must be roughly compatible.
     let min_u = pts[0]
         .module_size
@@ -1308,16 +1470,14 @@ fn try_decode_triple(matrix: &BitMatrix, pts: [FinderCenter; 3]) -> Option<Decod
         candidate_versions.push(base_v + 1);
     }
 
-    let angle_deg = (tr.y - tl.y)
-        .atan2(tr.x - tl.x)
-        .to_degrees()
-        .rem_euclid(360.0);
-    let orientation = match (angle_deg / 90.0).round() as i32 % 4 {
-        0 => SymbolOrientation::Deg0,
-        1 => SymbolOrientation::Deg90,
-        2 => SymbolOrientation::Deg180,
-        _ => SymbolOrientation::Deg270,
-    };
+    let orientation = orientation_from_top_edge((tl.x, tl.y), (tr.x, tr.y));
+    match rotation_mode {
+        RotationMode::UprightOnly if orientation != SymbolOrientation::Deg0 => return None,
+        RotationMode::Cardinal if matches!(orientation, SymbolOrientation::Angle(_)) => {
+            return None;
+        }
+        _ => {}
+    }
 
     for v in candidate_versions {
         let dim = (17 + 4 * v) as u32;
@@ -1400,4 +1560,168 @@ pub(crate) fn quad_from_homography(h: &PerspectiveTransform, w: f64, h_dim: f64)
         ll: Point::new(llx as f32, lly as f32),
         lr: Point::new(lrx as f32, lry as f32),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::rotate_pixmap_for_test;
+    use crate::{decode_pixmap, encode_bytes};
+
+    #[test]
+    fn iso_18004_annex_i_v1m_01234567_external_codeword_vector() {
+        // Published ISO/IEC 18004 Annex I worked example: "01234567" at Version 1-M.
+        let bits = encode_payload_bits(b"01234567", 1, None, false).expect("V1 numeric bits");
+        let cap_bits = data_codewords(1, QrEcc::Medium) * 8;
+        assert_eq!(cap_bits, 128);
+        let mut padded = bits;
+        let term = (cap_bits - padded.len()).min(4);
+        padded.resize(padded.len() + term, 0);
+        while padded.len() % 8 != 0 {
+            padded.push(0);
+        }
+        let mut data_bytes = Vec::new();
+        for chunk in padded.as_chunks::<8>().0 {
+            let mut b = 0_u8;
+            for &bit in chunk {
+                b = (b << 1) | bit;
+            }
+            data_bytes.push(b);
+        }
+        let pad_bytes = [0xEC_u8, 0x11_u8];
+        let mut pi = 0;
+        while data_bytes.len() < 16 {
+            data_bytes.push(pad_bytes[pi % 2]);
+            pi += 1;
+        }
+        assert_eq!(
+            data_bytes,
+            vec![
+                0x10, 0x20, 0x0C, 0x56, 0x61, 0x80, 0xEC, 0x11, 0xEC, 0x11, 0xEC, 0x11, 0xEC, 0x11,
+                0xEC, 0x11
+            ]
+        );
+        let interleaved = interleave_blocks(&data_bytes, 1, QrEcc::Medium);
+        assert_eq!(
+            &interleaved[16..],
+            &[0xA5, 0x24, 0xD4, 0xC1, 0xED, 0x36, 0xC7, 0x87, 0x2C, 0x55]
+        );
+    }
+
+    #[test]
+    fn bar11_iso_18004_kanji_and_structured_append_decode_end_to_end() {
+        // ISO/IEC 18004 Clause 7.4.6 worked Kanji 13-bit examples:
+        // '点' = Shift-JIS 0x935F -> 13-bit 0x0D9F (0110110011111)
+        // '茗' = Shift-JIS 0xE4AA -> 13-bit 0x1AAA (1101010101010)
+        assert_eq!(crate::eci::encode_kanji_13bit(0x93, 0x5F), Some(0x0D9F));
+        assert_eq!(crate::eci::encode_kanji_13bit(0xE4, 0xAA), Some(0x1AAA));
+        assert_eq!(crate::eci::decode_kanji_13bit(0x0D9F), Some([0x93, 0x5F]));
+        assert_eq!(crate::eci::decode_kanji_13bit(0x1AAA), Some([0xE4, 0xAA]));
+
+        // Construct a Version 1-M QR symbol carrying Structured Append (0011 + 16-bit header)
+        // followed by Kanji mode (1000 + 8-bit count=2 + 0x0D9F + 0x1AAA) + terminator 0000.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0b0011, 4); // Structured Append mode
+        push_bits(&mut bits, 0x01A5, 16); // seq=0, total-1=1, parity=0xA5
+        push_bits(&mut bits, 0b1000, 4); // Kanji mode
+        push_bits(&mut bits, 2, 8); // 2 Kanji characters (V1..9 uses 8 count bits)
+        push_bits(&mut bits, 0x0D9F, 13);
+        push_bits(&mut bits, 0x1AAA, 13);
+        push_bits(&mut bits, 0, 4); // Terminator
+        while bits.len() % 8 != 0 {
+            bits.push(0);
+        }
+        let mut data_bytes = Vec::new();
+        for chunk in bits.as_chunks::<8>().0 {
+            let mut b = 0_u8;
+            for &bit in chunk {
+                b = (b << 1) | bit;
+            }
+            data_bytes.push(b);
+        }
+        let pads = [0xEC_u8, 0x11_u8];
+        let mut pi = 0;
+        while data_bytes.len() < 16 {
+            data_bytes.push(pads[pi % 2]);
+            pi += 1;
+        }
+        let cw = interleave_blocks(&data_bytes, 1, QrEcc::Medium);
+        let (base, is_func) = build_function_grid(1);
+        let mut grid = place_codewords(&base, &is_func, &cw, 0);
+        write_format_info(&mut grid, QrEcc::Medium, 0);
+
+        let decoded =
+            decode_grid(&grid, Quad::default(), SymbolOrientation::Deg0).expect("decode Kanji+SA");
+        assert_eq!(decoded.raw_bytes, vec![0x93, 0x5F, 0xE4, 0xAA]);
+        assert_eq!(decoded.text, "\u{70B9}\u{8317}");
+    }
+
+    #[test]
+    fn qr_eci_gs1_and_rotation_modes_behave_per_spec() {
+        // BAR-13: ECI 7 (ISO-8859-5 Cyrillic: 0xB0 = 'А' U+0410, 0xB1 = 'Б' U+0411) and Latin-1 fallback.
+        let eci_opts = EncodeOptions {
+            eci: Some(7),
+            ..Default::default()
+        };
+        let cyr =
+            encode_bytes(BarcodeFormat::QrCode, &[0xB0, 0xB1], &eci_opts).expect("encode ECI 7");
+        let cyr_dec = decode_pixmap(&cyr.to_pixmap(4).expect("pm"), &DecodeOptions::default())
+            .expect("decode ECI 7");
+        assert_eq!(cyr_dec[0].eci, Some(7));
+        assert_eq!(cyr_dec[0].text, "\u{0410}\u{0411}");
+
+        let lat = encode_bytes(
+            BarcodeFormat::QrCode,
+            b"Malm\xf6",
+            &EncodeOptions::default(),
+        )
+        .expect("encode Latin-1");
+        let lat_dec = decode_pixmap(&lat.to_pixmap(4).expect("pm"), &DecodeOptions::default())
+            .expect("decode Latin-1");
+        assert_eq!(lat_dec[0].text, "Malm\u{00f6}");
+
+        // BAR-16: GS1 QR Code with Alphanumeric `%` / `%%` FNC1 escaping.
+        let gs1_opts = EncodeOptions {
+            gs1: Gs1Mode::Gs1,
+            ..Default::default()
+        };
+        let gs1_sym = crate::encode(
+            BarcodeFormat::QrCode,
+            "(01)09501101530003(10)A%B(21)77",
+            &gs1_opts,
+        )
+        .expect("encode GS1 QR");
+        let gs1_dec = decode_pixmap(
+            &gs1_sym.to_pixmap(4).expect("pm"),
+            &DecodeOptions::default(),
+        )
+        .expect("decode GS1 QR");
+        assert_eq!(gs1_dec[0].text, "010950110153000310A%B\x1D2177");
+
+        // BAR-15: 26-degree tilted QR decodes in RotationMode::Auto with Angle orientation,
+        // and is skipped in RotationMode::Cardinal.
+        let sym = crate::encode(
+            BarcodeFormat::QrCode,
+            "QR-TILT-26",
+            &EncodeOptions::default(),
+        )
+        .expect("encode QR");
+        let tilted = rotate_pixmap_for_test(&sym.to_pixmap(6).expect("pm"), 26.0);
+        let card_opts = DecodeOptions {
+            formats: vec![BarcodeFormat::QrCode],
+            rotation: RotationMode::Cardinal,
+            ..Default::default()
+        };
+        assert!(
+            decode_pixmap(&tilted, &card_opts)
+                .expect("cardinal scan")
+                .is_empty()
+        );
+        let mut auto_opts = card_opts;
+        auto_opts.rotation = RotationMode::Auto;
+        let found = decode_pixmap(&tilted, &auto_opts).expect("auto scan");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, "QR-TILT-26");
+        assert!(matches!(found[0].orientation, SymbolOrientation::Angle(_)));
+    }
 }

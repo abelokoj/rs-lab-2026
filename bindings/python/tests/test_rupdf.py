@@ -165,7 +165,11 @@ def test_pdf_editing_graft_annotations_widgets_undo_redo_and_validation() -> Non
     pdf.set_widget_value(widget, "user@example.com")
     assert widget.value == "user@example.com"
     assert pdf.find_widget("customer.email") is not None
-    assert "<xfdf" in pdf.export_xfdf().lower()
+    xfdf = pdf.export_xfdf()
+    assert "<xfdf" in xfdf.lower()
+    assert '<field name="customer">' in xfdf
+    assert '<field name="email">' in xfdf
+    assert "user@example.com" in xfdf
 
     # Low-level PdfObject & PdfGraftMap
     catalog = pdf.catalog

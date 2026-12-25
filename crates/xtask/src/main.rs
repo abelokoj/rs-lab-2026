@@ -2,9 +2,11 @@
 
 use std::env;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 /// Standalone binding workspaces excluded from the root Cargo workspace.
 const BINDING_MANIFESTS: [&str; 4] = [
@@ -13,6 +15,9 @@ const BINDING_MANIFESTS: [&str; 4] = [
     "bindings/java/Cargo.toml",
     "bindings/wasm/Cargo.toml",
 ];
+
+/// Standalone .NET C# binding project checked when `dotnet` is available on `PATH`.
+const CSHARP_PROJECT: &str = "bindings/csharp/RuPDF.csproj";
 
 /// Failure returned by an `xtask` command.
 #[derive(Debug)]
@@ -36,7 +41,7 @@ enum TaskCommand {
     },
     /// Check formatting across the root workspace and all standalone Rust bindings.
     FmtCheck,
-    /// Check standalone Rust bindings (`cpp`, `java`, `wasm`).
+    /// Check standalone bindings (`cpp`, `java`, `wasm`, and C# when `dotnet` is on `PATH`).
     CheckBindings {
         /// Optional Cargo `-j <jobs>` concurrency override.
         jobs: Option<String>,
@@ -164,7 +169,41 @@ fn run_bindings(root: &Path, jobs: Option<&str>) -> Result<(), TaskError> {
         }
         run_cargo(root, &args)?;
     }
+
+    let dotnet = env::var_os("DOTNET").unwrap_or_else(|| "dotnet".into());
+    let _ = run_csharp_check_with(root, &dotnet)?;
     Ok(())
+}
+
+fn is_dotnet_available(dotnet: &OsStr) -> Result<bool, TaskError> {
+    match Command::new(dotnet)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => Ok(status.success()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(TaskError(format!("failed to probe dotnet: {err}"))),
+    }
+}
+
+fn run_csharp_check_with(root: &Path, dotnet: &OsStr) -> Result<bool, TaskError> {
+    if !is_dotnet_available(dotnet)? {
+        println!("xtask: skipping C# binding check (`dotnet` not found on PATH)");
+        return Ok(false);
+    }
+    let status = Command::new(dotnet)
+        .current_dir(root)
+        .args(["build", CSHARP_PROJECT, "--nologo"])
+        .status()
+        .map_err(|err| TaskError(format!("failed to spawn dotnet: {err}")))?;
+    if !status.success() {
+        return Err(TaskError(format!(
+            "dotnet build {CSHARP_PROJECT} failed with status {status}"
+        )));
+    }
+    Ok(true)
 }
 
 fn print_help() {
@@ -173,7 +212,7 @@ fn print_help() {
          Commands:\n  \
            verify [--jobs N]    Run rustfmt check, clippy -D warnings, and workspace tests\n  \
            fmt                  Check formatting across workspace and standalone bindings\n  \
-           bindings [--jobs N]  Run tests for standalone C/C++, Java, and WASM bindings\n  \
+           bindings [--jobs N]  Run checks/tests for standalone C/C++, C#, Java, and WASM bindings\n  \
            help                 Show this message"
     );
 }
@@ -242,5 +281,14 @@ mod tests {
     fn workspace_root_contains_cargo_toml() {
         let root = workspace_root().expect("root");
         assert!(root.join("Cargo.toml").is_file());
+        assert!(root.join(CSHARP_PROJECT).is_file());
+    }
+
+    #[test]
+    fn csharp_check_skips_cleanly_when_dotnet_is_absent() {
+        let root = workspace_root().expect("root");
+        let ran = run_csharp_check_with(&root, OsStr::new("rupdf-nonexistent-dotnet-cli"))
+            .expect("missing dotnet should skip cleanly");
+        assert!(!ran);
     }
 }

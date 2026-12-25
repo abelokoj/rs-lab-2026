@@ -92,15 +92,31 @@ jobs:
         run: |
           cargo build --release
           cargo test --no-fail-fast
-      - name: Compile C and C++ examples
+      - name: Compile and run C and C++ examples
         working-directory: bindings/cpp
         run: |
           cc -std=c11 -Wall -Wextra -Iinclude examples/render_and_extract.c \
-            -Ltarget/release -lrupdf_c -Wl,-rpath,'$ORIGIN/target/release' -lm -lpthread -ldl \
+            -Ltarget/release -lrupdf_c -Wl,-rpath,'$ORIGIN' -lm -lpthread -ldl \
             -o target/release/example_c
           c++ -std=c++20 -Wall -Wextra -Iinclude examples/pipeline.cpp \
-            -Ltarget/release -lrupdf_c -Wl,-rpath,'$ORIGIN/target/release' -lm -lpthread -ldl \
+            -Ltarget/release -lrupdf_c -Wl,-rpath,'$ORIGIN' -lm -lpthread -ldl \
             -o target/release/example_cpp
+          cat << 'EOF' > target/release/sample.pdf
+          %PDF-1.7
+          1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+          2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >> endobj
+          3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj
+          4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
+          5 0 obj << /Length 44 >> stream
+          BT /F1 18 Tf 10 60 Td (Hello RuPDF C ABI) Tj ET
+          endstream endobj
+          startxref
+          0
+          %%EOF
+          EOF
+          ./target/release/example_c target/release/sample.pdf target/release/sample.png RuPDF
+          test -s target/release/sample.png
+          ./target/release/example_cpp target/release/sample.pdf
       - name: Test C# bindings
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/bindings/cpp/target/release
@@ -121,6 +137,8 @@ jobs:
       - name: Build and test Python extension
         working-directory: bindings/python
         run: |
+          python -m venv .venv
+          source .venv/bin/activate
           python -m pip install --upgrade pip maturin pytest
           maturin develop
           pytest -v
@@ -143,6 +161,13 @@ jobs:
         run: |
           cargo build
           cargo test --no-fail-fast
+      - name: Compile Java sources and run JNI smoke test
+        working-directory: bindings/java
+        run: |
+          mkdir -p target/java-classes
+          find java -name '*.java' ! -name 'RuPdfTest.java' > target/java-sources.txt
+          javac -d target/java-classes @target/java-sources.txt
+          java -ea -Djava.library.path=target/debug -cp target/java-classes org.rupdf.JniSmokeTest
 
   binding-wasm:
     name: Bindings (WASM & TypeScript)

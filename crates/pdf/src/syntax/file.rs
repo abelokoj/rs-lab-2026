@@ -811,6 +811,12 @@ fn parse_version(text: &[u8]) -> Option<PdfVersion> {
     }
 }
 
+/// Maximum total nodes expanded when resolving `/Encrypt` or trailer `/ID`.
+const MAX_ENCRYPT_NODES: usize = 1024;
+
+/// Maximum nesting depth when resolving `/Encrypt` or trailer `/ID`.
+const MAX_ENCRYPT_DEPTH: usize = 8;
+
 /// Resolves references while the snapshot does not exist yet, or without starting a repair.
 struct TableResolver<'a> {
     base: &'a Base,
@@ -821,10 +827,14 @@ struct TableResolver<'a> {
 impl Resolve for TableResolver<'_> {
     fn resolve(&self, object: &Object) -> Object {
         let mut current = object.clone();
+        let mut seen = HashSet::new();
         for _ in 0..MAX_HOPS {
             let Object::Reference(id) = current else {
                 return current;
             };
+            if !seen.insert(id.number) {
+                return Object::Null;
+            }
             let found = self.base.load(self.table, id.number, self.depth + 1);
             current = found.ok().flatten().unwrap_or_default();
         }
@@ -833,29 +843,89 @@ impl Resolve for TableResolver<'_> {
 }
 
 impl TableResolver<'_> {
-    /// Replaces references inside `object`, down to `levels` levels.
-    fn resolve_inside(&self, object: &Object, levels: usize) -> Object {
-        let object = self.resolve(object);
-        if levels == 0 {
-            return object;
+    /// Replaces references inside `object`, down to `levels` levels, guarding against reference
+    /// cycles and exponential DAG expansion.
+    fn resolve_inside(&self, object: &Object, levels: usize) -> Result<Object, SyntaxError> {
+        let mut active = HashSet::new();
+        let mut budget = MAX_ENCRYPT_NODES;
+        self.resolve_inside_bounded(
+            object,
+            levels.min(MAX_ENCRYPT_DEPTH),
+            &mut active,
+            &mut budget,
+        )
+    }
+
+    fn resolve_inside_bounded(
+        &self,
+        object: &Object,
+        levels: usize,
+        active: &mut HashSet<u32>,
+        budget: &mut usize,
+    ) -> Result<Object, SyntaxError> {
+        if *budget == 0 {
+            return Err(SyntaxError::Damaged(
+                "the encryption dictionary is too large",
+            ));
         }
-        match object {
+        *budget -= 1;
+
+        let mut current = object.clone();
+        let mut chain_ids = Vec::new();
+        let mut resolved = None;
+        for _ in 0..MAX_HOPS {
+            match current {
+                Object::Reference(id) => {
+                    if active.contains(&id.number) || chain_ids.contains(&id.number) {
+                        return Err(SyntaxError::Damaged(
+                            "the encryption dictionary contains a reference cycle",
+                        ));
+                    }
+                    chain_ids.push(id.number);
+                    let found = self.base.load(self.table, id.number, self.depth + 1);
+                    current = found.ok().flatten().unwrap_or_default();
+                }
+                other => {
+                    resolved = Some(other);
+                    break;
+                }
+            }
+        }
+        let Some(object) = resolved else {
+            return Err(SyntaxError::Damaged(
+                "the encryption dictionary reference chain is too deep",
+            ));
+        };
+
+        if levels == 0 {
+            return Ok(object);
+        }
+        for &id in &chain_ids {
+            active.insert(id);
+        }
+        let result = match object {
             Object::Array(items) => {
-                let items: Vec<Object> = items
-                    .iter()
-                    .map(|item| self.resolve_inside(item, levels - 1))
-                    .collect();
-                items.into()
+                let mut out = Vec::with_capacity(items.len().min(*budget + 1));
+                for item in items.iter() {
+                    out.push(self.resolve_inside_bounded(item, levels - 1, active, budget)?);
+                }
+                Ok(out.into())
             }
             Object::Dict(dict) => {
-                let dict: Dict = dict
-                    .iter()
-                    .map(|(key, value)| (key.clone(), self.resolve_inside(value, levels - 1)))
-                    .collect();
-                dict.into()
+                let mut out = Dict::new();
+                for (key, value) in dict.iter() {
+                    let resolved_val =
+                        self.resolve_inside_bounded(value, levels - 1, active, budget)?;
+                    out.insert(key.clone(), resolved_val);
+                }
+                Ok(out.into())
             }
-            other => other,
+            other => Ok(other),
+        };
+        for &id in &chain_ids {
+            active.remove(&id);
         }
+        result
     }
 }
 
@@ -1167,11 +1237,11 @@ impl Base {
             table: &self.table,
             depth: 0,
         };
-        let dict = resolver.resolve_inside(entry, 4);
+        let dict = resolver.resolve_inside(entry, 4)?;
         let dict = dict
             .as_dict()
             .ok_or(SyntaxError::Damaged("the encryption dictionary is missing"))?;
-        let id = resolver.resolve_inside(trailer.get("ID").unwrap_or(&Object::Null), 1);
+        let id = resolver.resolve_inside(trailer.get("ID").unwrap_or(&Object::Null), 1)?;
         let id = id
             .as_array()
             .and_then(<[Object]>::first)
@@ -1332,6 +1402,31 @@ mod tests {
         assert_eq!(object.as_stream().map(|s| s.data.len()), Some(3));
         assert_eq!(open(b"").err(), Some(SyntaxError::NotPdf));
         assert_eq!(open(b"just text").err(), Some(SyntaxError::NotPdf));
+
+        // Cyclic /Encrypt dictionary and exponential /Encrypt DAG expansion must fail fast.
+        let cyclic_encrypt = build(
+            &[CATALOG, TREE, PAGE, "<</Filter/Standard/CF 4 0 R>>"],
+            "/Root 1 0 R/Encrypt 4 0 R",
+        );
+        assert!(open(&cyclic_encrypt).is_err());
+
+        let row5 = format!("[{}]", "6 0 R ".repeat(32));
+        let row6 = format!("[{}]", "7 0 R ".repeat(32));
+        let row7 = format!("[{}]", "8 0 R ".repeat(32));
+        let dag_encrypt = build(
+            &[
+                CATALOG,
+                TREE,
+                PAGE,
+                "<</Filter/Standard/CF 5 0 R>>",
+                &row5,
+                &row6,
+                &row7,
+                "[1 2 3 4]",
+            ],
+            "/Root 1 0 R/Encrypt 4 0 R",
+        );
+        assert!(open(&dag_encrypt).is_err());
     }
 
     #[test]

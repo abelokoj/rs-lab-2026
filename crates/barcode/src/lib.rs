@@ -27,9 +27,11 @@
 
 #![forbid(unsafe_code)]
 
+mod eci;
 mod error;
 mod format;
 mod gf;
+mod gs1;
 mod hri;
 mod image;
 mod oned;

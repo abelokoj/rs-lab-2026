@@ -461,10 +461,32 @@ fn read_table(data: &[u8], position: usize, bias: usize, max_depth: usize) -> Op
     })
 }
 
+/// Upper bound on upfront capacity reserved before reading cross-reference stream rows.
+const MAX_XREF_INITIAL_CAPACITY: usize = 4096;
+
+/// Maximum `/Index` subsection pairs accepted in a single cross-reference stream.
+const MAX_XREF_SUBSECTIONS: usize = 65_536;
+
+fn stream_widths(dict: &Dict) -> Option<[usize; 3]> {
+    let widths: Vec<usize> = dict
+        .get("W")?
+        .as_array()?
+        .iter()
+        .take(3)
+        .map(|width| usize::try_from(width.as_int()?).ok().filter(|w| *w <= 8))
+        .collect::<Option<_>>()?;
+    let [kind_width, second_width, third_width] = widths[..] else {
+        return None;
+    };
+    (kind_width + second_width + third_width > 0).then_some([kind_width, second_width, third_width])
+}
+
 fn read_stream(source: &Source<'_>, view: &[u8], offset: usize, bias: usize) -> Option<Section> {
     let found = parse_indirect(view, offset, source.limits.max_depth)?;
     let start = found.stream_start?;
     let dict = found.object.as_dict()?;
+    let [w0, w1, w2] = stream_widths(dict)?;
+    let row = w0 + w1 + w2;
     let length = dict
         .get("Length")
         .and_then(Object::as_int)
@@ -477,7 +499,15 @@ fn read_stream(source: &Source<'_>, view: &[u8], offset: usize, bias: usize) -> 
         dict: dict.clone(),
         data: StreamData::new(&view[start..end]),
     };
-    let limit = source.limits.max_decoded_stream;
+    let file_len = source.available.map_or(view.len(), |a| a.total_len);
+    let max_entries = file_len
+        .saturating_mul(4)
+        .max(MAX_XREF_INITIAL_CAPACITY)
+        .min((MAX_OBJECT_NUMBER as usize) + 1);
+    let limit = source
+        .limits
+        .max_decoded_stream
+        .min(max_entries.saturating_mul(row));
     let decoded = decode_stream(&stream, &NoReferences, limit).decoded;
     if let Some(error) = &decoded.error {
         source
@@ -485,7 +515,7 @@ fn read_stream(source: &Source<'_>, view: &[u8], offset: usize, bias: usize) -> 
             .warn(format!("cross-reference stream is damaged: {error}"));
     }
     Some(Section {
-        entries: read_stream_entries(dict, &decoded.data, bias)?,
+        entries: read_stream_entries_bounded(dict, &decoded.data, bias, max_entries)?,
         trailer: stream.dict,
         kind: XrefKind::Stream,
         end,
@@ -493,37 +523,55 @@ fn read_stream(source: &Source<'_>, view: &[u8], offset: usize, bias: usize) -> 
 }
 
 /// Reads the entries of a decoded cross-reference stream (ISO 32000-2, 7.5.8.3).
+#[cfg(test)]
 fn read_stream_entries(dict: &Dict, data: &[u8], bias: usize) -> Option<Vec<(u32, Entry)>> {
-    let widths: Vec<usize> = dict
-        .get("W")?
-        .as_array()?
-        .iter()
-        .take(3)
-        .map(|width| usize::try_from(width.as_int()?).ok().filter(|w| *w <= 8))
-        .collect::<Option<_>>()?;
-    let [kind_width, second_width, third_width] = widths[..] else {
-        return None;
-    };
+    read_stream_entries_bounded(dict, data, bias, (MAX_OBJECT_NUMBER as usize) + 1)
+}
+
+fn read_stream_entries_bounded(
+    dict: &Dict,
+    data: &[u8],
+    bias: usize,
+    max_entries: usize,
+) -> Option<Vec<(u32, Entry)>> {
+    let [kind_width, second_width, third_width] = stream_widths(dict)?;
     let row = kind_width + second_width + third_width;
-    if row == 0 {
-        return None;
-    }
     let integer = |object: &Object| u32::try_from(object.as_int()?).ok();
     let size = dict.get("Size").and_then(integer).unwrap_or(u32::MAX);
     let sections: Vec<(u32, u32)> = match dict.get("Index").and_then(Object::as_array) {
-        Some(index) => index
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| Some((integer(&pair[0])?, integer(&pair[1])?)))
-            .collect::<Option<_>>()?,
+        Some(index) => {
+            let pairs = index.as_chunks::<2>().0;
+            if pairs.len() > MAX_XREF_SUBSECTIONS {
+                return None;
+            }
+            pairs
+                .iter()
+                .map(|pair| Some((integer(&pair[0])?, integer(&pair[1])?)))
+                .collect::<Option<_>>()?
+        }
         None => vec![(0, size)],
     };
 
+    let section_total = sections
+        .iter()
+        .fold(0usize, |acc, &(_, c)| acc.saturating_add(c as usize));
+    let hard_cap = max_entries.min((MAX_OBJECT_NUMBER as usize) + 1);
+    let initial_cap = (data.len() / row)
+        .min(section_total)
+        .min(size as usize)
+        .min(hard_cap)
+        .min(MAX_XREF_INITIAL_CAPACITY);
+
     let mut rows = data.chunks_exact(row);
-    let mut entries = Vec::with_capacity(data.len() / row);
+    let mut entries = Vec::with_capacity(initial_cap);
     for (first, count) in sections {
+        if rows.len() == 0 || entries.len() >= hard_cap {
+            break;
+        }
         for (at, fields) in (0..count).zip(&mut rows) {
+            if entries.len() >= hard_cap {
+                break;
+            }
             let (kind, rest) = fields.split_at(kind_width);
             let (second, third) = rest.split_at(second_width);
             let (second, third) = (big_endian(second), big_endian(third));
@@ -629,5 +677,54 @@ mod tests {
         assert_eq!(available.require(5..55), Err(SyntaxError::missing(20..55)));
         assert_eq!(available.require(95..300), Ok(()));
         assert!(Available::prefix(5, 5).normalized(5).is_complete());
+    }
+
+    #[test]
+    fn huge_subsection_and_one_byte_widths_do_not_overallocate() {
+        let mut dict = Dict::new();
+        dict.set("W", [1, 0, 0].map(Object::from).to_vec());
+        dict.set("Size", i64::from(u32::MAX));
+        dict.set(
+            "Index",
+            [0_i64, 2_000_000_000, 500, 1_000_000_000]
+                .map(Object::from)
+                .to_vec(),
+        );
+        let data = [0_u8, 1_u8, 1_u8];
+        let entries = read_stream_entries_bounded(&dict, &data, 0, 16).expect("bounded entries");
+        assert_eq!(entries.len(), 3);
+        assert!(entries.capacity() <= MAX_XREF_INITIAL_CAPACITY);
+        assert_eq!(entries[0].1.location, Location::Free);
+        assert_eq!(entries[1].1.location, Location::Offset(0));
+
+        // Also test a compressed Flate stream with /W [1 0 0] in a small file slice.
+        let big_zeros = vec![1_u8; 200_000];
+        let compressed = rupdf_codec::encode_flate(&big_zeros, 6);
+        let mut raw = b"%PDF-1.7\n".to_vec();
+        let xref_offset = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "1 0 obj<</Type/XRef/W[1 0 0]/Size 200000/Filter/FlateDecode/Length {}>>stream\n",
+                compressed.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&compressed);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let limits = Limits::default();
+        let diagnostics = Diagnostics::new();
+        let src = Source {
+            data: &raw,
+            header: 0,
+            available: None,
+            limits: &limits,
+            diagnostics: &diagnostics,
+        };
+        let section = read_stream(&src, &raw, xref_offset, 0).expect("reads bounded stream");
+        assert!(
+            section.entries.len() <= raw.len() * 4 + MAX_XREF_INITIAL_CAPACITY,
+            "entries should be capped to file bounds, got {}",
+            section.entries.len()
+        );
     }
 }

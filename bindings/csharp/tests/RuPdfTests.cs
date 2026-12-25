@@ -94,7 +94,9 @@ public sealed class RuPdfTests
         Assert.True(pdf.Redo());
 
         string xfdf = pdf.ExportXfdf();
-        Assert.Contains("invoice.total", xfdf);
+        Assert.Contains("<field name=\"invoice\">", xfdf);
+        Assert.Contains("<field name=\"total\">", xfdf);
+        Assert.Contains("420.00", xfdf);
 
         using var sigs = pdf.VerifySignatures();
         Assert.Equal(0, sigs.Count);

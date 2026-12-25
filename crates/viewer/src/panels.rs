@@ -24,9 +24,9 @@ use rupdf_pdf::interactive::{
     make_editable,
 };
 use rupdf_pdf::protect::{
-    AttachmentCheck, KeySigner, RedactOptions, RedactOverlay, RedactionArea, RedactionReport,
-    SignOptions, SignatureReport, VerifyOptions, apply_redact_annotations, clear_signature, redact,
-    sign_document, verify, verify_text_absent,
+    AttachmentCheck, ByteRangeCoverage, ChainEnd, KeySigner, RedactOptions, RedactOverlay,
+    RedactionArea, RedactionReport, SignOptions, SignatureReport, VerifyOptions,
+    apply_redact_annotations, clear_signature, redact, sign_document, verify, verify_text_absent,
 };
 use rupdf_pdf::resource::{Loader, LoaderOptions};
 use rupdf_pdf::syntax::{Edit, File as PdfFile, ObjRef};
@@ -1177,16 +1177,30 @@ impl FormsPanel {
         Ok(edit.commit())
     }
 
-    /// Resets all form fields to their default values (`/DV`).
+    /// Resets all non-signature form fields to their default values (`/DV`).
     ///
     /// # Errors
     ///
     /// Returns [`ViewerError`] if form reset fails.
     pub fn reset_all_fields(file: &PdfFile) -> Result<PdfFile, ViewerError> {
+        let excluded_owned: Vec<String> = Form::new(file)
+            .fields()
+            .into_iter()
+            .filter(|f| {
+                f.is_terminal()
+                    && matches!(f.kind(), Some(FieldKind::Signature | FieldKind::PushButton))
+            })
+            .map(|f| f.full_name().to_owned())
+            .collect();
+        let excluded_refs: Vec<&str> = excluded_owned.iter().map(String::as_str).collect();
+        let scope = if excluded_refs.is_empty() {
+            rupdf_pdf::interactive::ResetScope::All
+        } else {
+            rupdf_pdf::interactive::ResetScope::Exclude(&excluded_refs)
+        };
         let mut edit = Edit::new(file);
         let mut appearances = Appearances::new(LoaderOptions::default());
-        let _ = FormEdit::new(&mut edit)
-            .reset(rupdf_pdf::interactive::ResetScope::All, &mut appearances)?;
+        let _ = FormEdit::new(&mut edit).reset(scope, &mut appearances)?;
         appearances.finish(&mut edit)?;
         Ok(edit.commit())
     }
@@ -1354,6 +1368,8 @@ pub struct SignaturesPanel {
     pub reports: Vec<SignatureReport>,
     /// Verification options (caller-supplied trust roots, validation time, etc.).
     pub verify_options: VerifyOptions,
+    /// Optional target signature field selected for signing.
+    pub target_field: Option<String>,
     /// Pending PKCS#12 file selected via OS file dialog (`rfd`), awaiting password & signing.
     pub pending_pkcs12: Option<PathBuf>,
     /// Optional reason/location for new signatures.
@@ -1450,6 +1466,64 @@ impl SignaturesPanel {
         self.refresh_and_verify(&cleared);
         self.status_message = Some(format!("Cleared signature '{field_name}'"));
         Ok(cleared)
+    }
+
+    /// Formats the trust chain status of a [`SignatureReport`] for UI display.
+    #[must_use]
+    pub fn format_trust_summary(report: &SignatureReport) -> String {
+        let Some(chain) = &report.chain else {
+            return "Trust: No chain".to_owned();
+        };
+        if chain.leads_to_supplied_root() {
+            return "Trust: Trusted root".to_owned();
+        }
+        let end_label = match chain.end {
+            ChainEnd::SuppliedRoot => "Supplied root",
+            ChainEnd::UnknownRoot => "Unknown/self-signed root",
+            ChainEnd::MissingIssuer => "Missing issuer",
+            _ => "Unverified chain",
+        };
+        if chain.problems.is_empty() {
+            format!("Trust: {end_label}")
+        } else {
+            format!("Trust: {end_label} ({} issue(s))", chain.problems.len())
+        }
+    }
+
+    /// Formats the `/ByteRange` file coverage status of a [`SignatureReport`] for UI display.
+    #[must_use]
+    pub fn format_coverage_summary(report: &SignatureReport) -> String {
+        match &report.coverage {
+            ByteRangeCoverage::WholeFile => "Coverage: Whole file".to_owned(),
+            ByteRangeCoverage::SignedRevision { .. } => "Coverage: Signed revision".to_owned(),
+            ByteRangeCoverage::Incomplete { gaps, .. } => {
+                format!("Coverage: Incomplete ({} gap(s))", gaps.len())
+            }
+            ByteRangeCoverage::Invalid(reason) => format!("Coverage: Invalid ({reason})"),
+            _ => "Coverage: Unknown".to_owned(),
+        }
+    }
+
+    /// Formats post-signature modification status of a [`SignatureReport`] for UI display.
+    #[must_use]
+    pub fn format_later_changes_summary(report: &SignatureReport) -> String {
+        if !report.later_changes.has_changes {
+            return "Later changes: None".to_owned();
+        }
+        if report.later_changes.allowed_by_locks {
+            format!(
+                "Later changes: {} permitted",
+                report.later_changes.changes.len()
+            )
+        } else {
+            let count = report
+                .later_changes
+                .disallowed_reasons
+                .len()
+                .max(report.later_changes.changes.len())
+                .max(1);
+            format!("Later changes: {count} disallowed")
+        }
     }
 }
 
@@ -1552,6 +1626,7 @@ type JsEvalOutput = (String, Vec<JsLogEntry>, PdfFile);
 type JsActionOutput = (Vec<ActionEffect>, Vec<JsLogEntry>, PdfFile);
 type JsCommitOutput = (CommitOutcome, Vec<JsLogEntry>, PdfFile);
 type JsKeystrokeOutput = (KeystrokeOutcome, Vec<JsLogEntry>);
+type JsCustomTask = Box<dyn FnOnce(&mut ScriptEngine, &Arc<Mutex<Vec<JsLogEntry>>>) + Send>;
 
 enum JsRequest {
     SyncFile(PdfFile),
@@ -1584,6 +1659,7 @@ enum JsRequest {
         input: KeystrokeInput,
         reply: JsReply<JsKeystrokeOutput>,
     },
+    Custom(JsCustomTask),
     Shutdown,
 }
 
@@ -1598,6 +1674,14 @@ impl fmt::Debug for JsWorker {
         f.debug_struct("JsWorker").finish_non_exhaustive()
     }
 }
+
+/// Result returned by [`JsWorker::interact`]: restored [`Interaction`], committed step result,
+/// and console log lines printed during script execution.
+pub type JsInteractOutput<R> = (
+    Interaction,
+    Result<(R, PdfFile), ViewerError>,
+    Vec<JsLogEntry>,
+);
 
 impl JsWorker {
     /// Spawns a sandboxed `JavaScript` worker thread with an 8 MiB stack and strict step/memory
@@ -1716,6 +1800,9 @@ impl JsWorker {
                                 .keystroke(field_id, &input)
                                 .map(|outcome| (outcome, drain_logs(&logs)));
                             let _ = reply.send(res.map_err(ViewerError::Interactive));
+                        }
+                        JsRequest::Custom(task) => {
+                            task(&mut engine, &logs);
                         }
                     }
                 }
@@ -1908,6 +1995,46 @@ impl JsWorker {
         reply_rx
             .recv()
             .map_err(|_| ViewerError::InvalidState("JS worker disconnected".to_owned()))?
+    }
+
+    /// Runs an [`Interaction`] step against the live sandboxed [`ScriptEngine`] on the dedicated
+    /// JS thread, returning the updated [`Interaction`], committed [`PdfFile`] snapshot, and any
+    /// console log lines printed by widget/button scripts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if the JS worker thread has stopped or disconnected.
+    pub fn interact<R: Send + 'static>(
+        &self,
+        mut interaction: Interaction,
+        work: impl FnOnce(
+            &mut Interaction,
+            &mut ScriptEngine,
+        ) -> Result<R, rupdf_pdf::interactive::InteractiveError>
+        + Send
+        + 'static,
+    ) -> Result<JsInteractOutput<R>, ViewerError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let tx = self
+                .tx
+                .lock()
+                .map_err(|_| ViewerError::InvalidState("JS worker lock poisoned".to_owned()))?;
+            tx.send(JsRequest::Custom(Box::new(move |engine, logs_buf| {
+                let res = work(&mut interaction, engine)
+                    .and_then(|out| Ok((out, engine.commit()?)))
+                    .map_err(ViewerError::Interactive);
+                let drained = logs_buf
+                    .lock()
+                    .map(|mut guard| std::mem::take(&mut *guard))
+                    .unwrap_or_default();
+                let _ = reply_tx.send((interaction, res, drained));
+            })))
+            .map_err(|_| ViewerError::InvalidState("JS worker stopped".to_owned()))?;
+        }
+        reply_rx
+            .recv()
+            .map_err(|_| ViewerError::InvalidState("JS worker disconnected".to_owned()))
     }
 }
 

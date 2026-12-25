@@ -18,6 +18,7 @@ pub struct Sink(Kind);
 enum Kind {
     Stream(Box<dyn Write + Send>),
     Files(PagePattern),
+    Discard,
 }
 
 impl fmt::Debug for Sink {
@@ -25,6 +26,7 @@ impl fmt::Debug for Sink {
         match &self.0 {
             Kind::Stream(_) => f.write_str("Sink::Stream"),
             Kind::Files(pattern) => f.debug_tuple("Sink::Files").field(pattern).finish(),
+            Kind::Discard => f.write_str("Sink::Discard"),
         }
     }
 }
@@ -53,11 +55,18 @@ impl Sink {
         (Self::stream(buffer.clone()), buffer)
     }
 
+    /// Discards all written bytes while allowing any number of pages.
+    #[must_use]
+    pub fn discard() -> Self {
+        Self(Kind::Discard)
+    }
+
     /// Opens the one output of a format that keeps all pages together.
     pub(crate) fn into_single(self) -> io::Result<Box<dyn Write + Send>> {
         Ok(match self.0 {
             Kind::Stream(out) => out,
             Kind::Files(pattern) => Box::new(create(&pattern.path)?),
+            Kind::Discard => Box::new(io::sink()),
         })
     }
 
@@ -70,11 +79,16 @@ impl Sink {
 
     /// Returns `true` when each page can have its own file.
     pub(crate) fn has_files(&self) -> bool {
-        matches!(self.0, Kind::Files(_))
+        matches!(self.0, Kind::Files(_) | Kind::Discard)
     }
 }
 
 fn create(path: &Path) -> io::Result<BufWriter<File>> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     File::create(path).map(BufWriter::new)
 }
 
@@ -101,13 +115,14 @@ impl PageFiles {
             }
             Kind::Stream(out) => Ok(PageOut::Stream(out)),
             Kind::Files(pattern) => Ok(PageOut::File(create(&pattern.page(self.count))?)),
+            Kind::Discard => Ok(PageOut::Discard),
         }
     }
 
     /// Returns the file name of page `number`, counted from 1, for links between pages.
     pub(crate) fn name(&self, number: usize) -> Option<String> {
         match &self.kind {
-            Kind::Stream(_) => None,
+            Kind::Stream(_) | Kind::Discard => None,
             Kind::Files(pattern) => {
                 let name = pattern.page(number).file_name()?.to_str()?.to_owned();
                 Some(name)
@@ -120,6 +135,7 @@ impl PageFiles {
 pub(crate) enum PageOut<'a> {
     Stream(&'a mut Box<dyn Write + Send>),
     File(BufWriter<File>),
+    Discard,
 }
 
 impl Write for PageOut<'_> {
@@ -127,6 +143,7 @@ impl Write for PageOut<'_> {
         match self {
             Self::Stream(out) => out.write(data),
             Self::File(out) => out.write(data),
+            Self::Discard => Ok(data.len()),
         }
     }
 
@@ -134,6 +151,7 @@ impl Write for PageOut<'_> {
         match self {
             Self::Stream(out) => out.flush(),
             Self::File(out) => out.flush(),
+            Self::Discard => Ok(()),
         }
     }
 }

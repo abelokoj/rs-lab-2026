@@ -13,6 +13,7 @@ use super::ProtectError;
 use super::fields::form;
 use super::read;
 use crate::content::{AppearanceBuilder, AppearanceRequest};
+use crate::interactive::InteractiveAppearances;
 use crate::syntax::{Dict, Edit, File, Name, Object, Stream};
 
 const FLATE_LEVEL: u8 = 6;
@@ -94,6 +95,7 @@ pub fn bake(
     let mut edit = Edit::new(file);
     let mut report = BakeReport::default();
     let mut baked_widget_ids: HashSet<u32> = HashSet::new();
+    let mut fallback_builder: Option<InteractiveAppearances> = None;
 
     for page_index in pages {
         cancel.check()?;
@@ -113,32 +115,13 @@ pub fn bake(
         let mut resources = Dict::clone(&read::page_resources(&snapshot, &page));
         let mut xobjects = read::dict(&snapshot, &resources, "XObject");
         let mut ext_gstates = read::dict(&snapshot, &resources, "ExtGState");
-        let mut kept_annots = Vec::with_capacity(annots.len());
+        let mut properties = read::dict(&snapshot, &resources, "Properties");
+        let mut kept_annots: Vec<Object> = Vec::with_capacity(annots.len());
+        let mut pending_popups: Vec<(Option<u32>, Object)> = Vec::new();
         let mut draw_ops = String::new();
         let mut counter = 0_usize;
         let mut baked_parent_ids: HashSet<u32> = HashSet::new();
         let mut changed_page = false;
-
-        // First pass: determine which non-popup annotations are baked.
-        for item in &annots {
-            let resolved = snapshot.resolve(item);
-            let Some(dict) = resolved.as_dict() else {
-                continue;
-            };
-            let subtype = read::name(&snapshot, dict, "Subtype").unwrap_or_default();
-            if subtype == "Popup" {
-                continue;
-            }
-            let is_widget = subtype == "Widget";
-            let should_bake = if is_widget {
-                options.forms
-            } else {
-                options.annotations
-            };
-            if should_bake && let Some(id) = item.as_reference() {
-                baked_parent_ids.insert(id.number);
-            }
-        }
 
         for item in annots {
             let resolved = snapshot.resolve(&item);
@@ -147,16 +130,19 @@ pub fn bake(
                 continue;
             };
             let subtype = read::name(&snapshot, dict, "Subtype").unwrap_or_default();
+
+            // Never flatten or delete clickable links.
+            if subtype == "Link" {
+                kept_annots.push(item);
+                continue;
+            }
+            // Defer popups until we know whether their parent annotation was actually baked.
             if subtype == "Popup" {
-                let parent_baked = dict
+                let parent_id = dict
                     .get("Parent")
                     .and_then(Object::as_reference)
-                    .is_some_and(|p| baked_parent_ids.contains(&p.number));
-                if parent_baked || options.annotations {
-                    changed_page = true;
-                    continue;
-                }
-                kept_annots.push(item);
+                    .map(|p| p.number);
+                pending_popups.push((parent_id, item));
                 continue;
             }
 
@@ -171,6 +157,61 @@ pub fn bake(
                 continue;
             }
 
+            if !is_visible(&snapshot, dict, options.usage) {
+                // Non-visual interactive/container annotations lacking `/AP` remain intact;
+                // explicitly hidden visual annotations flatten to nothing.
+                if is_non_visual_subtype(&subtype) && normal_appearance(&snapshot, dict).is_none() {
+                    kept_annots.push(item);
+                } else {
+                    changed_page = true;
+                    if is_widget {
+                        report.baked_widgets += 1;
+                        if let Some(id) = item.as_reference() {
+                            baked_widget_ids.insert(id.number);
+                        }
+                    } else {
+                        report.baked_annotations += 1;
+                        if let Some(id) = item.as_reference() {
+                            baked_parent_ids.insert(id.number);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let existing = normal_appearance(&snapshot, dict);
+            let req = AppearanceRequest {
+                file: &snapshot,
+                page: &page,
+                annotation: dict,
+                id: item.as_reference(),
+                existing: existing.as_ref().map(|(_, s)| s),
+            };
+            let built = match options.appearance_builder.as_deref() {
+                Some(builder) => builder.build(&req),
+                None => fallback_builder
+                    .get_or_insert_with(InteractiveAppearances::default)
+                    .build(&req),
+            };
+
+            let appearance_obj = match built {
+                Some(stream) => Some((edit.add(Stream::clone(&stream)).into(), stream)),
+                None => existing,
+            };
+
+            let (Some((form_ref, appearance)), Some(rect)) =
+                (appearance_obj, read::rect(&snapshot, dict, "Rect"))
+            else {
+                // Keep annotations that lack an appearance and could not generate one (such as
+                // non-visual multimedia/container annotations) rather than silently deleting them.
+                kept_annots.push(item);
+                continue;
+            };
+            let Some(mut placement) = fit_appearance(&snapshot, &appearance, rect) else {
+                kept_annots.push(item);
+                continue;
+            };
+
             changed_page = true;
             if is_widget {
                 report.baked_widgets += 1;
@@ -179,37 +220,11 @@ pub fn bake(
                 }
             } else {
                 report.baked_annotations += 1;
+                if let Some(id) = item.as_reference() {
+                    baked_parent_ids.insert(id.number);
+                }
             }
 
-            if !is_visible(&snapshot, dict, options.usage) {
-                continue;
-            }
-
-            let existing = normal_appearance(&snapshot, dict);
-            let built = options.appearance_builder.as_deref().and_then(|builder| {
-                builder.build(&AppearanceRequest {
-                    file: &snapshot,
-                    page: &page,
-                    annotation: dict,
-                    id: item.as_reference(),
-                    existing: existing.as_ref().map(|(_, s)| s),
-                })
-            });
-
-            let appearance_obj = match built {
-                Some(stream) => Some((edit.add(Stream::clone(&stream)).into(), stream)),
-                None => existing,
-            };
-
-            let Some((form_ref, appearance)) = appearance_obj else {
-                continue;
-            };
-            let Some(rect) = read::rect(&snapshot, dict, "Rect") else {
-                continue;
-            };
-            let Some(mut placement) = fit_appearance(&snapshot, &appearance, rect) else {
-                continue;
-            };
             let flags = read::int(&snapshot, dict, "F").unwrap_or(0);
             if flags & FLAG_NO_ROTATE != 0 && rotation != 0 {
                 placement = placement
@@ -221,6 +236,14 @@ pub fn bake(
             let xobj_name = fresh_name(&xobjects, "RuBake", &mut counter);
             xobjects.insert(xobj_name.clone(), form_ref);
 
+            let oc_prop = dict.get("OC").cloned().map(|oc_obj| {
+                let prop_name = fresh_name(&properties, "RuBakeOC", &mut counter);
+                properties.insert(prop_name.clone(), oc_obj);
+                prop_name
+            });
+            if let Some(prop_name) = &oc_prop {
+                draw_ops.push_str(&format!("/OC /{} BDC\n", prop_name.to_text()));
+            }
             draw_ops.push_str("q\n");
             if let Some(bm) = read::name(&snapshot, dict, "BM")
                 && bm != "Normal"
@@ -244,6 +267,21 @@ pub fn bake(
                 num(placement.f),
                 xobj_name.to_text()
             ));
+            if oc_prop.is_some() {
+                draw_ops.push_str("EMC\n");
+            }
+        }
+
+        for (parent_id, popup_item) in pending_popups {
+            let drop_popup = match parent_id {
+                Some(pid) => baked_parent_ids.contains(&pid),
+                None => options.annotations,
+            };
+            if drop_popup {
+                changed_page = true;
+            } else {
+                kept_annots.push(popup_item);
+            }
         }
 
         if !changed_page {
@@ -270,6 +308,9 @@ pub fn bake(
             if !ext_gstates.is_empty() {
                 resources.set("ExtGState", ext_gstates);
             }
+            if !properties.is_empty() {
+                resources.set("Properties", properties);
+            }
             edit.update_dict(page_id, |dict| {
                 dict.set("Contents", new_content);
                 dict.set("Resources", resources);
@@ -287,10 +328,17 @@ pub fn bake(
 
     // Prune baked widgets from /AcroForm /Fields (and remove /AcroForm if completely baked).
     if options.forms && !baked_widget_ids.is_empty() {
-        prune_acroform(&mut edit, &baked_widget_ids, options.pages.is_none());
+        prune_acroform(&mut edit, &baked_widget_ids);
     }
 
     Ok((edit.commit(), report))
+}
+
+fn is_non_visual_subtype(subtype: &str) -> bool {
+    matches!(
+        subtype,
+        "Link" | "Popup" | "Movie" | "Screen" | "3D" | "RichMedia" | "TrapNet"
+    )
 }
 
 fn is_visible(file: &File, annot: &Dict, usage: Usage) -> bool {
@@ -347,16 +395,10 @@ fn fresh_name(dict: &Dict, prefix: &str, counter: &mut usize) -> Name {
     }
 }
 
-fn prune_acroform(edit: &mut Edit, baked_widgets: &HashSet<u32>, baked_all_pages: bool) {
+fn prune_acroform(edit: &mut Edit, baked_widgets: &HashSet<u32>) {
     let file = edit.file().clone();
     let mut acro = form(&file);
     if acro.is_empty() {
-        return;
-    }
-    if baked_all_pages {
-        edit.update_root(|root| {
-            root.remove("AcroForm");
-        });
         return;
     }
     let fields = read::array(&file, &acro, "Fields");
@@ -442,5 +484,33 @@ mod tests {
         assert_eq!((rep2.baked_annotations, rep2.baked_widgets), (1, 1));
         assert!(read::array(&all, all.page(0).expect("p").dict(), "Annots").is_empty());
         assert!(!all.root().contains_key("AcroForm"));
+    }
+
+    #[test]
+    fn bake_preserves_links_generates_missing_appearances_and_keeps_non_visual_annots() {
+        // Object 5: /Link annotation (must be preserved).
+        // Object 6: /Square annotation WITHOUT /AP (appearance must be generated and baked!).
+        // Object 7: /Movie annotation WITHOUT /AP (non-visual, cannot generate AP -> must be kept!).
+        let objects = "\
+            5 0 obj<</Type/Annot/Subtype/Link/Rect[10 10 60 25]/A<</S/URI/URI(https://example.com)>>>>endobj \
+            6 0 obj<</Type/Annot/Subtype/Square/Rect[10 30 60 55]/C[1 0 0]/BS<</W 2>>>>endobj \
+            7 0 obj<</Type/Annot/Subtype/Movie/Rect[10 60 60 85]/T(Clip)>>endobj";
+        let file = page_file_with("", "/Annots[5 0 R 6 0 R 7 0 R]", "BT ET", objects);
+
+        let (baked, report) =
+            bake(&file, &BakeOptions::default(), &CancelToken::default()).expect("bakes");
+        assert_eq!(report.baked_annotations, 1);
+        assert!(
+            page_text(&baked, 0).contains("Do"),
+            "generated Square appearance should be drawn into page content"
+        );
+
+        let kept = read::array(&baked, baked.page(0).expect("page").dict(), "Annots");
+        let kept_subtypes: Vec<String> = kept
+            .iter()
+            .filter_map(|o| baked.resolve(o).as_dict().cloned())
+            .filter_map(|d| read::name(&baked, &d, "Subtype"))
+            .collect();
+        assert_eq!(kept_subtypes, vec!["Link".to_owned(), "Movie".to_owned()]);
     }
 }

@@ -31,7 +31,7 @@ use crate::geometry::PyRect;
 
 fn default_appearances() -> Appearances {
     let mut opts = LoaderOptions::default();
-    opts.fonts = Arc::new(FontLibrary::new());
+    opts.fonts = Arc::new(FontLibrary::new().with_system_fonts());
     opts.cmaps = Arc::new(NoCMaps);
     Appearances::new(opts)
 }

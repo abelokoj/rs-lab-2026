@@ -58,7 +58,7 @@ pub enum AsciiMode {
     FullAscii,
 }
 
-/// GS1 formatting mode for `Code128` (`GS1-128` FNC1 prefix) and `DataBar`.
+/// GS1 formatting mode for `Code128` (`GS1-128`), `DataMatrix`, `QrCode`, `Aztec`, and `DataBar`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Gs1Mode {
     /// Plain payload encoding.

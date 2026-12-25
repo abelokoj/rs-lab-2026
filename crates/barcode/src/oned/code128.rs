@@ -207,6 +207,13 @@ fn optimal_codewords(tokens: &[u16]) -> Result<Vec<u8>, BarcodeError> {
                             best_cost = cost;
                             best_choice = (i + 1, 0, 2, [CODE_SHIFT, encode_char_b(tok)]);
                         }
+                    } else if (0x80..=0xFF).contains(&tok) && can_encode_a(tok - 0x80) {
+                        // FNC4 (101 in Set A) shifts one character into ISO-8859-1 128..=255.
+                        let cost = 2 + dp[i + 1][0];
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_choice = (i + 1, 0, 2, [CODE_A, encode_char_a(tok - 0x80)]);
+                        }
                     }
                 }
                 1 => {
@@ -222,6 +229,13 @@ fn optimal_codewords(tokens: &[u16]) -> Result<Vec<u8>, BarcodeError> {
                         if cost < best_cost {
                             best_cost = cost;
                             best_choice = (i + 1, 1, 2, [CODE_SHIFT, encode_char_a(tok)]);
+                        }
+                    } else if (0x80..=0xFF).contains(&tok) && can_encode_b(tok - 0x80) {
+                        // FNC4 (100 in Set B) shifts one character into ISO-8859-1 128..=255.
+                        let cost = 2 + dp[i + 1][1];
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_choice = (i + 1, 1, 2, [CODE_B, encode_char_b(tok - 0x80)]);
                         }
                     }
                 }
@@ -277,7 +291,7 @@ fn optimal_codewords(tokens: &[u16]) -> Result<Vec<u8>, BarcodeError> {
     if dp[0][best_start] >= INF {
         return Err(BarcodeError::invalid_input(
             BarcodeFormat::Code128,
-            "payload contains characters outside ASCII 0..=127",
+            "payload contains characters outside ISO-8859-1 0..=255",
         ));
     }
 
@@ -316,21 +330,33 @@ pub(crate) fn encode(text: &str, options: &EncodeOptions) -> Result<BarcodeSymbo
             "payload cannot be empty",
         ));
     }
-    let mut tokens = Vec::with_capacity(text.len() + 2);
-    if options.gs1 == Gs1Mode::Gs1 {
-        tokens.push(TOKEN_FNC1);
-    }
+    let mut latin1 = Vec::with_capacity(text.len());
     for ch in text.chars() {
-        if ch == '\u{001D}' {
-            // ASCII GS is used as FNC1 separator in GS1-128 strings.
-            tokens.push(TOKEN_FNC1);
-        } else if ch.is_ascii() {
-            tokens.push(u16::from(ch as u8));
+        let cp = u32::from(ch);
+        if cp <= 0xFF {
+            latin1.push(cp as u8);
         } else {
             return Err(BarcodeError::invalid_input(
                 BarcodeFormat::Code128,
-                format!("non-ASCII character {ch:?}"),
+                format!("character {ch:?} is outside ISO-8859-1 0..=255"),
             ));
+        }
+    }
+
+    let mut tokens = Vec::with_capacity(latin1.len() + 2);
+    if options.gs1 == Gs1Mode::Gs1 {
+        let gs1_bytes = crate::gs1::prepare_gs1_bytes(BarcodeFormat::Code128, &latin1)?;
+        tokens.push(TOKEN_FNC1);
+        for b in gs1_bytes {
+            if b == 0x1D {
+                tokens.push(TOKEN_FNC1);
+            } else {
+                tokens.push(u16::from(b));
+            }
+        }
+    } else {
+        for b in latin1 {
+            tokens.push(u16::from(b));
         }
     }
 
@@ -374,7 +400,7 @@ fn is_stop(runs: &[Run]) -> Option<f32> {
     }
 }
 
-fn decode_codeword_stream(codewords: &[u8]) -> Option<String> {
+fn decode_codeword_stream(codewords: &[u8]) -> Option<(String, Vec<u8>)> {
     if codewords.len() < 2 {
         return None;
     }
@@ -385,8 +411,28 @@ fn decode_codeword_stream(codewords: &[u8]) -> Option<String> {
         _ => return None,
     };
     let mut out = String::new();
+    let mut raw_bytes = Vec::new();
     let mut shift = false;
     let mut gs1 = false;
+    // ISO/IEC 15417 Clause 4.4.4 + Annex D: single FNC4 shifts next char +128; two consecutive
+    // FNC4s toggle permanent +128 Latin-1 latch; single FNC4 while latched drops one char to 0..127.
+    let mut fnc4_latch = false;
+    let mut fnc4_shift = false;
+    let mut prev_was_fnc4 = false;
+
+    let emit_byte = |base: u8,
+                     fnc4_latch: bool,
+                     fnc4_shift: &mut bool,
+                     prev_was_fnc4: &mut bool,
+                     out: &mut String,
+                     raw: &mut Vec<u8>| {
+        *prev_was_fnc4 = false;
+        let high = fnc4_latch ^ *fnc4_shift;
+        *fnc4_shift = false;
+        let byte = if high { base | 0x80 } else { base };
+        out.push(char::from(byte));
+        raw.push(byte);
+    };
 
     for (idx, &cw) in codewords[1..].iter().enumerate() {
         let active_set = if shift {
@@ -401,55 +447,137 @@ fn decode_codeword_stream(codewords: &[u8]) -> Option<String> {
         };
         match active_set {
             CodeSet::A => match cw {
-                0..=63 => out.push((cw + 32) as char),
-                64..=95 => out.push((cw - 64) as char),
-                CODE_SHIFT => shift = true,
-                CODE_B => set = CodeSet::B,
-                CODE_C => set = CodeSet::C,
+                0..=63 => emit_byte(
+                    cw + 32,
+                    fnc4_latch,
+                    &mut fnc4_shift,
+                    &mut prev_was_fnc4,
+                    &mut out,
+                    &mut raw_bytes,
+                ),
+                64..=95 => emit_byte(
+                    cw - 64,
+                    fnc4_latch,
+                    &mut fnc4_shift,
+                    &mut prev_was_fnc4,
+                    &mut out,
+                    &mut raw_bytes,
+                ),
+                CODE_SHIFT => {
+                    prev_was_fnc4 = false;
+                    shift = true;
+                }
+                CODE_B => {
+                    prev_was_fnc4 = false;
+                    set = CodeSet::B;
+                }
+                CODE_C => {
+                    prev_was_fnc4 = false;
+                    set = CodeSet::C;
+                }
+                CODE_A => {
+                    // FNC4 in Code Set A.
+                    if prev_was_fnc4 {
+                        fnc4_latch = !fnc4_latch;
+                        fnc4_shift = false;
+                        prev_was_fnc4 = false;
+                    } else {
+                        fnc4_shift = true;
+                        prev_was_fnc4 = true;
+                    }
+                }
                 CODE_FNC1 => {
+                    prev_was_fnc4 = false;
                     if idx == 0 {
                         gs1 = true;
                     } else if gs1 {
                         out.push('\u{001D}');
+                        raw_bytes.push(0x1D);
                     }
                 }
-                96 | 97 | 101 => {}
+                96 | 97 => {
+                    prev_was_fnc4 = false;
+                }
                 _ => return None,
             },
             CodeSet::B => match cw {
-                0..=95 => out.push((cw + 32) as char),
-                CODE_SHIFT => shift = true,
-                CODE_A => set = CodeSet::A,
-                CODE_C => set = CodeSet::C,
+                0..=95 => emit_byte(
+                    cw + 32,
+                    fnc4_latch,
+                    &mut fnc4_shift,
+                    &mut prev_was_fnc4,
+                    &mut out,
+                    &mut raw_bytes,
+                ),
+                CODE_SHIFT => {
+                    prev_was_fnc4 = false;
+                    shift = true;
+                }
+                CODE_A => {
+                    prev_was_fnc4 = false;
+                    set = CodeSet::A;
+                }
+                CODE_C => {
+                    prev_was_fnc4 = false;
+                    set = CodeSet::C;
+                }
+                CODE_B => {
+                    // FNC4 in Code Set B.
+                    if prev_was_fnc4 {
+                        fnc4_latch = !fnc4_latch;
+                        fnc4_shift = false;
+                        prev_was_fnc4 = false;
+                    } else {
+                        fnc4_shift = true;
+                        prev_was_fnc4 = true;
+                    }
+                }
                 CODE_FNC1 => {
+                    prev_was_fnc4 = false;
                     if idx == 0 {
                         gs1 = true;
                     } else if gs1 {
                         out.push('\u{001D}');
+                        raw_bytes.push(0x1D);
                     }
                 }
-                96 | 97 | 100 => {}
+                96 | 97 => {
+                    prev_was_fnc4 = false;
+                }
                 _ => return None,
             },
             CodeSet::C => match cw {
                 0..=99 => {
-                    out.push((b'0' + cw / 10) as char);
-                    out.push((b'0' + cw % 10) as char);
+                    prev_was_fnc4 = false;
+                    let d0 = b'0' + cw / 10;
+                    let d1 = b'0' + cw % 10;
+                    out.push(char::from(d0));
+                    out.push(char::from(d1));
+                    raw_bytes.push(d0);
+                    raw_bytes.push(d1);
                 }
-                CODE_B => set = CodeSet::B,
-                CODE_A => set = CodeSet::A,
+                CODE_B => {
+                    prev_was_fnc4 = false;
+                    set = CodeSet::B;
+                }
+                CODE_A => {
+                    prev_was_fnc4 = false;
+                    set = CodeSet::A;
+                }
                 CODE_FNC1 => {
+                    prev_was_fnc4 = false;
                     if idx == 0 {
                         gs1 = true;
                     } else if gs1 {
                         out.push('\u{001D}');
+                        raw_bytes.push(0x1D);
                     }
                 }
                 _ => return None,
             },
         }
     }
-    Some(out)
+    Some((out, raw_bytes))
 }
 
 /// Scans a horizontal run sequence for a valid Code 128 symbol.
@@ -510,13 +638,12 @@ pub(crate) fn decode_row(runs: &[Run]) -> Option<RowDecode> {
         if (sum % 103) as u8 != check {
             continue;
         }
-        let Some(text) = decode_codeword_stream(&codewords) else {
+        let Some((text, raw_bytes)) = decode_codeword_stream(&codewords) else {
             continue;
         };
         let start_x = runs[start_idx].start as f32;
         let last_bar = runs[pos - 1];
         let end_x = (last_bar.start + last_bar.len) as f32;
-        let raw_bytes = text.as_bytes().to_vec();
         return Some(RowDecode {
             format: BarcodeFormat::Code128,
             text,
@@ -533,6 +660,7 @@ pub(crate) fn decode_row(runs: &[Run]) -> Option<RowDecode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{DecodeOptions, decode_pixmap};
 
     #[test]
     fn all_106_code128_patterns_valid_and_unique() {
@@ -547,5 +675,63 @@ mod tests {
         }
         let stop_total: u8 = STOP_PATTERN.iter().sum();
         assert_eq!(stop_total, 13);
+    }
+
+    #[test]
+    fn iso_15417_aim_reference_modules_and_fnc4_latin1_and_gs1_128() {
+        // 1. Published ISO/IEC 15417 Set B reference vector for "AIM":
+        //    START_B(104), 'A'(33), 'I'(41), 'M'(45), check = (104 + 33 + 82 + 135) % 103 = 45, STOP.
+        let sym = encode("AIM", &EncodeOptions::default()).expect("encode AIM");
+        let expected_bits = concat!(
+            "11010010000",   // 104: [2,1,1,2,1,4]
+            "10100011000",   // 33:  [1,1,1,3,2,3]
+            "11000100010",   // 41:  [2,3,1,3,1,1]
+            "10111011000",   // 45:  [1,1,3,1,2,3]
+            "10111011000",   // 45 (Mod-103 check)
+            "1100011101011"  // STOP: [2,3,3,1,1,1,2]
+        );
+        let got_bits: String = sym
+            .modules()
+            .iter()
+            .map(|&b| if b != 0 { '1' } else { '0' })
+            .collect();
+        assert_eq!(got_bits, expected_bits);
+
+        // 2. BAR-17: FNC4 single-shift and double-FNC4 latch/unlatch decoding + Latin-1 encoding.
+        let single_shift = [START_B, 67, 65, 70, CODE_B, 73]; // "caf" + FNC4 + ('i' | 0x80 = 0xE9)
+        let (txt, raw) = decode_codeword_stream(&single_shift).expect("FNC4 single shift");
+        assert_eq!(txt, "caf\u{00e9}");
+        assert_eq!(raw, b"caf\xe9");
+
+        // Double FNC4 latches +128, single FNC4 temporarily reverts one char to ASCII, double FNC4 unlatches.
+        let latch_seq = [
+            START_B, CODE_B, CODE_B, 73, 84, CODE_B, 33, 73, CODE_B, CODE_B, 34,
+        ];
+        let (ltxt, lraw) = decode_codeword_stream(&latch_seq).expect("FNC4 latch/unlatch");
+        assert_eq!(ltxt, "\u{00e9}\u{00f4}A\u{00e9}B");
+        assert_eq!(lraw, vec![0xE9, 0xF4, b'A', 0xE9, b'B']);
+
+        let cafe_sym = encode("caf\u{00e9}", &EncodeOptions::default()).expect("encode cafe");
+        let cafe_dec = decode_pixmap(
+            &cafe_sym.to_pixmap(4).expect("pm"),
+            &DecodeOptions::default(),
+        )
+        .expect("decode cafe");
+        assert_eq!(cafe_dec[0].text, "caf\u{00e9}");
+        assert_eq!(cafe_dec[0].raw_bytes, b"caf\xe9");
+
+        // 3. BAR-16: GS1-128 bracketed AI strips parentheses and inserts FNC1 after variable AIs only.
+        let gs1_opts = EncodeOptions {
+            gs1: Gs1Mode::Gs1,
+            ..Default::default()
+        };
+        let gs1_sym = encode("(01)09501101530003(17)261231(10)LOT1(21)99", &gs1_opts)
+            .expect("encode GS1-128");
+        let gs1_dec = decode_pixmap(
+            &gs1_sym.to_pixmap(4).expect("pm"),
+            &DecodeOptions::default(),
+        )
+        .expect("decode GS1-128");
+        assert_eq!(gs1_dec[0].text, "01095011015300031726123110LOT1\x1D2199");
     }
 }

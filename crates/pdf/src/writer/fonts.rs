@@ -21,6 +21,7 @@ use super::conformance::WriterConformanceState;
 use super::error::WritePdfError;
 use super::objects::{Target, matrix_array, pack, real32, rect_array};
 use super::options::PdfALevel;
+use super::page_device::LocalResources;
 use crate::syntax::object::int;
 use crate::syntax::{Dict, ObjRef, Object, PdfString};
 
@@ -140,7 +141,6 @@ struct Type3GlyphData {
     width_1000: f32,
     bbox_1000: Rect,
     char_proc: Vec<u8>,
-    resources: Dict,
     text: Option<String>,
 }
 
@@ -148,6 +148,9 @@ struct Type3Bucket {
     font_ref: ObjRef,
     name: String,
     glyphs: Vec<(u8, Type3GlyphData)>,
+    /// Shared resource table across all glyphs in this Type 3 font bucket so per-glyph resources
+    /// never collide on `/X0`, `/GS0`, etc.
+    resources: LocalResources,
     /// Maps source key (`u32`, either `GlyphId.0` or char code) -> 1-byte code in this bucket.
     key_to_code: HashMap<u32, u8>,
 }
@@ -158,6 +161,7 @@ impl Type3Bucket {
             font_ref,
             name,
             glyphs: Vec::new(),
+            resources: LocalResources::default(),
             key_to_code: HashMap::new(),
         }
     }
@@ -355,7 +359,7 @@ impl FontStore {
             glyph.0,
             width_1000,
             effective_text.as_deref(),
-            |_target| {
+            |_target, _resources| {
                 let outline = font.outline(glyph).unwrap_or_default();
                 let bounds = outline.bounds();
                 let bbox_1000 = if bounds.is_valid() {
@@ -369,13 +373,13 @@ impl FontStore {
                     Rect::new(0.0, 0.0, width_1000, 1000.0)
                 };
                 let proc_bytes = outline_to_type3_charproc(&outline, width_1000, bbox_1000);
-                Ok((proc_bytes, bbox_1000, Dict::new()))
+                Ok((proc_bytes, bbox_1000))
             },
         )
     }
 
     /// Records a glyph from a [`GlyphProgram`] (PDF Type 3 font) using `render_drawing` to turn
-    /// its [`GlyphDrawing`] display list into PDF content bytes + resources.
+    /// its [`GlyphDrawing`] display list into PDF content bytes + bucket resources.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_program_glyph<T: Target + ?Sized>(
         &mut self,
@@ -386,10 +390,11 @@ impl FontStore {
         text: &str,
         render_drawing: impl FnOnce(
             &mut T,
+            &mut LocalResources,
             &GlyphDrawing,
             f32,
             Rect,
-        ) -> Result<(Vec<u8>, Dict), WritePdfError>,
+        ) -> Result<Vec<u8>, WritePdfError>,
     ) -> Result<EncodedGlyph, WritePdfError> {
         let group_key = (Arc::as_ptr(program) as *const () as usize as u64) ^ 0x5052_4F47_0000_0001;
         let width_1000 = if advance_em.is_finite() && advance_em >= 0.0 {
@@ -405,7 +410,7 @@ impl FontStore {
             glyph.0,
             width_1000,
             non_empty,
-            |target| {
+            |target, bucket_resources| {
                 let b = program.glyph_bounds(glyph);
                 let bbox_1000 = if b.is_valid() && !b.is_infinite() {
                     Rect::new(b.x0 * 1000.0, b.y0 * 1000.0, b.x1 * 1000.0, b.y1 * 1000.0)
@@ -413,11 +418,12 @@ impl FontStore {
                     Rect::new(0.0, 0.0, width_1000, 1000.0)
                 };
                 if let Some(drawing) = program.glyph(glyph) {
-                    let (bytes, res) = render_drawing(target, &drawing, width_1000, bbox_1000)?;
-                    Ok((bytes, bbox_1000, res))
+                    let bytes =
+                        render_drawing(target, bucket_resources, &drawing, width_1000, bbox_1000)?;
+                    Ok((bytes, bbox_1000))
                 } else {
                     let empty = format!("{} 0 d0\n", format_real_f32(width_1000)).into_bytes();
-                    Ok((empty, bbox_1000, Dict::new()))
+                    Ok((empty, bbox_1000))
                 }
             },
         )
@@ -459,7 +465,6 @@ impl FontStore {
                 width_1000,
                 bbox_1000: Rect::new(0.0, 0.0, width_1000, 1000.0),
                 char_proc: b"500 0 d0\n".to_vec(),
-                resources: Dict::new(),
                 text: Some(ch.to_string()),
             },
         ));
@@ -477,7 +482,7 @@ impl FontStore {
         glyph_key: u32,
         width_1000: f32,
         text: Option<&str>,
-        build: impl FnOnce(&mut T) -> Result<(Vec<u8>, Rect, Dict), WritePdfError>,
+        build: impl FnOnce(&mut T, &mut LocalResources) -> Result<(Vec<u8>, Rect), WritePdfError>,
     ) -> Result<EncodedGlyph, WritePdfError> {
         if let Some(buckets) = self.type3_groups.get(&group_key) {
             for &b_idx in buckets {
@@ -499,7 +504,6 @@ impl FontStore {
             }
         }
 
-        let (char_proc, bbox_1000, resources) = build(target)?;
         let bucket_idx = {
             let group = self.type3_groups.entry(group_key).or_default();
             match group
@@ -519,6 +523,7 @@ impl FontStore {
                 }
             }
         };
+        let (char_proc, bbox_1000) = build(target, &mut self.type3_buckets[bucket_idx].resources)?;
         let bucket = &mut self.type3_buckets[bucket_idx];
         let code = (bucket.glyphs.len() + 1) as u8;
         bucket.key_to_code.insert(glyph_key, code);
@@ -528,7 +533,6 @@ impl FontStore {
                 width_1000,
                 bbox_1000,
                 char_proc,
-                resources,
                 text: text.map(str::to_owned),
             },
         ));
@@ -739,7 +743,6 @@ fn write_type3_font<T: Target + ?Sized>(
     let mut differences: Vec<Object> = Vec::new();
     let mut widths: Vec<Object> = Vec::new();
     let mut to_unicode_map: BTreeMap<u32, String> = BTreeMap::new();
-    let mut merged_resources = Dict::new();
     let mut font_bbox = Rect::INVALID;
 
     let first_char = bucket.glyphs.first().map_or(0, |(c, _)| *c);
@@ -757,8 +760,8 @@ fn write_type3_font<T: Target + ?Sized>(
         if let Some(text) = &glyph.text {
             to_unicode_map.insert(u32::from(*code), text.clone());
         }
-        merge_resource_dicts(&mut merged_resources, &glyph.resources);
     }
+    let merged_resources = bucket.resources.to_dict();
     if !font_bbox.is_valid() {
         font_bbox = Rect::new(0.0, 0.0, 1000.0, 1000.0);
     }
@@ -898,21 +901,4 @@ fn outline_to_type3_charproc(outline: &Path, width_1000: f32, bbox: Rect) -> Vec
         out.push_str("f\n");
     }
     out.into_bytes()
-}
-
-fn merge_resource_dicts(dest: &mut Dict, src: &Dict) {
-    for (category, obj) in src.iter() {
-        let Some(src_cat) = obj.as_dict() else {
-            continue;
-        };
-        let mut merged = dest
-            .get_bytes(category.as_bytes())
-            .and_then(Object::as_dict)
-            .cloned()
-            .unwrap_or_default();
-        for (name, val) in src_cat.iter() {
-            merged.insert(name.clone(), val.clone());
-        }
-        dest.insert(category.clone(), merged.into());
-    }
 }

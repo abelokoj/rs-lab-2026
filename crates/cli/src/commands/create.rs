@@ -1,4 +1,4 @@
-//! `rupdf create` — assemble a PDF from `%%MediaBox`, `%%Font`, `%%CJKFont`, and `%%Image`
+//! `rupdf create` -- assemble a PDF from `%%MediaBox`, `%%Font`, `%%CJKFont`, and `%%Image`
 //! directives plus raw PDF page content streams.
 
 use std::fs;

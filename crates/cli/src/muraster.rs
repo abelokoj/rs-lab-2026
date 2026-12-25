@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult, EXIT_OK};
 use crate::output_fmt::{
-    RunIo, hex_lower, is_null_output, parse_byte_size, parse_colorspace, write_output_bytes,
+    RunIo, apply_parsed_resource_dirs, hex_lower, is_null_output, parse_byte_size,
+    parse_colorspace, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -27,6 +28,8 @@ const MURASTER_LONG: &[LongFlag] = &[
     LongFlag::value("output"),
     LongFlag::value("format"),
     LongFlag::value("password"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
 ];
 
 /// Runs the `muraster` printer rasterizer CLI.
@@ -126,6 +129,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         lim.max_bitmap = 64 * 1024 * 1024;
         open_opts = open_opts.with_limits(lim);
     }
+    open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
 
     let doc = Document::open_with(input, &open_opts)?;
     if doc.needs_password() {
@@ -172,13 +176,11 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         opt_parts.push(format!("colorspace={normalized}"));
     }
     if let Some(aa) = parsed.value('A') {
-        let bits = aa.split('/').next().unwrap_or(aa).trim();
-        let level = match bits {
-            "0" | "off" | "none" => "off",
-            "1" | "2" | "3" | "4" => "fast",
-            _ => "full",
-        };
-        opt_parts.push(format!("graphics={level}"));
+        let (graphics_aa, text_aa) = parse_muraster_aa(aa)?;
+        opt_parts.push(format!("graphics={graphics_aa}"));
+        if let Some(text_level) = text_aa {
+            opt_parts.push(format!("text={text_level}"));
+        }
     }
     if let Some(op) = parsed.long_value("overprint") {
         let mode = match op.trim().to_ascii_lowercase().as_str() {
@@ -299,6 +301,36 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     Ok(EXIT_OK)
 }
 
+/// Parses a `-A <bits>` or `-A <graphics>/<text>` flag into writer `aa0..aa8` tokens.
+pub(crate) fn parse_muraster_aa(raw: &str) -> CliResult<(String, Option<String>)> {
+    let parse_component = |part: &str| -> CliResult<String> {
+        let token = part.trim().to_ascii_lowercase();
+        match token.as_str() {
+            "off" | "none" => Ok("aa0".to_owned()),
+            "cop" => Ok("cop".to_owned()),
+            "app" => Ok("app".to_owned()),
+            _ => {
+                let digits = token.strip_prefix("aa").unwrap_or(token.as_str());
+                let bits: u32 = digits.parse().map_err(|_| {
+                    CliError::usage(format!("invalid anti-aliasing level {raw:?} for '-A'"))
+                })?;
+                Ok(format!("aa{}", bits.min(8)))
+            }
+        }
+    };
+
+    if let Some((g_raw, t_raw)) = raw.split_once('/') {
+        if t_raw.contains('/') {
+            return Err(CliError::usage(format!(
+                "invalid anti-aliasing level {raw:?} for '-A'"
+            )));
+        }
+        Ok((parse_component(g_raw)?, Some(parse_component(t_raw)?)))
+    } else {
+        Ok((parse_component(raw)?, None))
+    }
+}
+
 fn parse_printer_format(raw: &str) -> CliResult<OutputFormat> {
     let lower = raw.trim().to_ascii_lowercase();
     let fmt = match lower.as_str() {
@@ -372,4 +404,29 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
         io.program
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn muraster_aa_maps_bits_and_split_graphics_text() {
+        assert_eq!(parse_muraster_aa("8").expect("8"), ("aa8".to_owned(), None));
+        assert_eq!(parse_muraster_aa("0").expect("0"), ("aa0".to_owned(), None));
+        assert_eq!(
+            parse_muraster_aa("12").expect("clamped"),
+            ("aa8".to_owned(), None)
+        );
+        assert_eq!(
+            parse_muraster_aa("4/8").expect("4/8"),
+            ("aa4".to_owned(), Some("aa8".to_owned()))
+        );
+        assert_eq!(
+            parse_muraster_aa("0/6").expect("0/6"),
+            ("aa0".to_owned(), Some("aa6".to_owned()))
+        );
+        assert!(parse_muraster_aa("invalid").is_err());
+        assert!(parse_muraster_aa("4/8/2").is_err());
+    }
 }

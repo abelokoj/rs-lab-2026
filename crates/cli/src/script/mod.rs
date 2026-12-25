@@ -233,11 +233,7 @@ fn install_globals_and_namespace(
             Ok(Value::Object(scope.create(JsBuffer::new(bytes))?))
         })?;
 
-        // `write(data, path)` or `write(path, data)` — MuPDF uses `write(data, filename)`
-        // (and many scripts use `write(filename, data)` when passing a path first). Wait:
-        // MuPDF's official `mutool run` signature is `write(data, filename)`! Let's support
-        // MuPDF's `write(data, filename)` directly (and if the first arg is a Buffer, arg[1] is
-        // definitely the path).
+        // `write(data, filename)` writes `data` bytes to `filename` (matching `mutool run`).
         let write_state = Rc::clone(&state);
         set_fn(scope, &global, "write", 2, move |scope, args| {
             if args.len() < 2 {
@@ -251,7 +247,7 @@ fn install_globals_and_namespace(
             Ok(Value::Undefined)
         })?;
 
-        // `load(path)` — reads and evaluates another JS file in the current scope
+        // `load(path)` reads and evaluates another JS file in the current scope.
         let load_state = Rc::clone(&state);
         set_fn(scope, &global, "load", 1, move |scope, args| {
             let path = val_to_string(scope, arg(args, 0))?;
@@ -262,10 +258,10 @@ fn install_globals_and_namespace(
             scope.evaluate(&path, &code)
         })?;
 
-        // `gc()` — deterministic no-op hook matching `mutool run`
+        // `gc()` is a deterministic no-op hook matching `mutool run`.
         set_fn(scope, &global, "gc", 0, |_, _| Ok(Value::Undefined))?;
 
-        // `quit(code)` — exits cleanly with the requested exit status
+        // `quit(code)` exits cleanly with the requested exit status.
         let quit_state = Rc::clone(&state);
         set_fn(scope, &global, "quit", 1, move |scope, args| {
             let code = val_to_i32(scope, arg(args, 0), 0)?;

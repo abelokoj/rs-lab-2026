@@ -1,4 +1,4 @@
-//! `rupdf merge` — combine pages from multiple PDF files using [`rupdf_pdf::syntax::Graft`].
+//! `rupdf merge` -- combine pages from multiple PDF files using [`rupdf_pdf::syntax::Graft`].
 
 use std::fs;
 use std::path::Path;
@@ -14,7 +14,11 @@ use crate::output_fmt::RunIo;
 use crate::pages::parse_page_range;
 
 const MERGE_SHORT: &str = "o:O:p:gzlS";
-const MERGE_LONG: &[LongFlag] = &[LongFlag::switch("deterministic")];
+const MERGE_LONG: &[LongFlag] = &[
+    LongFlag::switch("deterministic"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
+];
 
 /// Runs the `merge` command.
 ///

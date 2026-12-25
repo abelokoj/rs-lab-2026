@@ -1,17 +1,24 @@
 //! Shared I/O channels, colorspace parsing, pixmap conversions, and JSON helpers.
 
+use std::borrow::Cow;
+use std::env;
 use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile};
 use rupdf_core::{ColorRgba8, Limits};
 use rupdf_display::Layout;
+use rupdf_font::cmap::CMapSource;
+use rupdf_font::{Font, FontLibrary};
 use rupdf_ocr::OcrOutputFormat;
 use rupdf_output::OutputFormat;
+use rupdf_pdf::resource::LoaderOptions;
 use rupdf_render::{AlphaChannel, Pixmap, Samples};
 
+use crate::args::ParsedArgs;
 use crate::error::{CliError, CliResult};
 
 /// Output streams passed to every CLI command so tests can capture stdout/stderr without spawning
@@ -253,7 +260,176 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Common CLI flags controlling document opening (`-p`, `-W`, `-H`, `-S`, `-U`, `-X`, `-L`, `-m`).
+/// Environment variable supplying external font search directories.
+pub(crate) const ENV_FONT_DIR: &str = "RUPDF_FONT_DIR";
+/// Environment variable supplying external `CMap` search directories.
+pub(crate) const ENV_CMAP_DIR: &str = "RUPDF_CMAP_DIR";
+
+/// Directory-backed [`CMapSource`] resolving named `CMap` files and `usecmap` dependencies across
+/// configured search directories.
+#[derive(Debug, Clone)]
+pub(crate) struct DirCMapSource {
+    /// Ordered list of directories searched for named `CMap` files.
+    pub(crate) dirs: Vec<PathBuf>,
+}
+
+impl DirCMapSource {
+    /// Creates a new directory-backed `CMap` source.
+    #[must_use]
+    pub(crate) fn new(dirs: Vec<PathBuf>) -> Self {
+        Self { dirs }
+    }
+}
+
+impl CMapSource for DirCMapSource {
+    fn cmap(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        if name.is_empty() || name.contains(['/', '\\', '\0']) || name.contains("..") {
+            return None;
+        }
+        for dir in &self.dirs {
+            let candidate = dir.join(name);
+            if let Ok(bytes) = fs::read(&candidate) {
+                return Some(Cow::Owned(bytes));
+            }
+            let with_ext = dir.join(format!("{name}.cmap"));
+            if let Ok(bytes) = fs::read(&with_ext) {
+                return Some(Cow::Owned(bytes));
+            }
+        }
+        None
+    }
+}
+
+/// Collects validated explicit CLI directories followed by any existing directories from `env_var`.
+pub(crate) fn resolve_search_dirs(
+    explicit: &[String],
+    env_var: &str,
+    label: &str,
+) -> CliResult<Vec<PathBuf>> {
+    resolve_search_dirs_with_env(explicit, env::var_os(env_var).as_deref(), label)
+}
+
+/// Testable implementation of [`resolve_search_dirs`] accepting an explicit environment value.
+pub(crate) fn resolve_search_dirs_with_env(
+    explicit: &[String],
+    env_val: Option<&std::ffi::OsStr>,
+    label: &str,
+) -> CliResult<Vec<PathBuf>> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for raw in explicit {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let meta = fs::metadata(trimmed).map_err(|err| {
+            CliError::runtime(format!("cannot read {label} directory {trimmed:?}: {err}"))
+        })?;
+        if !meta.is_dir() {
+            return Err(CliError::runtime(format!(
+                "{label} path {trimmed:?} is not a directory"
+            )));
+        }
+        let pb = PathBuf::from(trimmed);
+        if !dirs.contains(&pb) {
+            dirs.push(pb);
+        }
+    }
+    if let Some(os_val) = env_val
+        && !os_val.is_empty()
+    {
+        for path in env::split_paths(os_val) {
+            if !path.as_os_str().is_empty() && path.is_dir() && !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(dirs)
+}
+
+/// Loads all readable font faces from `dirs` into a [`FontLibrary`] backed by system fonts.
+pub(crate) fn build_font_library(dirs: &[PathBuf]) -> CliResult<Arc<FontLibrary>> {
+    let library = FontLibrary::new().with_system_fonts();
+    for dir in dirs {
+        load_fonts_in_dir(&library, dir)?;
+    }
+    Ok(Arc::new(library))
+}
+
+fn load_fonts_in_dir(library: &FontLibrary, dir: &Path) -> CliResult<()> {
+    let entries = fs::read_dir(dir).map_err(|err| {
+        CliError::runtime(format!(
+            "cannot read font directory {:?}: {err}",
+            dir.display()
+        ))
+    })?;
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let Ok(raw) = fs::read(&path) else {
+            continue;
+        };
+        let shared: Arc<[u8]> = raw.into();
+        for face_index in 0..64_u32 {
+            match Font::from_bytes(Arc::clone(&shared), face_index) {
+                Ok(font) => library.add(font),
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies `--font-dir`, `--cmap-dir`, `RUPDF_FONT_DIR`, and `RUPDF_CMAP_DIR` to [`rupdf::OpenOptions`].
+pub(crate) fn apply_resource_dirs(
+    mut opts: rupdf::OpenOptions,
+    font_dirs: &[String],
+    cmap_dirs: &[String],
+) -> CliResult<rupdf::OpenOptions> {
+    let resolved_fonts = resolve_search_dirs(font_dirs, ENV_FONT_DIR, "font")?;
+    if !resolved_fonts.is_empty() {
+        opts = opts.with_fonts(build_font_library(&resolved_fonts)?);
+    }
+    let resolved_cmaps = resolve_search_dirs(cmap_dirs, ENV_CMAP_DIR, "CMap")?;
+    if !resolved_cmaps.is_empty() {
+        opts.cmaps = Some(Arc::new(DirCMapSource::new(resolved_cmaps)));
+    }
+    Ok(opts)
+}
+
+/// Applies `--font-dir` and `--cmap-dir` from `parsed` (plus env vars) to `opts`.
+pub(crate) fn apply_parsed_resource_dirs(
+    opts: rupdf::OpenOptions,
+    parsed: &ParsedArgs,
+) -> CliResult<rupdf::OpenOptions> {
+    apply_resource_dirs(
+        opts,
+        parsed.long_values("font-dir"),
+        parsed.long_values("cmap-dir"),
+    )
+}
+
+/// Builds [`LoaderOptions`] configured with `--font-dir`, `--cmap-dir`, and environment variables.
+pub(crate) fn build_loader_options(parsed: &ParsedArgs) -> CliResult<LoaderOptions> {
+    let mut opts = LoaderOptions::default();
+    let resolved_fonts = resolve_search_dirs(parsed.long_values("font-dir"), ENV_FONT_DIR, "font")?;
+    if !resolved_fonts.is_empty() {
+        opts.fonts = build_font_library(&resolved_fonts)?;
+    }
+    let resolved_cmaps = resolve_search_dirs(parsed.long_values("cmap-dir"), ENV_CMAP_DIR, "CMap")?;
+    if !resolved_cmaps.is_empty() {
+        opts.cmaps = Arc::new(DirCMapSource::new(resolved_cmaps));
+    }
+    Ok(opts)
+}
+
+/// Common CLI flags controlling document opening (`-p`, `-W`, `-H`, `-S`, `-U`, `-X`, `-L`, `-m`,
+/// `--font-dir`, `--cmap-dir`).
+#[derive(Default)]
 pub(crate) struct OpenOptionFlags<'a> {
     pub(crate) password: Option<&'a str>,
     pub(crate) width: Option<f32>,
@@ -263,14 +439,16 @@ pub(crate) struct OpenOptionFlags<'a> {
     pub(crate) disable_doc_css: bool,
     pub(crate) low_memory: bool,
     pub(crate) memory_limit: Option<usize>,
+    pub(crate) font_dirs: &'a [String],
+    pub(crate) cmap_dirs: &'a [String],
 }
 
 /// Builds a [`rupdf::OpenOptions`] from common CLI flags (`-p`, `-W`, `-H`, `-S`, `-U`, `-X`,
-/// `-L`, `-m`).
+/// `-L`, `-m`, `--font-dir`, `--cmap-dir`) and `RUPDF_FONT_DIR` / `RUPDF_CMAP_DIR`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] if a user CSS file cannot be read or numeric values are invalid.
+/// Returns [`CliError`] if a user CSS file or resource directory cannot be read.
 pub(crate) fn build_open_options(flags: &OpenOptionFlags<'_>) -> CliResult<rupdf::OpenOptions> {
     let mut layout = Layout::default();
     if let Some(w) = flags.width {
@@ -306,7 +484,7 @@ pub(crate) fn build_open_options(flags: &OpenOptionFlags<'_>) -> CliResult<rupdf
     if let Some(pw) = flags.password {
         opts = opts.with_password(pw);
     }
-    Ok(opts)
+    apply_resource_dirs(opts, flags.font_dirs, flags.cmap_dirs)
 }
 
 /// Converts an 8-bit or 16-bit [`Pixmap`] into [`ImageData`] for image encoders.
@@ -402,18 +580,4 @@ pub(crate) fn write_output_bytes(
 #[must_use]
 pub(crate) fn is_null_output(path: &str) -> bool {
     path == "/dev/null" || path.eq_ignore_ascii_case("nul") || path.eq_ignore_ascii_case("null:")
-}
-
-/// Writes an [`io::Write`] sink that discards all bytes.
-#[derive(Debug, Default)]
-pub(crate) struct NullSink;
-
-impl Write for NullSink {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }

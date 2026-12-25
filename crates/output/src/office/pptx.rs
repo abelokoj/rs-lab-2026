@@ -820,10 +820,26 @@ const THEME_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"y
     <a:minorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:minorFont>\
   </a:fontScheme>\
   <a:fmtScheme name=\"RuPDF\">\
-    <a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:fillStyleLst>\
-    <a:lnStyleLst><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln></a:lnStyleLst>\
-    <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>\
-    <a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst>\
+    <a:fillStyleLst>\
+      <a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>\
+      <a:solidFill><a:schemeClr val=\"phClr\"><a:tint val=\"65000\"/></a:schemeClr></a:solidFill>\
+      <a:solidFill><a:schemeClr val=\"phClr\"><a:shade val=\"85000\"/></a:schemeClr></a:solidFill>\
+    </a:fillStyleLst>\
+    <a:lnStyleLst>\
+      <a:ln w=\"6350\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:prstDash val=\"solid\"/><a:miter lim=\"800000\"/></a:ln>\
+      <a:ln w=\"12700\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:prstDash val=\"solid\"/><a:miter lim=\"800000\"/></a:ln>\
+      <a:ln w=\"19050\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:prstDash val=\"solid\"/><a:miter lim=\"800000\"/></a:ln>\
+    </a:lnStyleLst>\
+    <a:effectStyleLst>\
+      <a:effectStyle><a:effectLst/></a:effectStyle>\
+      <a:effectStyle><a:effectLst/></a:effectStyle>\
+      <a:effectStyle><a:effectLst/></a:effectStyle>\
+    </a:effectStyleLst>\
+    <a:bgFillStyleLst>\
+      <a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>\
+      <a:solidFill><a:schemeClr val=\"phClr\"><a:tint val=\"95000\"/></a:schemeClr></a:solidFill>\
+      <a:solidFill><a:schemeClr val=\"phClr\"><a:shade val=\"85000\"/></a:schemeClr></a:solidFill>\
+    </a:bgFillStyleLst>\
   </a:fmtScheme>\
 </a:themeElements>\n\
 </a:theme>\n";
@@ -941,6 +957,47 @@ mod tests {
             } else {
                 assert!(s1.contains("<p:pic>"), "{s1}");
             }
+        }
+    }
+
+    #[test]
+    fn pptx_theme_style_lists_have_at_least_three_entries() {
+        let page = slide_page("Theme Check");
+        let (sink, buffer) = Sink::memory();
+        let mut writer =
+            create_writer(OutputFormat::Pptx, WriterOptions::default(), sink).expect("writer");
+        writer.add_page(&page).expect("page");
+        writer.finish().expect("finish");
+
+        let zip = archive::open(buffer.take().into()).expect("ZIP");
+        let theme_bytes = zip
+            .read("ppt/theme/theme1.xml", 1 << 20)
+            .expect("theme1.xml");
+        assert!(
+            Document::parse(&theme_bytes).is_ok(),
+            "theme1.xml must be valid XML"
+        );
+        let theme = String::from_utf8(theme_bytes).expect("UTF-8");
+
+        for (list_tag, item_prefix) in [
+            ("a:fillStyleLst", "<a:solidFill>"),
+            ("a:lnStyleLst", "<a:ln "),
+            ("a:effectStyleLst", "<a:effectStyle>"),
+            ("a:bgFillStyleLst", "<a:solidFill>"),
+        ] {
+            let open = format!("<{list_tag}>");
+            let close = format!("</{list_tag}>");
+            let (_, after_open) = theme
+                .split_once(&open)
+                .unwrap_or_else(|| panic!("missing {open} in theme1.xml"));
+            let (inner, _) = after_open
+                .split_once(&close)
+                .unwrap_or_else(|| panic!("missing {close} in theme1.xml"));
+            let entry_count = inner.matches(item_prefix).count();
+            assert!(
+                entry_count >= 3,
+                "ECMA-376 requires >= 3 entries in {list_tag}, got {entry_count}: {inner}"
+            );
         }
     }
 }

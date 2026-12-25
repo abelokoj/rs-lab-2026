@@ -375,3 +375,111 @@ fn null_pointers_report_clean_errors_without_panicking() {
         rupdf_bytes_free(ptr::null_mut(), 0);
     }
 }
+
+#[test]
+fn standard14_helvetica_renders_visible_glyphs_and_layout() {
+    let ctx = rupdf_context_new();
+    assert!(!ctx.is_null());
+
+    let mut err: *mut RupdfError = ptr::null_mut();
+    // SAFETY: valid byte slice, context, and handles throughout this test.
+    unsafe {
+        let doc = rupdf_document_open_bytes(
+            ctx,
+            SAMPLE_PDF.as_ptr(),
+            SAMPLE_PDF.len(),
+            ptr::null(),
+            ptr::null(),
+            &mut err,
+        );
+        assert!(!doc.is_null(), "failed to open Helvetica sample PDF");
+        assert!(err.is_null());
+
+        let page = rupdf_document_load_page(doc, 0, &mut err);
+        assert!(!page.is_null());
+
+        let mut cfg = rupdf_render_config_default();
+        cfg.dpi = 72.0;
+        let pix = rupdf_page_render(page, &cfg, &mut err);
+        assert!(!pix.is_null());
+
+        let mut sample_len = 0_usize;
+        let samples_ptr = rupdf_pixmap_samples(pix, &mut sample_len);
+        assert!(!samples_ptr.is_null());
+        let samples = std::slice::from_raw_parts(samples_ptr, sample_len);
+        let non_white = samples.iter().filter(|&&b| b < 250).count();
+        assert!(
+            non_white > 0,
+            "expected Standard 14 Helvetica glyphs to paint non-white pixels, got 0 across {sample_len} bytes"
+        );
+
+        let tp = rupdf_page_text(page, ptr::null(), &mut err);
+        assert!(!tp.is_null());
+        assert_eq!(rupdf_text_page_line_count(tp), 1);
+        let font_size = rupdf_text_page_line_font_size(tp, 0);
+        assert!(
+            (font_size - 18.0).abs() < 0.5,
+            "expected 18pt line font size, got {font_size}"
+        );
+        let line_bounds = rupdf_text_page_line_bounds(tp, 0);
+        assert!(
+            (line_bounds.x1 - line_bounds.x0) > 40.0 && (line_bounds.y1 - line_bounds.y0) > 8.0,
+            "expected non-degenerate Helvetica line bounds, got {line_bounds:?}"
+        );
+
+        rupdf_text_page_free(tp);
+        rupdf_pixmap_free(pix);
+        rupdf_page_free(page);
+        rupdf_document_free(doc);
+
+        // Also verify widget appearance generation resolves Helvetica and draws ink.
+        let pdf = rupdf_pdf_new();
+        assert!(!pdf.is_null());
+        assert_eq!(
+            rupdf_pdf_insert_blank_page(pdf, 0, 200.0, 100.0, &mut err),
+            RupdfErrorCode::Ok
+        );
+        let field_name = CString::new("invoice.total").expect("cstr");
+        let field_kind = CString::new("text").expect("cstr");
+        let widget = rupdf_pdf_widget_create(
+            pdf,
+            0,
+            field_name.as_ptr(),
+            field_kind.as_ptr(),
+            RupdfRect {
+                x0: 10.0,
+                y0: 20.0,
+                x1: 180.0,
+                y1: 56.0,
+            },
+            &mut err,
+        );
+        assert!(!widget.is_null());
+        let val = CString::new("420.00").expect("cstr");
+        assert_eq!(
+            rupdf_pdf_widget_set_value(pdf, widget, val.as_ptr(), &mut err),
+            RupdfErrorCode::Ok
+        );
+
+        let form_doc = rupdf_pdf_to_document(pdf, &mut err);
+        assert!(!form_doc.is_null());
+        let form_page = rupdf_document_load_page(form_doc, 0, &mut err);
+        assert!(!form_page.is_null());
+        let form_pix = rupdf_page_render(form_page, &cfg, &mut err);
+        assert!(!form_pix.is_null());
+        let mut form_sample_len = 0_usize;
+        let form_samples_ptr = rupdf_pixmap_samples(form_pix, &mut form_sample_len);
+        let form_samples = std::slice::from_raw_parts(form_samples_ptr, form_sample_len);
+        assert!(
+            form_samples.iter().any(|&b| b < 250),
+            "expected form widget appearance stream to paint non-white pixels"
+        );
+
+        rupdf_pixmap_free(form_pix);
+        rupdf_page_free(form_page);
+        rupdf_document_free(form_doc);
+        rupdf_widget_free(widget);
+        rupdf_pdf_free(pdf);
+        rupdf_context_free(ctx);
+    }
+}

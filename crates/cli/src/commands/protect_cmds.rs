@@ -9,21 +9,21 @@ use rupdf_pdf::interactive::InteractiveAppearances;
 use rupdf_pdf::protect::{
     BakeOptions, PageBox, RecolorOptions, TrimOptions, TrimOutside, audit, bake, recolor, trim,
 };
-use rupdf_pdf::resource::{Loader, LoaderOptions};
+use rupdf_pdf::resource::Loader;
 use rupdf_pdf::syntax::write::{WriteOptions, save};
 use rupdf_pdf::syntax::{File, OpenOptions};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::RunIo;
+use crate::output_fmt::{RunIo, build_loader_options};
 use crate::pages::parse_page_ranges;
 
 // =========================================================================
 // audit
 // =========================================================================
 
-/// Runs the `audit` command — structural object and byte-budget breakdown.
+/// Runs the `audit` command -- structural object and byte-budget breakdown.
 ///
 /// # Errors
 ///
@@ -31,7 +31,11 @@ use crate::pages::parse_page_ranges;
 pub(crate) fn run_audit(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let spec = FlagSpec {
         short: "p:n:",
-        long: &[LongFlag::value("top")],
+        long: &[
+            LongFlag::value("top"),
+            LongFlag::value("font-dir"),
+            LongFlag::value("cmap-dir"),
+        ],
         stop_at_first_positional: false,
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
@@ -159,7 +163,7 @@ pub(crate) fn run_audit(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 // bake
 // =========================================================================
 
-/// Runs the `bake` command — flatten annotations and form widgets into page contents.
+/// Runs the `bake` command -- flatten annotations and form widgets into page contents.
 ///
 /// # Errors
 ///
@@ -167,7 +171,7 @@ pub(crate) fn run_audit(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 pub(crate) fn run_bake(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let spec = FlagSpec {
         short: "p:AFo:",
-        long: &[],
+        long: &[LongFlag::value("font-dir"), LongFlag::value("cmap-dir")],
         stop_at_first_positional: false,
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
@@ -212,9 +216,9 @@ pub(crate) fn run_bake(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let mut opts = BakeOptions::default();
     opts.annotations = !parsed.has('A');
     opts.forms = !parsed.has('F');
-    opts.appearance_builder = Some(Arc::new(InteractiveAppearances::new(
-        LoaderOptions::default(),
-    )));
+    opts.appearance_builder = Some(Arc::new(InteractiveAppearances::new(build_loader_options(
+        &parsed,
+    )?)));
     if !page_specs.is_empty() {
         opts.pages = Some(parse_page_ranges(page_specs, file.page_count())?);
     }
@@ -238,7 +242,7 @@ pub(crate) fn run_bake(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 // recolor
 // =========================================================================
 
-/// Runs the `recolor` command — convert all page colorspaces to gray, RGB, or CMYK.
+/// Runs the `recolor` command -- convert all page colorspaces to gray, RGB, or CMYK.
 ///
 /// # Errors
 ///
@@ -246,7 +250,11 @@ pub(crate) fn run_bake(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 pub(crate) fn run_recolor(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let spec = FlagSpec {
         short: "p:c:o:",
-        long: &[LongFlag::switch("strip-output-intents")],
+        long: &[
+            LongFlag::switch("strip-output-intents"),
+            LongFlag::value("font-dir"),
+            LongFlag::value("cmap-dir"),
+        ],
         stop_at_first_positional: false,
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
@@ -299,7 +307,7 @@ pub(crate) fn run_recolor(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> 
             ..OpenOptions::default()
         },
     )?;
-    let loader = Loader::new(file.clone(), LoaderOptions::default());
+    let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
 
     let mut opts = RecolorOptions::new(target);
     opts.strip_output_intents = parsed.has_long("strip-output-intents");
@@ -326,7 +334,7 @@ pub(crate) fn run_recolor(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> 
 // trim
 // =========================================================================
 
-/// Runs the `trim` command — crop page boxes and physically remove clipped content.
+/// Runs the `trim` command -- crop page boxes and physically remove clipped content.
 ///
 /// # Errors
 ///
@@ -334,7 +342,11 @@ pub(crate) fn run_recolor(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> 
 pub(crate) fn run_trim(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let spec = FlagSpec {
         short: "p:b:m:efo:",
-        long: &[LongFlag::switch("keep-content")],
+        long: &[
+            LongFlag::switch("keep-content"),
+            LongFlag::value("font-dir"),
+            LongFlag::value("cmap-dir"),
+        ],
         stop_at_first_positional: false,
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
@@ -398,7 +410,7 @@ pub(crate) fn run_trim(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             ..OpenOptions::default()
         },
     )?;
-    let loader = Loader::new(file.clone(), LoaderOptions::default());
+    let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
     let selected = if page_specs.is_empty() {
         (0..file.page_count()).collect()
     } else {

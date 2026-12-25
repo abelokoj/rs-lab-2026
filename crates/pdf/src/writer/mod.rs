@@ -1442,4 +1442,272 @@ mod tests {
             "expected OCR text on edited page, got {edited_text:?}"
         );
     }
+
+    struct MultiBitmapType3Program;
+
+    impl GlyphProgram for MultiBitmapType3Program {
+        fn name(&self) -> &str {
+            "MultiBitmapT3"
+        }
+
+        fn glyph_bounds(&self, _glyph: GlyphId) -> Rect {
+            Rect::new(0.0, 0.0, 1.0, 1.0)
+        }
+
+        fn glyph(&self, glyph: GlyphId) -> Option<GlyphDrawing> {
+            let rgb = match glyph.0 {
+                1 => vec![255_u8, 0, 0],
+                2 => vec![0_u8, 0, 255],
+                _ => return None,
+            };
+            let raster = Arc::new(Raster {
+                width: 1,
+                height: 1,
+                components: 3,
+                has_alpha: false,
+                samples: RasterSamples::Eight(rgb),
+            });
+            let img = Image::new(
+                (1, 1),
+                8,
+                ImageKind::Color(ColorSpace::device_rgb()),
+                Arc::new(MemImage {
+                    raster,
+                    encoded: None,
+                }),
+            );
+            let mut b = DisplayList::builder(Rect::new(0.0, 0.0, 1.0, 1.0));
+            b.push(Event::FillImage {
+                image: img,
+                transform: Matrix::IDENTITY,
+                alpha: 1.0,
+                params: ColorParams::default(),
+            });
+            Some(GlyphDrawing::Colored(Arc::new(b.finish())))
+        }
+    }
+
+    #[test]
+    fn type3_multi_bitmap_glyphs_do_not_collide_on_xobject_names() {
+        let mut writer = PdfWriter::to_vec(PdfWriteOptions::default()).expect("starts");
+        {
+            let dev = writer
+                .begin_page(Rect::new(0.0, 0.0, 200.0, 100.0))
+                .expect("page");
+            let mut span = TextSpan::new(
+                TextFont::Program(Arc::new(MultiBitmapType3Program)),
+                Matrix::new(20.0, 0.0, 0.0, -20.0, 0.0, 0.0),
+                WritingMode::Horizontal,
+            );
+            span.push(Some(GlyphId(1)), Point::new(10.0, 40.0), 1.0, 1, "A");
+            span.push(Some(GlyphId(2)), Point::new(40.0, 40.0), 1.0, 2, "B");
+            dev.event(&Event::FillText {
+                text: Arc::new(Text { spans: vec![span] }),
+                transform: Matrix::IDENTITY,
+                paint: Paint::gray(0.0),
+            })
+            .expect("draws multi-bitmap type 3");
+        }
+        let file = open_file(writer.finish().expect("finishes"));
+
+        let mut found_t3 = false;
+        for id in file.object_ids() {
+            let Some(dict) = file.object(id).as_dict().cloned() else {
+                continue;
+            };
+            if file.get(&dict, "Subtype").as_name().map(|n| n.as_bytes()) != Some(b"Type3") {
+                continue;
+            }
+            found_t3 = true;
+            let res = file
+                .get(&dict, "Resources")
+                .as_dict()
+                .cloned()
+                .expect("res");
+            let xobjs = file.get(&res, "XObject").as_dict().cloned().expect("xobjs");
+            assert_eq!(xobjs.len(), 2, "expected 2 distinct XObjects: {xobjs:?}");
+            assert!(xobjs.contains_key("X0") && xobjs.contains_key("X1"));
+
+            let procs = file
+                .get(&dict, "CharProcs")
+                .as_dict()
+                .cloned()
+                .expect("charprocs");
+            let g1 = file.get(&procs, "g1").as_stream().cloned().expect("g1");
+            let g2 = file.get(&procs, "g2").as_stream().cloned().expect("g2");
+            let s1 = String::from_utf8_lossy(&file.stream_bytes(&g1).data).into_owned();
+            let s2 = String::from_utf8_lossy(&file.stream_bytes(&g2).data).into_owned();
+            assert!(s1.contains("/X0 Do"), "g1 proc: {s1}");
+            assert!(s2.contains("/X1 Do"), "g2 proc: {s2}");
+        }
+        assert!(found_t3);
+    }
+
+    #[test]
+    fn outlined_text_scales_stroke_width_with_transform() {
+        let font = make_test_font("StrokeScale", "H");
+        let mut writer = PdfWriter::to_vec(PdfWriteOptions::default()).expect("starts");
+        {
+            let dev = writer
+                .begin_page(Rect::new(0.0, 0.0, 200.0, 100.0))
+                .expect("page");
+            // Draw with 0.1x transform and pre-transform line width 10 => 1 pt effective stroke!
+            let mut span = TextSpan::new(
+                TextFont::Font(font.clone()),
+                Matrix::new(120.0, 0.0, 0.0, -120.0, 0.0, 0.0),
+                WritingMode::Horizontal,
+            );
+            let gid = font.glyph_for_char('H').expect("H");
+            span.push(Some(gid), Point::new(100.0, 500.0), 0.6, gid.0, "H");
+            let style = StrokeStyle {
+                width: 10.0,
+                ..StrokeStyle::default()
+            };
+            dev.event(&Event::StrokeText {
+                text: Arc::new(Text { spans: vec![span] }),
+                style: Arc::new(style),
+                transform: Matrix::scale(0.1, 0.1),
+                paint: Paint::rgb(0.8, 0.1, 0.1),
+            })
+            .expect("strokes text");
+        }
+        let file = open_file(writer.finish().expect("finishes"));
+        let doc = open_doc(file);
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("replays page");
+        let mut saw_stroke = false;
+        for ev in list.events() {
+            if let Event::StrokeText {
+                style, transform, ..
+            } = ev
+            {
+                saw_stroke = true;
+                let effective = style.width * transform.max_expansion();
+                assert!(
+                    (effective - 1.0).abs() < 0.05,
+                    "expected ~1.0 pt effective stroke width, got {effective} (w={}, ctm={transform:?})",
+                    style.width
+                );
+            }
+        }
+        assert!(saw_stroke, "expected StrokeText event on round-trip");
+    }
+
+    /// Appends minimal `CPAL` v0 and `COLR` v0 tables so glyph 1 is a color glyph while glyph 2
+    /// remains a plain monochrome outline glyph.
+    fn make_mixed_colr_font() -> Font {
+        let base = make_test_font("MixedColr", "AB");
+        let raw = base.to_bytes().expect("sfnt bytes");
+        let num_tables = u16::from_be_bytes([raw[4], raw[5]]) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables + 2);
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag = [raw[rec], raw[rec + 1], raw[rec + 2], raw[rec + 3]];
+            let off = u32::from_be_bytes([raw[rec + 8], raw[rec + 9], raw[rec + 10], raw[rec + 11]])
+                as usize;
+            let len =
+                u32::from_be_bytes([raw[rec + 12], raw[rec + 13], raw[rec + 14], raw[rec + 15]])
+                    as usize;
+            tables.push((tag, raw[off..off + len].to_vec()));
+        }
+        // CPAL v0: 1 palette, 1 entry (BGRA = [0x10, 0x80, 0xF0, 0xFF]).
+        let mut cpal = Vec::new();
+        cpal.extend_from_slice(&0_u16.to_be_bytes()); // version
+        cpal.extend_from_slice(&1_u16.to_be_bytes()); // numPaletteEntries
+        cpal.extend_from_slice(&1_u16.to_be_bytes()); // numPalettes
+        cpal.extend_from_slice(&1_u16.to_be_bytes()); // numColorRecords
+        cpal.extend_from_slice(&14_u32.to_be_bytes()); // colorRecordsArrayOffset
+        cpal.extend_from_slice(&0_u16.to_be_bytes()); // colorRecordIndices[0]
+        cpal.extend_from_slice(&[0x10, 0x80, 0xF0, 0xFF]);
+        tables.push((*b"CPAL", cpal));
+
+        // COLR v0: glyph 1 painted with layer (glyph 1, palette index 0); glyph 2 has no COLR record.
+        let mut colr = Vec::new();
+        colr.extend_from_slice(&0_u16.to_be_bytes()); // version
+        colr.extend_from_slice(&1_u16.to_be_bytes()); // numBaseGlyphRecords
+        colr.extend_from_slice(&14_u32.to_be_bytes()); // baseGlyphRecordsOffset
+        colr.extend_from_slice(&20_u32.to_be_bytes()); // layerRecordsOffset
+        colr.extend_from_slice(&1_u16.to_be_bytes()); // numLayerRecords
+        colr.extend_from_slice(&1_u16.to_be_bytes()); // BaseGlyphRecord.glyphID = 1
+        colr.extend_from_slice(&0_u16.to_be_bytes()); // firstLayerIndex = 0
+        colr.extend_from_slice(&1_u16.to_be_bytes()); // numLayers = 1
+        colr.extend_from_slice(&1_u16.to_be_bytes()); // LayerRecord.glyphID = 1
+        colr.extend_from_slice(&0_u16.to_be_bytes()); // paletteIndex = 0
+        tables.push((*b"COLR", colr));
+        tables.sort_by_key(|(tag, _)| *tag);
+
+        let total = tables.len() as u16;
+        let mut sfnt = Vec::new();
+        sfnt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        sfnt.extend_from_slice(&total.to_be_bytes());
+        sfnt.extend_from_slice(&[0, 64, 0, 2, 0, 0]);
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            sfnt.extend_from_slice(tag);
+            sfnt.extend_from_slice(&[0; 4]);
+            sfnt.extend_from_slice(&(offset as u32).to_be_bytes());
+            sfnt.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in tables {
+            sfnt.extend_from_slice(&data);
+            sfnt.resize(sfnt.len().next_multiple_of(4), 0);
+        }
+        Font::from_bytes(Arc::from(sfnt), 0).expect("valid mixed COLR font")
+    }
+
+    #[test]
+    fn mixed_color_and_plain_glyphs_in_one_span_keep_plain_letters_visible() {
+        let font = make_mixed_colr_font();
+        assert!(font.color_glyph(GlyphId(1)).is_some());
+        assert!(font.color_glyph(GlyphId(2)).is_none());
+
+        let mut writer = PdfWriter::to_vec(PdfWriteOptions::default()).expect("starts");
+        {
+            let dev = writer
+                .begin_page(Rect::new(0.0, 0.0, 200.0, 100.0))
+                .expect("page");
+            dev.event(&make_text_event(
+                &font,
+                "AB",
+                16.0,
+                Point::new(20.0, 50.0),
+                Paint::gray(0.0),
+            ))
+            .expect("writes mixed span");
+        }
+        let file = open_file(writer.finish().expect("finishes"));
+        let doc = open_doc(file);
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("replays mixed page");
+
+        // Plain glyph 'B' must appear as visible FillText (not swallowed into IgnoreText!).
+        let mut visible_text = String::new();
+        let mut invisible_text = String::new();
+        for ev in list.events() {
+            match ev {
+                Event::FillText { text, .. } => {
+                    for s in &text.spans {
+                        visible_text.push_str(s.text());
+                    }
+                }
+                Event::IgnoreText { text, .. } => {
+                    for s in &text.spans {
+                        invisible_text.push_str(s.text());
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            visible_text.contains('B'),
+            "plain glyph B must stay visible (0 Tr), got visible={visible_text:?} invisible={invisible_text:?}"
+        );
+        assert!(
+            invisible_text.contains('A'),
+            "color glyph A must keep searchable invisible text (3 Tr), got invisible={invisible_text:?}"
+        );
+    }
 }

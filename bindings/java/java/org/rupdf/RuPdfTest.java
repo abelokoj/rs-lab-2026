@@ -69,6 +69,7 @@ class RuPdfTest {
     @Test
     void nativeLifecycleAndPdfRoundTrip() {
         Assumptions.assumeTrue(isNativeAvailable(), "native rupdf_java library not loaded");
+        assertEquals(3, ColorSpace.DeviceRGB.getNumberOfComponents());
         long before = Context.activeHandleCount();
 
         byte[] savedBytes;

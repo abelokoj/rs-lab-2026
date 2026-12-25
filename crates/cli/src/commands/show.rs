@@ -1,4 +1,4 @@
-//! `rupdf show` — inspect PDF trailers, cross-reference objects, pages, outlines, `JavaScript`,
+//! `rupdf show` -- inspect PDF trailers, cross-reference objects, pages, outlines, `JavaScript`,
 //! grep-formatted object dumps, and arbitrary object/path selectors.
 
 use std::fs;
@@ -9,13 +9,13 @@ use rupdf::{Document, OpenOptions as DocOpenOptions, OutlineItem};
 use rupdf_pdf::syntax::{File, Object, OpenOptions};
 use serde_json::{Value, json};
 
-use crate::args::FlagSpec;
-use crate::args::ParsedArgs;
+use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::CliResult;
-use crate::output_fmt::{RunIo, write_output_bytes};
+use crate::output_fmt::{RunIo, apply_parsed_resource_dirs, write_output_bytes};
 use crate::pdf_fmt::{FormatStyle, format_dict, format_object, object_to_json, resolve_selector};
 
 const SHOW_SHORT: &str = "p:o:beg";
+const SHOW_LONG: &[LongFlag] = &[LongFlag::value("font-dir"), LongFlag::value("cmap-dir")];
 
 /// Runs the `show` command.
 ///
@@ -25,7 +25,7 @@ const SHOW_SHORT: &str = "p:o:beg";
 pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let spec = FlagSpec {
         short: SHOW_SHORT,
-        long: &[],
+        long: SHOW_LONG,
         stop_at_first_positional: false,
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
@@ -144,7 +144,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 }));
             }
             "outline" => {
-                let doc = Document::from_pdf_file(file.clone(), &DocOpenOptions::default());
+                let doc_opts = apply_parsed_resource_dirs(DocOpenOptions::default(), &parsed)?;
+                let doc = Document::from_pdf_file(file.clone(), &doc_opts);
                 let outline = doc.outline();
                 write_outline_text(&mut out_bytes, &outline, 0)?;
                 json_results.push(json!({

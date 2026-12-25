@@ -127,8 +127,7 @@ fn decode_full_ascii(raw: &str) -> Option<String> {
             let decoded = match (b, next) {
                 (b'$', b'A'..=b'Z') => next - b'A' + 1,
                 (b'+', b'A'..=b'Z') => next - b'A' + b'a',
-                (b'/', b'A'..=b'O') => next - b'A' + 33,
-                (b'/', b'Z') => b':',
+                (b'/', b'A'..=b'Z') => next - b'A' + 33,
                 (b'%', b'A'..=b'E') => next - b'A' + 27,
                 (b'%', b'F'..=b'J') => next - b'F' + b';',
                 (b'%', b'K'..=b'O') => next - b'K' + b'[',
@@ -339,6 +338,7 @@ pub(crate) fn decode_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{DecodeOptions, decode_pixmap};
 
     #[test]
     fn all_44_code39_patterns_have_3_wide_elements_and_are_unique() {
@@ -348,5 +348,30 @@ mod tests {
                 assert_ne!(mask, mask2, "duplicate mask for {c:?} and {c2:?}");
             }
         }
+    }
+
+    #[test]
+    fn iso_16388_code39_mod43_reference_and_full_ascii_slash_digits() {
+        // ISO/IEC 16388: "CODE39" values 12+24+13+14+3+9 = 75, 75 % 43 = 32 ('W').
+        // '*' start/stop mask 0x094 = N W N N W N W N N -> 1,0,0,1,0,1,1,0,1,1,0,1 (at 2:1 ratio).
+        let opts = EncodeOptions {
+            checksum: ChecksumMode::Include,
+            ..Default::default()
+        };
+        let sym = encode("CODE39", &opts).expect("encode CODE39+Mod43");
+        assert_eq!(&sym.modules()[..12], &[1, 0, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1]);
+
+        // Decode without checksum stripping verifies 'W' was emitted as the Mod-43 check character.
+        let raw_dec_opts = DecodeOptions {
+            formats: vec![BarcodeFormat::Code39],
+            verify_code39_checksum: ChecksumMode::Omit,
+            ..Default::default()
+        };
+        let raw_found =
+            decode_pixmap(&sym.to_pixmap(4).expect("pm"), &raw_dec_opts).expect("decode raw");
+        assert_eq!(raw_found[0].text, "CODE39W");
+
+        // ISO/IEC 16388 Annex B: /P../Y map to '0'..'9', /Z maps to ':'.
+        assert_eq!(decode_full_ascii("/P/Y/Z"), Some(String::from("09:")));
     }
 }

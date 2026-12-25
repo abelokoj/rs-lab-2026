@@ -234,6 +234,9 @@ fn read_codes(scope: &Scope<'_>, dict: &Dict) -> (Codes, WritingMode) {
     };
     let mode = mode_for(name == "V" || name.ends_with("-V"));
     if let Some(encoding) = encoding_of(&name) {
+        scope.warn(format!(
+            "predefined CMap {name} is missing ({error}); falling back to character encoding without CIDs"
+        ));
         let codes = Codes::Text {
             encoding,
             high_bit: if matches!(&*name, "H" | "V") { 0x80 } else { 0 },
@@ -631,5 +634,28 @@ mod tests {
         assert_eq!(font.decode(&[1, 1]).next().map(|c| c.width), Some(0.001));
         let far = embedded("/Identity-H", "/W [9000000000 [1 2] 7 [500]]", &[]);
         assert_eq!(far.decode(&[0, 7]).next().map(|c| c.width), Some(0.5));
+    }
+
+    #[test]
+    fn missing_predefined_cmap_emits_diagnostic_warning() {
+        let loader = loader();
+        let font = object(
+            "<< /Subtype /Type0 /Encoding /90ms-RKSJ-H /DescendantFonts [<< /BaseFont /Gothic >>] >>",
+        );
+        let _ = loader.font(&font).expect("loads fallback composite font");
+        let warnings = loader.diagnostics().take();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("90ms-RKSJ-H") && w.contains("without CIDs")),
+            "expected missing CMap diagnostic warning, got {warnings:?}"
+        );
+
+        // Identity-H is built in and must not emit a missing CMap warning.
+        let id_font = object(
+            "<< /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [<< /BaseFont /Gothic >>] >>",
+        );
+        let _ = loader.font(&id_font).expect("loads Identity-H font");
+        assert!(loader.diagnostics().take().is_empty());
     }
 }

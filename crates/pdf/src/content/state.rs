@@ -810,7 +810,7 @@ impl TextState {
 
     /// Shows the text of an operator that shows text: calls `visit` with each glyph and the
     /// matrix from em to user space, and moves on.
-    pub(super) fn show(&mut self, operation: &Operation, mut visit: impl FnMut(&CharCode, Matrix)) {
+    pub(crate) fn show(&mut self, operation: &Operation, mut visit: impl FnMut(&CharCode, Matrix)) {
         match operation {
             Operation::ShowText(text) => self.show_string(text.as_bytes(), &mut visit),
             Operation::ShowAdjusted(items) => {

@@ -36,6 +36,10 @@ const MIN_AUTO_FONT: f32 = 4.0;
 /// Maximum recursion depth when inlining newly created objects into an on-demand stream.
 const MAX_INLINE_DEPTH: usize = 32;
 
+/// Upper bound on comb cells drawn for a single text widget so hostile `/MaxLen` values cannot
+/// exhaust memory or stall rendering.
+const MAX_COMB_CELLS: usize = 4096;
+
 /// Rebuilds the appearance stream(s) of widget `widget_id`.
 pub(in crate::interactive) fn draw_widget(
     appearances: &mut Appearances,
@@ -659,8 +663,9 @@ fn draw_text_field(
 
     // Comb text field: evenly spaced cells with optional divider lines.
     if field.is_comb()
-        && let Some(max_len) = field.max_len()
+        && let Some(raw_max_len) = field.max_len().filter(|&n| n > 0)
     {
+        let max_len = raw_max_len.min(MAX_COMB_CELLS);
         let comb_rect = box_rect.inset(border.width, border.width);
         if !comb_rect.is_empty() {
             let cell_w = comb_rect.width() / max_len as f32;

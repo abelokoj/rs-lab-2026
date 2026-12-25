@@ -123,7 +123,7 @@ impl GrayImage {
         Ok(out)
     }
 
-    /// Converts any [`ImageData`] (1/8/16-bit, Gray/RGB/CMYK/Lab/Indexed/Other, optional alpha)
+    /// Converts any [`ImageData`] (1/2/4/8/16-bit, Gray/RGB/CMYK/Lab/Indexed/Other, optional alpha)
     /// into an 8-bit luminance [`GrayImage`].
     pub(crate) fn from_image_data(
         image: &ImageData,
@@ -135,31 +135,12 @@ impl GrayImage {
         let spp = image.samples_per_pixel();
         let comps = image.model.components();
         let has_alpha = image.alpha != AlphaMode::None;
-
-        if image.bits_per_component == 1 {
-            for y in 0..h {
-                let Some(row) = image.row(y) else {
-                    continue;
-                };
-                let dst_row = (y as usize) * (w as usize);
-                for x in 0..(w as usize) {
-                    let byte = row.get(x / 8).copied().unwrap_or(0xFF);
-                    let bit = (byte >> (7 - (x % 8))) & 1;
-                    out.data[dst_row + x] = if bit != 0 { 255 } else { 0 };
-                }
-            }
-            return Ok(out);
+        let bpc = image.bits_per_component;
+        if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
+            return Err(BarcodeError::DecodeFailed(format!(
+                "unsupported bits per component: {bpc}"
+            )));
         }
-
-        let bpc_bytes: usize = match image.bits_per_component {
-            8 => 1,
-            16 => 2,
-            other => {
-                return Err(BarcodeError::DecodeFailed(format!(
-                    "unsupported bits per component: {other}"
-                )));
-            }
-        };
 
         for y in 0..h {
             let Some(row) = image.row(y) else {
@@ -167,10 +148,38 @@ impl GrayImage {
             };
             let dst_row = (y as usize) * (w as usize);
             for x in 0..(w as usize) {
+                let raw_sample = |ch: usize| -> u16 {
+                    let idx = x * spp + ch;
+                    match bpc {
+                        1 => {
+                            let byte = row.get(idx / 8).copied().unwrap_or(0xFF);
+                            u16::from((byte >> (7 - (idx % 8))) & 1)
+                        }
+                        2 => {
+                            let byte = row.get(idx / 4).copied().unwrap_or(0xFF);
+                            u16::from((byte >> ((3 - (idx % 4)) * 2)) & 0x03)
+                        }
+                        4 => {
+                            let byte = row.get(idx / 2).copied().unwrap_or(0xFF);
+                            u16::from((byte >> ((1 - (idx % 2)) * 4)) & 0x0F)
+                        }
+                        8 => u16::from(row.get(idx).copied().unwrap_or(255)),
+                        _ => {
+                            let hi = row.get(idx * 2).copied().unwrap_or(255);
+                            let lo = row.get(idx * 2 + 1).copied().unwrap_or(255);
+                            u16::from_be_bytes([hi, lo])
+                        }
+                    }
+                };
                 let sample = |ch: usize| -> u8 {
-                    let off = (x * spp + ch) * bpc_bytes;
-                    // 16-bit samples in ImageData are big-endian, so high byte is first.
-                    row.get(off).copied().unwrap_or(255)
+                    let raw = raw_sample(ch);
+                    match bpc {
+                        1 => (raw as u8) * 255,
+                        2 => (raw as u8) * 85,
+                        4 => (raw as u8) * 17,
+                        8 => raw as u8,
+                        _ => (raw >> 8) as u8,
+                    }
                 };
                 let base_luma = match &image.model {
                     SampleModel::Gray => sample(0),
@@ -178,7 +187,7 @@ impl GrayImage {
                     SampleModel::Cmyk => cmyk_luma(sample(0), sample(1), sample(2), sample(3)),
                     SampleModel::Lab => sample(0),
                     SampleModel::Indexed { palette } => {
-                        let idx = usize::from(sample(0)) * 3;
+                        let idx = usize::from(raw_sample(0)) * 3;
                         if let Some(rgb) = palette.get(idx..idx + 3) {
                             rgb_luma(rgb[0], rgb[1], rgb[2])
                         } else {
@@ -758,6 +767,424 @@ impl PerspectiveTransform {
     }
 }
 
+/// Computes clockwise [`SymbolOrientation`] from the top edge vector `ul -> ur`.
+pub(crate) fn orientation_from_top_edge(ul: (f64, f64), ur: (f64, f64)) -> SymbolOrientation {
+    let angle = (ur.1 - ul.1)
+        .atan2(ur.0 - ul.0)
+        .to_degrees()
+        .rem_euclid(360.0);
+    let deg = (angle.round() as i32).rem_euclid(360);
+    if deg <= 4 || deg >= 356 {
+        SymbolOrientation::Deg0
+    } else if (deg - 90).abs() <= 4 {
+        SymbolOrientation::Deg90
+    } else if (deg - 180).abs() <= 4 {
+        SymbolOrientation::Deg180
+    } else if (deg - 270).abs() <= 4 {
+        SymbolOrientation::Deg270
+    } else {
+        SymbolOrientation::Angle(deg as i16)
+    }
+}
+
+/// Flood-fills a 4-connected dark square ring surrounding `(cx, cy)` starting at `(seed_x, seed_y)`
+/// and fits its four outer quadrilateral corners in clockwise order.
+pub(crate) fn trace_isolated_ring_quad(
+    matrix: &BitMatrix,
+    seed_x: i32,
+    seed_y: i32,
+    cx: f64,
+    cy: f64,
+    max_radius: i32,
+    max_pixels: usize,
+) -> Option<[(f64, f64); 4]> {
+    if !matrix.get_i32(seed_x, seed_y) || max_radius < 3 {
+        return None;
+    }
+    let wx0 = ((cx.round() as i32) - max_radius).max(0);
+    let wy0 = ((cy.round() as i32) - max_radius).max(0);
+    let wx1 = ((cx.round() as i32) + max_radius + 1).min(matrix.width as i32);
+    let wy1 = ((cy.round() as i32) + max_radius + 1).min(matrix.height as i32);
+    if seed_x <= wx0 || seed_x + 1 >= wx1 || seed_y <= wy0 || seed_y + 1 >= wy1 {
+        return None;
+    }
+    let ww = (wx1 - wx0) as usize;
+    let wh = (wy1 - wy0) as usize;
+    let mut visited = vec![false; ww * wh];
+    let idx_of = |x: i32, y: i32| ((y - wy0) as usize) * ww + ((x - wx0) as usize);
+
+    let mut queue = Vec::with_capacity(256);
+    visited[idx_of(seed_x, seed_y)] = true;
+    queue.push((seed_x, seed_y));
+    let mut head = 0_usize;
+    let (mut min_px, mut min_py) = (seed_x, seed_y);
+    let (mut max_px, mut max_py) = (seed_x, seed_y);
+
+    while head < queue.len() {
+        let (px, py) = queue[head];
+        head += 1;
+        if px <= wx0 || px + 1 >= wx1 || py <= wy0 || py + 1 >= wy1 {
+            return None;
+        }
+        min_px = min_px.min(px);
+        min_py = min_py.min(py);
+        max_px = max_px.max(px);
+        max_py = max_py.max(py);
+        for (dx, dy) in [(-1_i32, 0), (1, 0), (0, -1_i32), (0, 1)] {
+            let nx = px + dx;
+            let ny = py + dy;
+            if nx >= wx0 && nx < wx1 && ny >= wy0 && ny < wy1 {
+                let nidx = idx_of(nx, ny);
+                if !visited[nidx] && matrix.get_i32(nx, ny) {
+                    visited[nidx] = true;
+                    queue.push((nx, ny));
+                    if queue.len() > max_pixels {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    // Center must lie strictly inside the ring's bounding box.
+    if !(f64::from(min_px) < cx
+        && cx < f64::from(max_px + 1)
+        && f64::from(min_py) < cy
+        && cy < f64::from(max_py + 1))
+    {
+        return None;
+    }
+
+    // Collect outward-facing pixel-edge midpoints and pixel corners on the outer wall.
+    let mut edge_pts = Vec::with_capacity(queue.len() * 2);
+    for &(px, py) in &queue {
+        let xf = f64::from(px);
+        let yf = f64::from(py);
+        let top_open = py == wy0 || !visited[idx_of(px, py - 1)];
+        let bot_open = py + 1 == wy1 || !visited[idx_of(px, py + 1)];
+        let left_open = px == wx0 || !visited[idx_of(px - 1, py)];
+        let right_open = px + 1 == wx1 || !visited[idx_of(px + 1, py)];
+        if top_open && yf < cy {
+            edge_pts.push((xf + 0.5, yf));
+            edge_pts.push((xf, yf));
+            edge_pts.push((xf + 1.0, yf));
+        }
+        if bot_open && yf + 1.0 > cy {
+            edge_pts.push((xf + 0.5, yf + 1.0));
+            edge_pts.push((xf, yf + 1.0));
+            edge_pts.push((xf + 1.0, yf + 1.0));
+        }
+        if left_open && xf < cx {
+            edge_pts.push((xf, yf + 0.5));
+            edge_pts.push((xf, yf));
+            edge_pts.push((xf, yf + 1.0));
+        }
+        if right_open && xf + 1.0 > cx {
+            edge_pts.push((xf + 1.0, yf + 0.5));
+            edge_pts.push((xf + 1.0, yf));
+            edge_pts.push((xf + 1.0, yf + 1.0));
+        }
+    }
+    fit_quad_from_points(&edge_pts, Some((cx, cy)))
+}
+
+/// Extracts the four outer quadrilateral corners (clockwise) of a skewed or rotated dark matrix
+/// symbol inside `[x0..x1) x [y0..y1)`.
+pub(crate) fn region_outer_quad_corners(
+    matrix: &BitMatrix,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> Option<[(f64, f64); 4]> {
+    let x1 = x1.min(matrix.width);
+    let y1 = y1.min(matrix.height);
+    if x1 <= x0 + 4 || y1 <= y0 + 4 {
+        return None;
+    }
+    let mut pts = Vec::with_capacity(((x1 - x0) + (y1 - y0)) as usize * 4);
+    for y in y0..y1 {
+        let mut first_x = None;
+        let mut last_x = 0_u32;
+        for x in x0..x1 {
+            if matrix.get(x, y) {
+                if first_x.is_none() {
+                    first_x = Some(x);
+                }
+                last_x = x;
+            }
+        }
+        if let Some(fx) = first_x {
+            let yf = f64::from(y);
+            let fxf = f64::from(fx);
+            let lxf = f64::from(last_x) + 1.0;
+            pts.push((fxf, yf));
+            pts.push((fxf, yf + 0.5));
+            pts.push((fxf, yf + 1.0));
+            pts.push((lxf, yf));
+            pts.push((lxf, yf + 0.5));
+            pts.push((lxf, yf + 1.0));
+        }
+    }
+    for x in x0..x1 {
+        let mut first_y = None;
+        let mut last_y = 0_u32;
+        for y in y0..y1 {
+            if matrix.get(x, y) {
+                if first_y.is_none() {
+                    first_y = Some(y);
+                }
+                last_y = y;
+            }
+        }
+        if let Some(fy) = first_y {
+            let xf = f64::from(x);
+            let fyf = f64::from(fy);
+            let lyf = f64::from(last_y) + 1.0;
+            pts.push((xf, fyf));
+            pts.push((xf + 0.5, fyf));
+            pts.push((xf + 1.0, fyf));
+            pts.push((xf, lyf));
+            pts.push((xf + 0.5, lyf));
+            pts.push((xf + 1.0, lyf));
+        }
+    }
+    fit_quad_from_points(&pts, None)
+}
+
+/// Fits a clockwise four-corner convex quadrilateral to `points` via 2D convex hull + orthogonal
+/// least-squares edge line intersection.
+pub(crate) fn fit_quad_from_points(
+    points: &[(f64, f64)],
+    known_center: Option<(f64, f64)>,
+) -> Option<[(f64, f64); 4]> {
+    if points.len() < 8 {
+        return None;
+    }
+    let hull = convex_hull(points);
+    if hull.len() < 4 {
+        return None;
+    }
+    let (cx, cy) = known_center.unwrap_or_else(|| {
+        let n = hull.len() as f64;
+        let sx: f64 = hull.iter().map(|p| p.0).sum();
+        let sy: f64 = hull.iter().map(|p| p.1).sum();
+        (sx / n, sy / n)
+    });
+
+    // 1. Farthest hull vertex from center -> p0, farthest from p0 -> p2 (diagonal),
+    //    and extremes perpendicular to p0->p2 -> p1 (clockwise) and p3 (counter-clockwise).
+    let p0 = *hull.iter().max_by(|a, b| {
+        let da = (a.0 - cx).powi(2) + (a.1 - cy).powi(2);
+        let db = (b.0 - cx).powi(2) + (b.1 - cy).powi(2);
+        da.total_cmp(&db)
+    })?;
+    let p2 = *hull.iter().max_by(|a, b| {
+        let da = (a.0 - p0.0).powi(2) + (a.1 - p0.1).powi(2);
+        let db = (b.0 - p0.0).powi(2) + (b.1 - p0.1).powi(2);
+        da.total_cmp(&db)
+    })?;
+    let dx = p2.0 - p0.0;
+    let dy = p2.1 - p0.1;
+    let diag = dx.hypot(dy);
+    if diag < 4.0 {
+        return None;
+    }
+
+    let mut min_cross = f64::INFINITY;
+    let mut max_cross = f64::NEG_INFINITY;
+    let mut p1 = p0;
+    let mut p3 = p0;
+    for &q in &hull {
+        // In screen coords (x right, y down), clockwise vertex between p0 and p2 has cross < 0.
+        let cross = dx * (q.1 - p0.1) - dy * (q.0 - p0.0);
+        if cross < min_cross {
+            min_cross = cross;
+            p1 = q;
+        }
+        if cross > max_cross {
+            max_cross = cross;
+            p3 = q;
+        }
+    }
+    if min_cross > -diag * 1.5 || max_cross < diag * 1.5 {
+        return None;
+    }
+    let init = [p0, p1, p2, p3];
+
+    // 2. Sample points uniformly along the 2D convex hull perimeter so alternating timing gaps
+    //    (e.g. Data Matrix top/right borders) never leak interior pixels into the edge fits, and
+    //    exclude 16% near each initial vertex so a missing 1x1 corner module does not skew lines.
+    let mut hull_samples = Vec::with_capacity(256);
+    for idx in 0..hull.len() {
+        let a = hull[idx];
+        let b = hull[(idx + 1) % hull.len()];
+        let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+        let steps = (seg_len.ceil() as usize).max(1);
+        for s in 0..steps {
+            let t = (s as f64 + 0.5) / (steps as f64);
+            hull_samples.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+    }
+
+    let mut side_pts: [Vec<(f64, f64)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let side_lens: [f64; 4] = std::array::from_fn(|e| {
+        let a = init[e];
+        let b = init[(e + 1) % 4];
+        (b.0 - a.0).hypot(b.1 - a.1)
+    });
+    if side_lens.iter().any(|&l| l < 3.0) {
+        return None;
+    }
+
+    let max_perp = (diag * 0.08).max(2.5);
+    for &q in &hull_samples {
+        let mut best_e = None;
+        let mut best_d = max_perp;
+        for e in 0..4 {
+            let a = init[e];
+            let b = init[(e + 1) % 4];
+            let slen = side_lens[e];
+            let ux = (b.0 - a.0) / slen;
+            let uy = (b.1 - a.1) / slen;
+            let proj = (q.0 - a.0) * ux + (q.1 - a.1) * uy;
+            if proj < slen * 0.16 || proj > slen * 0.84 {
+                continue;
+            }
+            let perp = ((q.0 - a.0) * uy - (q.1 - a.1) * ux).abs();
+            if perp < best_d {
+                best_d = perp;
+                best_e = Some(e);
+            }
+        }
+        if let Some(e) = best_e {
+            side_pts[e].push(q);
+        }
+    }
+
+    let mut refined = init;
+    if side_pts.iter().all(|v| v.len() >= 3) {
+        let lines: [Option<(f64, f64, f64)>; 4] =
+            std::array::from_fn(|e| fit_line_orthogonal(&side_pts[e]));
+        if let [Some(l0), Some(l1), Some(l2), Some(l3)] = lines
+            && let (Some(c0), Some(c1), Some(c2), Some(c3)) = (
+                intersect_lines(l3, l0),
+                intersect_lines(l0, l1),
+                intersect_lines(l1, l2),
+                intersect_lines(l2, l3),
+            )
+        {
+            let cand = [c0, c1, c2, c3];
+            let tol = (diag * 0.25).max(3.5);
+            let sane = cand
+                .iter()
+                .zip(init.iter())
+                .all(|(c, p)| (c.0 - p.0).hypot(c.1 - p.1) <= tol);
+            if sane {
+                refined = cand;
+            }
+        }
+    }
+
+    // Rotate cyclic order so index 0 is the top-left-most corner (minimum x + y).
+    let mut start = 0_usize;
+    for i in 1..4 {
+        if refined[i].0 + refined[i].1 < refined[start].0 + refined[start].1 {
+            start = i;
+        }
+    }
+    Some([
+        refined[start],
+        refined[(start + 1) % 4],
+        refined[(start + 2) % 4],
+        refined[(start + 3) % 4],
+    ])
+}
+
+/// Andrew's monotone-chain 2D convex hull in counter-clockwise / lexicographic order.
+fn convex_hull(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut sorted: Vec<(f64, f64)> = points.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    sorted.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6);
+    if sorted.len() <= 2 {
+        return sorted;
+    }
+    let cross = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| -> f64 {
+        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    };
+    let mut lower: Vec<(f64, f64)> = Vec::with_capacity(sorted.len());
+    for &p in &sorted {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<(f64, f64)> = Vec::with_capacity(sorted.len());
+    for &p in sorted.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Fits line `a*x + b*y + c = 0` (`a^2 + b^2 = 1`) minimizing orthogonal squared distances.
+fn fit_line_orthogonal(pts: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let n = pts.len() as f64;
+    let mx = pts.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
+    let mut sxx = 0.0_f64;
+    let mut sxy = 0.0_f64;
+    let mut syy = 0.0_f64;
+    for &(x, y) in pts {
+        let dx = x - mx;
+        let dy = y - my;
+        sxx += dx * dx;
+        sxy += dx * dy;
+        syy += dy * dy;
+    }
+    // Smallest-eigenvalue eigenvector of [[sxx, sxy], [sxy, syy]] is the line normal (a, b).
+    let trace = sxx + syy;
+    if trace < 1e-9 {
+        return None;
+    }
+    let diff = sxx - syy;
+    let disc = (diff * diff + 4.0 * sxy * sxy).sqrt();
+    let lambda_min = 0.5 * (trace - disc);
+    let (nx, ny) = if sxy.abs() > 1e-9 {
+        (sxy, lambda_min - sxx)
+    } else if sxx <= syy {
+        (1.0, 0.0)
+    } else {
+        (0.0, 1.0)
+    };
+    let norm = nx.hypot(ny);
+    if norm < 1e-12 {
+        return None;
+    }
+    let a = nx / norm;
+    let b = ny / norm;
+    let c = -(a * mx + b * my);
+    Some((a, b, c))
+}
+
+fn intersect_lines(l1: (f64, f64, f64), l2: (f64, f64, f64)) -> Option<(f64, f64)> {
+    let det = l1.0 * l2.1 - l2.0 * l1.1;
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let x = (l1.1 * l2.2 - l2.1 * l1.2) / det;
+    let y = (l2.0 * l1.2 - l1.0 * l2.2) / det;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
 /// Computes Rec. 601 perceptual luminance from sRGB bytes.
 #[inline]
 fn rgb_luma(r: u8, g: u8, b: u8) -> u8 {
@@ -775,8 +1202,60 @@ fn cmyk_luma(c: u8, m: u8, y: u8, k: u8) -> u8 {
 }
 
 #[cfg(test)]
+pub(crate) fn rotate_pixmap_for_test(pixmap: &Pixmap, degrees_cw: f64) -> Pixmap {
+    use rupdf_core::IntRect;
+    use rupdf_render::{PixelFormat, Samples};
+
+    let sw = pixmap.width() as i32;
+    let sh = pixmap.height() as i32;
+    let rad = degrees_cw.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let diag = ((sw as f64).hypot(sh as f64).ceil() as i32) + 24;
+    let dw = diag;
+    let dh = diag;
+    let scx = f64::from(sw) * 0.5;
+    let scy = f64::from(sh) * 0.5;
+    let dcx = f64::from(dw) * 0.5;
+    let dcy = f64::from(dh) * 0.5;
+    let ch = pixmap.channels();
+    let area = pixmap.area();
+    let mut out = vec![255_u8; (dw as usize) * (dh as usize) * 3];
+
+    for dy in 0..dh {
+        for dx in 0..dw {
+            let rx = (f64::from(dx) + 0.5) - dcx;
+            let ry = (f64::from(dy) + 0.5) - dcy;
+            // Inverse clockwise rotation maps destination back to source.
+            let sx = (rx * cos_a + ry * sin_a + scx).floor() as i32;
+            let sy = (-rx * sin_a + ry * cos_a + scy).floor() as i32;
+            if sx >= 0
+                && sx < sw
+                && sy >= 0
+                && sy < sh
+                && let Some(src_row) = pixmap.row_8(area.y0 + sy)
+            {
+                let sbase = (sx as usize) * ch;
+                let dbase = ((dy as usize) * (dw as usize) + (dx as usize)) * 3;
+                out[dbase] = src_row[sbase];
+                out[dbase + 1] = src_row.get(sbase + 1).copied().unwrap_or(src_row[sbase]);
+                out[dbase + 2] = src_row.get(sbase + 2).copied().unwrap_or(src_row[sbase]);
+            }
+        }
+    }
+    Pixmap::from_samples(
+        IntRect::new(0, 0, dw, dh),
+        PixelFormat::new(ColorSpace::device_rgb()),
+        (dw as usize) * 3,
+        Samples::Eight(out),
+    )
+    .expect("valid rotated test pixmap")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BarcodeFormat, DecodeOptions, EncodeOptions, decode_image, encode};
 
     #[test]
     fn perspective_homography_maps_all_four_corners() {
@@ -818,5 +1297,53 @@ mod tests {
                 "rot {rot:?}: got {back:?}"
             );
         }
+    }
+
+    #[test]
+    fn one_bit_indexed_inverted_palette_image_decodes_cleanly() {
+        // BAR-17 regression: 1-bit ImageData with inverted palette (index 0 = white, index 1 = black)
+        // must evaluate palette luminance instead of hardcoding 0=black, 1=white.
+        let sym = encode(
+            BarcodeFormat::QrCode,
+            "PALETTE-1BIT-ISO",
+            &EncodeOptions::default(),
+        )
+        .expect("encode QR");
+        let rgb_img = sym.to_image_data(4).expect("rasterize QR");
+        let w = rgb_img.width as usize;
+        let h = rgb_img.height as usize;
+        let stride_1bit = w.div_ceil(8);
+        let mut packed = vec![0_u8; stride_1bit * h];
+        for y in 0..h {
+            let row = rgb_img.row(y as u32).expect("row");
+            for x in 0..w {
+                let is_dark = row[x * 3] < 128;
+                // Inverted palette: index 1 = dark, index 0 = white.
+                if is_dark {
+                    packed[y * stride_1bit + (x / 8)] |= 1 << (7 - (x % 8));
+                }
+            }
+        }
+        let indexed = ImageData {
+            width: rgb_img.width,
+            height: rgb_img.height,
+            bits_per_component: 1,
+            model: SampleModel::Indexed {
+                palette: vec![255_u8, 255, 255, 0, 0, 0].into(),
+            },
+            alpha: AlphaMode::None,
+            stride: stride_1bit,
+            data: packed,
+            icc: None,
+            dpi: None,
+            orientation: 1,
+        };
+        let dec_opts = DecodeOptions {
+            effort: crate::ScanEffort::Fast,
+            ..Default::default()
+        };
+        let found = decode_image(&indexed, &dec_opts).expect("decode 1-bit indexed");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, "PALETTE-1BIT-ISO");
     }
 }

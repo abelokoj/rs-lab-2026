@@ -202,8 +202,7 @@ fn decode_values_to_string(values: &[usize], _ascii: AsciiMode) -> Option<String
             let ch = match (v, letter) {
                 (SHIFT_DOLLAR, 'A'..='Z') => (letter as u8 - b'A' + 1) as char,
                 (SHIFT_PLUS, 'A'..='Z') => (letter as u8 - b'A' + b'a') as char,
-                (SHIFT_SLASH, 'A'..='O') => (letter as u8 - b'A' + 33) as char,
-                (SHIFT_SLASH, 'Z') => ':',
+                (SHIFT_SLASH, 'A'..='Z') => (letter as u8 - b'A' + 33) as char,
                 (SHIFT_PERCENT, 'A'..='E') => (letter as u8 - b'A' + 27) as char,
                 (SHIFT_PERCENT, 'F'..='J') => (letter as u8 - b'F' + b';') as char,
                 (SHIFT_PERCENT, 'K'..='O') => (letter as u8 - b'K' + b'[') as char,
@@ -314,5 +313,31 @@ mod tests {
                 assert_ne!(p, p2, "duplicate Code 93 pattern at {i}");
             }
         }
+    }
+
+    #[test]
+    fn ansi_bc5_code93_check_digits_and_slash_digit_shifts() {
+        // Published ANSI/AIM BC5-1995 worked example for "CODE 93":
+        // values = [12, 24, 13, 14, 38, 9, 3], C = 14 ('E'), K = 0 ('0').
+        let vals = encode_values("CODE 93").expect("values");
+        assert_eq!(vals, vec![12, 24, 13, 14, 38, 9, 3]);
+        let c = check_digit(&vals, 20);
+        assert_eq!(c, 14);
+        let mut with_c = vals;
+        with_c.push(c);
+        let k = check_digit(&with_c, 15);
+        assert_eq!(k, 0);
+
+        let sym = encode("CODE 93", &EncodeOptions::default()).expect("encode CODE 93");
+        assert_eq!(sym.modules().len(), 100);
+        assert_eq!(&sym.modules()[..9], &[1, 0, 1, 0, 1, 1, 1, 1, 0]);
+        assert_eq!(sym.modules()[99], 1);
+
+        // Full-ASCII (/P)..(/Y) shift sequences must decode to '0'..'9'.
+        let shifted = [SHIFT_SLASH, 25, SHIFT_SLASH, 34, SHIFT_SLASH, 35]; // /P='0', /Y='9', /Z=':'
+        assert_eq!(
+            decode_values_to_string(&shifted, AsciiMode::FullAscii),
+            Some(String::from("09:"))
+        );
     }
 }

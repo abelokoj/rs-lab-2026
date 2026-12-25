@@ -109,7 +109,7 @@ pub(crate) struct Drawing {
     base: RenderOptions,
     colors: Colors,
     keep_spots: bool,
-    /// Counterclockwise, in degrees.
+    /// Clockwise, in degrees.
     rotation: f32,
     resolution: (f64, f64),
     width: Option<u32>,
@@ -287,11 +287,11 @@ impl Drawing {
         if bounds.is_empty() || bounds.is_infinite() {
             return Err(OutputError::Unsupported("a page without a size"));
         }
-        // Page space has y pointing down, so a positive angle would turn clockwise.
-        let mut turn = Matrix::rotate(-self.rotation);
+        // Page space has y pointing down, so a positive angle turns clockwise.
+        let mut turn = Matrix::rotate(self.rotation);
         let mut turned = turn.transform_rect(bounds);
         if self.is_upright && turned.width() > turned.height() {
-            turn = Matrix::rotate(-self.rotation - 90.0);
+            turn = Matrix::rotate(self.rotation - 90.0);
             turned = turn.transform_rect(bounds);
         }
         let (wide, high) = (f64::from(turned.width()), f64::from(turned.height()));
@@ -564,10 +564,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rotation_is_counterclockwise() {
-        let image = draw("rotate=90,colorspace=gray", &half_black(4.0, 2.0)).expect("page");
-        // The left side moves to the bottom.
-        assert_eq!(image.data, [255, 255, 255, 255, 0, 0, 0, 0]);
+    fn rotation_is_clockwise() {
+        let page = half_black(4.0, 2.0);
+        // 90 deg clockwise moves the black left half to the top.
+        let rot90 = draw("rotate=90,colorspace=gray", &page).expect("90");
+        assert_eq!((rot90.width, rot90.height), (2, 4));
+        assert_eq!(rot90.data, [0, 0, 0, 0, 255, 255, 255, 255]);
+
+        // 180 deg clockwise moves the black left half to the right.
+        let rot180 = draw("rotate=180,colorspace=gray", &page).expect("180");
+        assert_eq!((rot180.width, rot180.height), (4, 2));
+        assert_eq!(rot180.data, [255, 255, 0, 0, 255, 255, 0, 0]);
+
+        // 270 deg clockwise moves the black left half to the bottom.
+        let rot270 = draw("rotate=270,colorspace=gray", &page).expect("270");
+        assert_eq!((rot270.width, rot270.height), (2, 4));
+        assert_eq!(rot270.data, [255, 255, 255, 255, 0, 0, 0, 0]);
     }
 
     #[test]

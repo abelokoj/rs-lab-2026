@@ -3,12 +3,14 @@
 use rupdf_core::Quad;
 
 use crate::gf::Gf2m;
-use crate::image::{BitMatrix, PerspectiveTransform};
+use crate::image::{
+    BitMatrix, PerspectiveTransform, orientation_from_top_edge, trace_isolated_ring_quad,
+};
 use crate::rs::{gf2m_decode, gf2m_encode};
 use crate::twod::qr::{push_bits, quad_from_homography};
 use crate::{
     AztecStyle, BarcodeError, BarcodeFormat, BarcodeSymbol, DecodeOptions, DecodedBarcode,
-    EccLevel, EncodeOptions, SymbolGeometry, SymbolOrientation,
+    EccLevel, EncodeOptions, Gs1Mode, RotationMode, SymbolGeometry, SymbolOrientation,
 };
 
 /// Codeword bit width for `layers` per ISO/IEC 24778 Table 1.
@@ -96,14 +98,70 @@ enum AztecMode {
     Digit,
 }
 
-/// Encodes `payload` into Aztec bits using Upper/Lower/Digit latches and Binary Shift for arbitrary bytes.
-fn encode_aztec_bits(payload: &[u8]) -> Vec<u8> {
-    let mut bits = Vec::with_capacity(payload.len() * 8 + 32);
+/// Appends `FLG(0)` (FNC1) from `mode` without changing `mode`.
+fn emit_flg_zero(bits: &mut Vec<u8>, mode: AztecMode) {
+    match mode {
+        AztecMode::Punct => {
+            push_bits(bits, 0, 5); // FLG(n)
+            push_bits(bits, 0, 3); // n = 0
+        }
+        AztecMode::Digit => {
+            push_bits(bits, 0, 4); // P/S from Digit
+            push_bits(bits, 0, 5); // FLG(n)
+            push_bits(bits, 0, 3); // n = 0
+        }
+        AztecMode::Upper | AztecMode::Lower | AztecMode::Mixed => {
+            push_bits(bits, 0, 5); // P/S
+            push_bits(bits, 0, 5); // FLG(n)
+            push_bits(bits, 0, 3); // n = 0
+        }
+    }
+}
+
+/// Appends `FLG(1..=6)` for `eci_val` (`0..=999_999`) per ISO/IEC 24778 Clause 7.2.3.
+fn emit_flg_eci(bits: &mut Vec<u8>, mode: AztecMode, eci_val: u32) {
+    let digits = eci_val.to_string();
+    let n = digits.len().clamp(1, 6);
+    match mode {
+        AztecMode::Punct => {
+            push_bits(bits, 0, 5);
+        }
+        AztecMode::Digit => {
+            push_bits(bits, 0, 4);
+            push_bits(bits, 0, 5);
+        }
+        AztecMode::Upper | AztecMode::Lower | AztecMode::Mixed => {
+            push_bits(bits, 0, 5);
+            push_bits(bits, 0, 5);
+        }
+    }
+    push_bits(bits, n as u32, 3);
+    for d in digits.bytes().take(6) {
+        // Aztec Digit table encodes '0'..'9' at indices 2..=11.
+        push_bits(bits, u32::from((d - b'0') + 2), 4);
+    }
+}
+
+/// Encodes `payload` into Aztec bits using Upper/Lower/Digit latches, `FLG(n)` for GS1/ECI,
+/// and Binary Shift for arbitrary bytes, returning `(bits, final_latched_mode)`.
+fn encode_aztec_bits(payload: &[u8], eci: Option<u32>, gs1: bool) -> (Vec<u8>, AztecMode) {
+    let mut bits = Vec::with_capacity(payload.len() * 8 + 48);
     let mut mode = AztecMode::Upper;
+    if gs1 {
+        emit_flg_zero(&mut bits, mode);
+    }
+    if let Some(eci_val) = eci {
+        emit_flg_eci(&mut bits, mode, eci_val);
+    }
     let mut i = 0_usize;
 
     while i < payload.len() {
         let b = payload[i];
+        if gs1 && b == 0x1D {
+            emit_flg_zero(&mut bits, mode);
+            i += 1;
+            continue;
+        }
         // Check if current byte fits directly in current mode.
         let direct = match mode {
             AztecMode::Upper => UPPER_TABLE[1..28]
@@ -199,7 +257,10 @@ fn encode_aztec_bits(payload: &[u8]) -> Vec<u8> {
         let mut run = 1_usize;
         while i + run < payload.len() && run < 2047 {
             let nb = payload[i + run];
-            if UPPER_TABLE[1..28].contains(&nb) || LOWER_TABLE[1..28].contains(&nb) {
+            if (gs1 && nb == 0x1D)
+                || UPPER_TABLE[1..28].contains(&nb)
+                || LOWER_TABLE[1..28].contains(&nb)
+            {
                 break;
             }
             run += 1;
@@ -216,15 +277,28 @@ fn encode_aztec_bits(payload: &[u8]) -> Vec<u8> {
         }
         i += run;
     }
-    bits
+    (bits, mode)
 }
 
-/// Decodes unstuffed Aztec data bits back into bytes.
-fn decode_aztec_bits(bits: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+/// Decodes unstuffed Aztec data bits back into raw bytes, ECI-decoded UTF-8 text, and optional ECI.
+fn decode_aztec_bits(bits: &[u8]) -> Option<(Vec<u8>, String, Option<u32>)> {
+    let mut raw_out = Vec::new();
+    let mut seg_buf = Vec::new();
+    let mut text_out = String::new();
+    let mut active_eci = None;
+    let mut last_eci = None;
+    let mut gs1_started = false;
     let mut latch_mode = AztecMode::Upper;
     let mut shift_mode = AztecMode::Upper;
     let mut pos = 0_usize;
+
+    let flush_seg = |seg: &mut Vec<u8>, raw: &mut Vec<u8>, txt: &mut String, eci: Option<u32>| {
+        if !seg.is_empty() {
+            txt.push_str(&crate::eci::decode_bytes(seg, eci));
+            raw.extend_from_slice(seg);
+            seg.clear();
+        }
+    };
 
     let read = |pos: &mut usize, count: usize| -> Option<usize> {
         if *pos + count > bits.len() {
@@ -249,7 +323,7 @@ fn decode_aztec_bits(bits: &[u8]) -> Option<Vec<u8>> {
         match cur {
             AztecMode::Upper => match code {
                 0 => shift_mode = AztecMode::Punct,
-                1..=27 => out.push(UPPER_TABLE[code]),
+                1..=27 => seg_buf.push(UPPER_TABLE[code]),
                 28 => {
                     latch_mode = AztecMode::Lower;
                     shift_mode = AztecMode::Lower;
@@ -262,12 +336,12 @@ fn decode_aztec_bits(bits: &[u8]) -> Option<Vec<u8>> {
                     latch_mode = AztecMode::Digit;
                     shift_mode = AztecMode::Digit;
                 }
-                31 => decode_binary_shift(bits, &mut pos, &mut out)?,
+                31 => decode_binary_shift(bits, &mut pos, &mut seg_buf),
                 _ => return None,
             },
             AztecMode::Lower => match code {
                 0 => shift_mode = AztecMode::Punct,
-                1..=27 => out.push(LOWER_TABLE[code]),
+                1..=27 => seg_buf.push(LOWER_TABLE[code]),
                 28 => shift_mode = AztecMode::Upper,
                 29 => {
                     latch_mode = AztecMode::Mixed;
@@ -277,12 +351,12 @@ fn decode_aztec_bits(bits: &[u8]) -> Option<Vec<u8>> {
                     latch_mode = AztecMode::Digit;
                     shift_mode = AztecMode::Digit;
                 }
-                31 => decode_binary_shift(bits, &mut pos, &mut out)?,
+                31 => decode_binary_shift(bits, &mut pos, &mut seg_buf),
                 _ => return None,
             },
             AztecMode::Mixed => match code {
                 0 => shift_mode = AztecMode::Punct,
-                1..=27 => out.push(MIXED_TABLE[code]),
+                1..=27 => seg_buf.push(MIXED_TABLE[code]),
                 28 => {
                     latch_mode = AztecMode::Lower;
                     shift_mode = AztecMode::Lower;
@@ -295,23 +369,49 @@ fn decode_aztec_bits(bits: &[u8]) -> Option<Vec<u8>> {
                     latch_mode = AztecMode::Punct;
                     shift_mode = AztecMode::Punct;
                 }
-                31 => decode_binary_shift(bits, &mut pos, &mut out)?,
+                31 => decode_binary_shift(bits, &mut pos, &mut seg_buf),
                 _ => return None,
             },
             AztecMode::Punct => match code {
                 0 => {
-                    // FLG(n): skip ECI / FNC1 indicator.
+                    // FLG(n) per ISO/IEC 24778 Clause 7.2.3.
+                    if pos + 3 > bits.len() {
+                        break;
+                    }
                     let n = read(&mut pos, 3)?;
-                    for _ in 0..n {
-                        let _ = read(&mut pos, 4)?;
+                    match n {
+                        0 => {
+                            if raw_out.is_empty() && seg_buf.is_empty() && !gs1_started {
+                                gs1_started = true;
+                            } else {
+                                seg_buf.push(0x1D);
+                            }
+                        }
+                        1..=6 => {
+                            if pos + n * 4 > bits.len() {
+                                return None;
+                            }
+                            flush_seg(&mut seg_buf, &mut raw_out, &mut text_out, active_eci);
+                            let mut eci_val = 0_u32;
+                            for _ in 0..n {
+                                let d = read(&mut pos, 4)?;
+                                if !(2..=11).contains(&d) {
+                                    return None;
+                                }
+                                eci_val = eci_val * 10 + (d as u32 - 2);
+                            }
+                            active_eci = Some(eci_val);
+                            last_eci = Some(eci_val);
+                        }
+                        _ => return None,
                     }
                 }
-                1 => out.push(b'\r'),
-                2 => out.extend_from_slice(b"\r\n"),
-                3 => out.extend_from_slice(b". "),
-                4 => out.extend_from_slice(b", "),
-                5 => out.extend_from_slice(b": "),
-                6..=30 => out.push(PUNCT_TABLE[code]),
+                1 => seg_buf.push(b'\r'),
+                2 => seg_buf.extend_from_slice(b"\r\n"),
+                3 => seg_buf.extend_from_slice(b". "),
+                4 => seg_buf.extend_from_slice(b", "),
+                5 => seg_buf.extend_from_slice(b": "),
+                6..=30 => seg_buf.push(PUNCT_TABLE[code]),
                 31 => {
                     latch_mode = AztecMode::Upper;
                     shift_mode = AztecMode::Upper;
@@ -320,7 +420,7 @@ fn decode_aztec_bits(bits: &[u8]) -> Option<Vec<u8>> {
             },
             AztecMode::Digit => match code {
                 0 => shift_mode = AztecMode::Punct,
-                1..=13 => out.push(DIGIT_TABLE[code]),
+                1..=13 => seg_buf.push(DIGIT_TABLE[code]),
                 14 => {
                     latch_mode = AztecMode::Upper;
                     shift_mode = AztecMode::Upper;
@@ -330,21 +430,27 @@ fn decode_aztec_bits(bits: &[u8]) -> Option<Vec<u8>> {
             },
         }
     }
-    Some(out)
+    flush_seg(&mut seg_buf, &mut raw_out, &mut text_out, active_eci);
+    Some((raw_out, text_out, last_eci))
 }
 
-fn decode_binary_shift(bits: &[u8], pos: &mut usize, out: &mut Vec<u8>) -> Option<()> {
-    let mut len = 0_usize;
+/// Decodes a Binary Shift (`31`) segment. When trailing `1`-padding at the end of a symbol
+/// accidentally forms code `31` without enough bits remaining for a length or shifted byte,
+/// stops cleanly at the end of the bitstream per ISO/IEC 24778.
+fn decode_binary_shift(bits: &[u8], pos: &mut usize, out: &mut Vec<u8>) {
     if *pos + 5 > bits.len() {
-        return None;
+        *pos = bits.len();
+        return;
     }
+    let mut len = 0_usize;
     for _ in 0..5 {
         len = (len << 1) | usize::from(bits[*pos]);
         *pos += 1;
     }
     if len == 0 {
         if *pos + 11 > bits.len() {
-            return None;
+            *pos = bits.len();
+            return;
         }
         for _ in 0..11 {
             len = (len << 1) | usize::from(bits[*pos]);
@@ -354,7 +460,8 @@ fn decode_binary_shift(bits: &[u8], pos: &mut usize, out: &mut Vec<u8>) -> Optio
     }
     for _ in 0..len {
         if *pos + 8 > bits.len() {
-            return None;
+            *pos = bits.len();
+            return;
         }
         let mut b = 0_u8;
         for _ in 0..8 {
@@ -363,21 +470,22 @@ fn decode_binary_shift(bits: &[u8], pos: &mut usize, out: &mut Vec<u8>) -> Optio
         }
         out.push(b);
     }
-    Some(())
 }
 
-/// ISO/IEC 24778 Clause 7.3.1.2 bit stuffing so no data codeword is all-0 or all-1.
-fn stuff_bits(bits: &[u8], w_size: usize) -> Vec<u16> {
+/// ISO/IEC 24778 Clause 7.3.1.2 bit stuffing and safe final-codeword padding so that:
+/// 1. No data codeword is all-0 or all-1.
+/// 2. Padding the remaining bits of the final codeword never accidentally forms `11111` (`B/S`,
+///    Binary Shift) in Upper, Lower, or Mixed modes.
+fn stuff_bits(bits: &[u8], end_mode: AztecMode, w_size: usize) -> Vec<u16> {
     let mask = (1_u16 << w_size) - 1;
     let top_all_ones = (1_u16 << (w_size - 1)) - 1;
     let mut words = Vec::new();
     let mut pos = 0_usize;
 
-    while pos < bits.len() {
+    while pos + w_size <= bits.len() {
         let mut word = 0_u16;
         for j in 0..w_size {
-            let bit = bits.get(pos + j).copied().unwrap_or(1);
-            word = (word << 1) | u16::from(bit);
+            word = (word << 1) | u16::from(bits[pos + j]);
         }
         let top = word >> 1;
         if top == 0 {
@@ -389,6 +497,85 @@ fn stuff_bits(bits: &[u8], w_size: usize) -> Vec<u16> {
         } else {
             words.push(word);
             pos += w_size;
+        }
+    }
+
+    // Exact (w_size - 1) remaining bits that are all-0 or all-1 form one complete stuffed word.
+    if bits.len() - pos == w_size - 1 {
+        let rem_slice = &bits[pos..];
+        if rem_slice.iter().all(|&b| b == 0) {
+            words.push(1);
+            return words;
+        }
+        if rem_slice.iter().all(|&b| b != 0) {
+            words.push(mask - 1);
+            return words;
+        }
+    }
+
+    if pos < bits.len() {
+        let used = bits.len() - pos;
+        let rem = w_size - used;
+        let mut tail = Vec::with_capacity(w_size);
+        tail.extend_from_slice(&bits[pos..]);
+        // Append pure non-character mode-latch code(s) containing a `0` bit whenever raw `1`
+        // padding would span >= 5 bits and form `11111` (Binary Shift).
+        match end_mode {
+            AztecMode::Upper => {
+                if rem >= 10 {
+                    push_bits(&mut tail, 28, 5); // L/L -> Lower
+                    push_bits(&mut tail, 29, 5); // M/L -> Mixed
+                } else if rem >= 5 {
+                    push_bits(&mut tail, 28, 5); // L/L -> Lower
+                }
+            }
+            AztecMode::Lower => {
+                if rem >= 10 {
+                    push_bits(&mut tail, 29, 5); // M/L -> Mixed
+                    push_bits(&mut tail, 29, 5); // U/L -> Upper
+                } else if rem >= 5 {
+                    push_bits(&mut tail, 29, 5); // M/L -> Mixed
+                }
+            }
+            AztecMode::Mixed => {
+                if rem >= 10 {
+                    push_bits(&mut tail, 29, 5); // U/L -> Upper
+                    push_bits(&mut tail, 28, 5); // L/L -> Lower
+                } else if rem >= 5 {
+                    push_bits(&mut tail, 29, 5); // U/L -> Upper
+                }
+            }
+            AztecMode::Punct => {
+                if rem >= 10 {
+                    push_bits(&mut tail, 31, 5); // U/L -> Upper
+                    push_bits(&mut tail, 28, 5); // L/L -> Lower
+                } else if rem >= 5 {
+                    push_bits(&mut tail, 31, 5); // U/L -> Upper
+                }
+            }
+            AztecMode::Digit => {
+                if rem >= 9 {
+                    push_bits(&mut tail, 14, 4); // U/L -> Upper
+                    push_bits(&mut tail, 28, 5); // L/L -> Lower
+                } else if rem >= 5 {
+                    push_bits(&mut tail, 14, 4); // U/L -> Upper
+                }
+            }
+        }
+        while tail.len() < w_size {
+            tail.push(1);
+        }
+        let mut word = 0_u16;
+        for &bit in &tail[..w_size] {
+            word = (word << 1) | u16::from(bit);
+        }
+        let top = word >> 1;
+        if top == 0 {
+            words.push(1);
+        } else if top == top_all_ones {
+            words.push(mask - 1);
+        } else {
+            words.push(word);
         }
     }
     words
@@ -602,6 +789,20 @@ pub(crate) fn encode(
     payload: &[u8],
     options: &EncodeOptions,
 ) -> Result<BarcodeSymbol, BarcodeError> {
+    if let Some(eci) = options.eci
+        && eci > 999_999
+    {
+        return Err(BarcodeError::InvalidOptions(format!(
+            "ECI designator {eci} exceeds maximum 999999"
+        )));
+    }
+    let gs1 = options.gs1 == Gs1Mode::Gs1;
+    let effective = if gs1 {
+        crate::gs1::prepare_gs1_bytes(BarcodeFormat::Aztec, payload)?
+    } else {
+        payload.to_vec()
+    };
+
     let ec_percent: usize = match options.ecc {
         EccLevel::Auto => 23,
         EccLevel::Low => 10,
@@ -611,11 +812,11 @@ pub(crate) fn encode(
         EccLevel::Level(p) => usize::from(p.clamp(5, 95)),
     };
 
-    let raw_bits = encode_aztec_bits(payload);
+    let (raw_bits, end_mode) = encode_aztec_bits(&effective, options.eci, gs1);
     let try_range = |compact: bool, max_layers: u8| -> Option<(bool, u8, Vec<u16>, usize, usize)> {
         for layers in 1..=max_layers {
             let w_size = word_size(layers);
-            let stuffed = stuff_bits(&raw_bits, w_size);
+            let stuffed = stuff_bits(&raw_bits, end_mode, w_size);
             let total_bits = total_bits_in_layer(compact, layers);
             let total_words = total_bits / w_size;
             let min_ec = ((stuffed.len() * ec_percent) / 100) + 3;
@@ -716,8 +917,7 @@ fn decode_aztec_grid(
     let field = field_for_word_size(w_size);
     let errors_corrected = gf2m_decode(&field, &mut words, ec_len).ok()?;
     let data_bits = unstuff_bits(&words[..data_words], w_size);
-    let raw_bytes = decode_aztec_bits(&data_bits)?;
-    let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let (raw_bytes, text, eci) = decode_aztec_bits(&data_bits)?;
     let tag = if compact {
         format!("Compact-{layers}")
     } else {
@@ -732,7 +932,7 @@ fn decode_aztec_grid(
         orientation,
         ecc_level: Some(EccLevel::Level(ec_pct)),
         version: Some(tag),
-        eci: None,
+        eci,
         addon: None,
         errors_corrected,
     })
@@ -899,109 +1099,148 @@ pub(crate) fn detect_and_decode(
     let mut results = Vec::new();
     for (cx, cy, compact, u) in candidates {
         options.cancel.check()?;
-        // Sample the core (11×11 compact or 15×15 full) to read orientation corners and mode message.
         let core_size = if compact { 11_u32 } else { 15_u32 };
         let half_core = f64::from(core_size) * 0.5;
-        let Some(core_h) = PerspectiveTransform::quad_to_quad(
-            [
-                (0.0, 0.0),
-                (f64::from(core_size), 0.0),
-                (f64::from(core_size), f64::from(core_size)),
-                (0.0, f64::from(core_size)),
-            ],
+
+        // Build candidate bullseye ring reference quads: axis-aligned first, plus isolated-ring
+        // quadrilateral fit in `RotationMode::Auto` for tilted or perspective-skewed symbols.
+        let mut ring_refs: Vec<(f64, [(f64, f64); 4])> = vec![(
+            half_core,
             [
                 (cx - half_core * u, cy - half_core * u),
                 (cx + half_core * u, cy - half_core * u),
                 (cx + half_core * u, cy + half_core * u),
                 (cx - half_core * u, cy + half_core * u),
             ],
-        ) else {
-            continue;
-        };
-        let Some(core_grid) = matrix.sample_grid(core_size, core_size, &core_h) else {
-            continue;
-        };
-        let core_c = (core_size / 2) as i32;
-        let or = if compact { 5_i32 } else { 7_i32 };
+        )];
+        if options.rotation == RotationMode::Auto {
+            for (ring_idx, ring_half) in find_bullseye_ring_seeds(matrix, cx, cy, compact) {
+                let max_r = ((u * (ring_half * 2.5 + 6.0)).ceil() as i32).max(12);
+                let max_px = ((max_r as usize) * (max_r as usize)).min(32_768);
+                if let Some(corners) =
+                    trace_isolated_ring_quad(matrix, ring_idx.0, ring_idx.1, cx, cy, max_r, max_px)
+                {
+                    ring_refs.push((ring_half, corners));
+                }
+            }
+        }
 
-        // Try all 4 cardinal rotations of the core to find valid orientation marks + RS mode message.
-        for rot in [
-            SymbolOrientation::Deg0,
-            SymbolOrientation::Deg90,
-            SymbolOrientation::Deg180,
-            SymbolOrientation::Deg270,
-        ] {
-            let oriented_core = core_grid.rotated(rot);
-            // Quick orientation mark check: TL corner has >= 2 dark, BL corner has <= 1 dark.
-            let tl_dark =
-                usize::from(oriented_core.get((core_c - or) as u32, (core_c - or) as u32))
-                    + usize::from(
-                        oriented_core.get((core_c - or + 1) as u32, (core_c - or) as u32),
-                    )
-                    + usize::from(
-                        oriented_core.get((core_c - or) as u32, (core_c - or + 1) as u32),
-                    );
-            let bl_dark =
-                usize::from(oriented_core.get((core_c - or) as u32, (core_c + or) as u32))
-                    + usize::from(
-                        oriented_core.get((core_c - or + 1) as u32, (core_c + or) as u32),
-                    )
-                    + usize::from(
-                        oriented_core.get((core_c - or) as u32, (core_c + or - 1) as u32),
-                    );
-            if tl_dark < 2 || bl_dark > 1 {
-                continue;
-            }
-            let mode_coords = mode_message_coords(core_c, compact);
-            let mode_bits: Vec<u8> = mode_coords
-                .iter()
-                .map(|&(x, y)| u8::from(oriented_core.get(x, y)))
-                .collect();
-            let Some((layers, data_words)) = decode_mode_message(compact, &mode_bits) else {
-                continue;
-            };
-            let max_layers = if compact { 4 } else { 32 };
-            if layers == 0 || layers > max_layers {
-                continue;
-            }
-            let sym_size = matrix_size(compact, layers);
-            let half_sym = f64::from(sym_size) * 0.5;
-            let Some(sym_h) = PerspectiveTransform::quad_to_quad(
-                [
-                    (0.0, 0.0),
-                    (f64::from(sym_size), 0.0),
-                    (f64::from(sym_size), f64::from(sym_size)),
-                    (0.0, f64::from(sym_size)),
-                ],
-                [
-                    (cx - half_sym * u, cy - half_sym * u),
-                    (cx + half_sym * u, cy - half_sym * u),
-                    (cx + half_sym * u, cy + half_sym * u),
-                    (cx - half_sym * u, cy + half_sym * u),
-                ],
+        let allowed_rots: &[SymbolOrientation] = if options.rotation == RotationMode::UprightOnly {
+            &[SymbolOrientation::Deg0]
+        } else {
+            &[
+                SymbolOrientation::Deg0,
+                SymbolOrientation::Deg90,
+                SymbolOrientation::Deg180,
+                SymbolOrientation::Deg270,
+            ]
+        };
+
+        let mut decoded_here = false;
+        for (ring_half, ring_corners) in ring_refs {
+            let c0 = half_core - ring_half;
+            let c1 = half_core + ring_half;
+            let Some(core_h) = PerspectiveTransform::quad_to_quad(
+                [(c0, c0), (c1, c0), (c1, c1), (c0, c1)],
+                ring_corners,
             ) else {
                 continue;
             };
-            let Some(sampled) = matrix.sample_grid(sym_size, sym_size, &sym_h) else {
+            let Some(core_grid) = matrix.sample_grid(core_size, core_size, &core_h) else {
                 continue;
             };
-            let oriented_sym = sampled.rotated(rot);
-            let Some(quad) = quad_from_homography(&sym_h, f64::from(sym_size), f64::from(sym_size))
-            else {
-                continue;
-            };
-            // The reported orientation is the inverse of the rotation needed to make it upright.
-            let sym_ori = match rot {
-                SymbolOrientation::Deg0 => SymbolOrientation::Deg0,
-                SymbolOrientation::Deg90 => SymbolOrientation::Deg270,
-                SymbolOrientation::Deg180 => SymbolOrientation::Deg180,
-                SymbolOrientation::Deg270 => SymbolOrientation::Deg90,
-                other => other,
-            };
-            if let Some(decoded) =
-                decode_aztec_grid(&oriented_sym, compact, layers, data_words, quad, sym_ori)
-            {
-                results.push(decoded);
+            let core_c = (core_size / 2) as i32;
+            let or = if compact { 5_i32 } else { 7_i32 };
+
+            for &rot in allowed_rots {
+                let oriented_core = core_grid.rotated(rot);
+                let tl_dark =
+                    usize::from(oriented_core.get((core_c - or) as u32, (core_c - or) as u32))
+                        + usize::from(
+                            oriented_core.get((core_c - or + 1) as u32, (core_c - or) as u32),
+                        )
+                        + usize::from(
+                            oriented_core.get((core_c - or) as u32, (core_c - or + 1) as u32),
+                        );
+                let bl_dark =
+                    usize::from(oriented_core.get((core_c - or) as u32, (core_c + or) as u32))
+                        + usize::from(
+                            oriented_core.get((core_c - or + 1) as u32, (core_c + or) as u32),
+                        )
+                        + usize::from(
+                            oriented_core.get((core_c - or) as u32, (core_c + or - 1) as u32),
+                        );
+                if tl_dark < 2 || bl_dark > 1 {
+                    continue;
+                }
+                let mode_coords = mode_message_coords(core_c, compact);
+                let mode_bits: Vec<u8> = mode_coords
+                    .iter()
+                    .map(|&(x, y)| u8::from(oriented_core.get(x, y)))
+                    .collect();
+                let Some((layers, data_words)) = decode_mode_message(compact, &mode_bits) else {
+                    continue;
+                };
+                let max_layers = if compact { 4 } else { 32 };
+                if layers == 0 || layers > max_layers {
+                    continue;
+                }
+                let sym_size = matrix_size(compact, layers);
+                let half_sym = f64::from(sym_size) * 0.5;
+                let s0 = half_sym - ring_half;
+                let s1 = half_sym + ring_half;
+                let Some(sym_h) = PerspectiveTransform::quad_to_quad(
+                    [(s0, s0), (s1, s0), (s1, s1), (s0, s1)],
+                    ring_corners,
+                ) else {
+                    continue;
+                };
+                let Some(sampled) = matrix.sample_grid(sym_size, sym_size, &sym_h) else {
+                    continue;
+                };
+                let oriented_sym = sampled.rotated(rot);
+                let Some(quad) =
+                    quad_from_homography(&sym_h, f64::from(sym_size), f64::from(sym_size))
+                else {
+                    continue;
+                };
+                let (top_a, top_b) = match rot {
+                    SymbolOrientation::Deg0 => (
+                        (f64::from(quad.ul.x), f64::from(quad.ul.y)),
+                        (f64::from(quad.ur.x), f64::from(quad.ur.y)),
+                    ),
+                    SymbolOrientation::Deg90 => (
+                        (f64::from(quad.ll.x), f64::from(quad.ll.y)),
+                        (f64::from(quad.ul.x), f64::from(quad.ul.y)),
+                    ),
+                    SymbolOrientation::Deg180 => (
+                        (f64::from(quad.lr.x), f64::from(quad.lr.y)),
+                        (f64::from(quad.ll.x), f64::from(quad.ll.y)),
+                    ),
+                    SymbolOrientation::Deg270 => (
+                        (f64::from(quad.ur.x), f64::from(quad.ur.y)),
+                        (f64::from(quad.lr.x), f64::from(quad.lr.y)),
+                    ),
+                    _ => (
+                        (f64::from(quad.ul.x), f64::from(quad.ul.y)),
+                        (f64::from(quad.ur.x), f64::from(quad.ur.y)),
+                    ),
+                };
+                let sym_ori = orientation_from_top_edge(top_a, top_b);
+                if options.rotation == RotationMode::UprightOnly
+                    && sym_ori != SymbolOrientation::Deg0
+                {
+                    continue;
+                }
+                if let Some(decoded) =
+                    decode_aztec_grid(&oriented_sym, compact, layers, data_words, quad, sym_ori)
+                {
+                    results.push(decoded);
+                    decoded_here = true;
+                    break;
+                }
+            }
+            if decoded_here {
                 break;
             }
         }
@@ -1010,4 +1249,167 @@ pub(crate) fn detect_and_decode(
         }
     }
     Ok(results)
+}
+
+/// Finds seed dark pixels on the isolated inner square rings of an Aztec bullseye around `(cx, cy)`:
+/// ring radius 4 (`[-4.5, +4.5]^2`, Full-Range only) and ring radius 2 (`[-2.5, +2.5]^2`, both).
+fn find_bullseye_ring_seeds(
+    matrix: &BitMatrix,
+    cx: f64,
+    cy: f64,
+    compact: bool,
+) -> Vec<((i32, i32), f64)> {
+    let mut seeds = Vec::with_capacity(2);
+    let y = cy.round() as i32;
+    let mut x = cx.round() as i32;
+    let w = matrix.width as i32;
+    // Walk right out of center dark dot (r=0), across light ring (r=1), into dark ring (r=2).
+    while x < w && matrix.get_i32(x, y) {
+        x += 1;
+    }
+    while x < w && !matrix.get_i32(x, y) {
+        x += 1;
+    }
+    if x < w && matrix.get_i32(x, y) {
+        let r2_seed = (x, y);
+        if !compact {
+            // Walk across r=2 dark ring and r=3 light ring into isolated r=4 dark ring.
+            while x < w && matrix.get_i32(x, y) {
+                x += 1;
+            }
+            while x < w && !matrix.get_i32(x, y) {
+                x += 1;
+            }
+            if x < w && matrix.get_i32(x, y) {
+                seeds.push(((x, y), 4.5));
+            }
+        }
+        seeds.push((r2_seed, 2.5));
+    }
+    seeds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::rotate_pixmap_for_test;
+    use crate::{decode_pixmap, encode_bytes};
+
+    #[test]
+    fn bar12_bar13_external_aztec_flg_eci26_bitstream_vector() {
+        // Published external reference bitstream for initial ECI 26 ("UTF-8") via FLG(2) '2' '6',
+        // followed by Binary Shift len=2 [0xC3, 0x87] ('C' with cedilla) and L/L 'a':
+        let pattern = "..... ..... .X. .X.. X... XXXXX ...X. XX....XX X....XXX XXX.. ...X.";
+        let bits: Vec<u8> = pattern
+            .chars()
+            .filter(|&c| c == '.' || c == 'X')
+            .map(|c| u8::from(c == 'X'))
+            .collect();
+        let (raw, text, eci) = decode_aztec_bits(&bits).expect("decode reference ECI 26 vector");
+        assert_eq!(eci, Some(26));
+        assert_eq!(raw, vec![0xC3, 0x87, b'a']);
+        assert_eq!(text, "\u{00C7}a");
+    }
+
+    #[test]
+    fn bar10_aztec_end_padding_never_forms_binary_shift_and_tolerates_raw_ones() {
+        // 1. Test encoder + unstuff + decode across all 4 word sizes (6, 8, 10, 12 bits)
+        //    for uppercase messages of length 1..=64 so every final-codeword remainder is hit.
+        for &(layers, w_size) in &[(1_u8, 6_usize), (3, 8), (9, 10), (23, 12)] {
+            assert_eq!(word_size(layers), w_size);
+            for len in 1..=64_usize {
+                let msg: Vec<u8> = (0..len).map(|k| b'A' + (k % 26) as u8).collect();
+                let (raw_bits, end_mode) = encode_aztec_bits(&msg, None, false);
+                let stuffed = stuff_bits(&raw_bits, end_mode, w_size);
+                let unstuffed = unstuff_bits(&stuffed, w_size);
+                let (decoded_raw, _, _) = decode_aztec_bits(&unstuffed)
+                    .unwrap_or_else(|| panic!("decode failed at w_size={w_size}, len={len}"));
+                assert_eq!(decoded_raw, msg, "w_size={w_size}, len={len}");
+
+                // 2. Simulate external symbols that padded remaining bits directly with raw `1`s
+                //    (forming 5..11 trailing `1`s = accidental `11111` Binary Shift).
+                for extra_ones in 5..=11_usize {
+                    let mut raw_one_padded = raw_bits.clone();
+                    raw_one_padded.resize(raw_bits.len() + extra_ones, 1);
+                    let (ext_raw, _, _) = decode_aztec_bits(&raw_one_padded).unwrap_or_else(|| {
+                        panic!("external 1-padded Aztec failed for len={len}, ones={extra_ones}")
+                    });
+                    assert_eq!(ext_raw, msg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aztec_eci_gs1_and_tilted_boarding_pass_detection() {
+        // BAR-13: Aztec ECI 20 (Shift-JIS) and unlabelled Latin-1 fallback round-trip.
+        let eci_opts = EncodeOptions {
+            eci: Some(20),
+            ..Default::default()
+        };
+        let sjis_sym = encode_bytes(BarcodeFormat::Aztec, &[0x93, 0x5F, 0xE4, 0xAA], &eci_opts)
+            .expect("encode Aztec ECI 20");
+        let sjis_dec = decode_pixmap(
+            &sjis_sym.to_pixmap(4).expect("pm"),
+            &DecodeOptions::default(),
+        )
+        .expect("decode Aztec ECI 20");
+        assert_eq!(sjis_dec[0].eci, Some(20));
+        assert_eq!(sjis_dec[0].text, "\u{70B9}\u{8317}");
+
+        let lat_sym = encode_bytes(
+            BarcodeFormat::Aztec,
+            b"Z\xfcrich",
+            &EncodeOptions::default(),
+        )
+        .expect("encode Aztec Latin-1");
+        let lat_dec = decode_pixmap(
+            &lat_sym.to_pixmap(4).expect("pm"),
+            &DecodeOptions::default(),
+        )
+        .expect("decode Aztec Latin-1");
+        assert_eq!(lat_dec[0].text, "Z\u{00fc}rich");
+
+        // BAR-16: GS1 Aztec via FLG(0).
+        let gs1_opts = EncodeOptions {
+            gs1: Gs1Mode::Gs1,
+            ..Default::default()
+        };
+        let gs1_sym = crate::encode(
+            BarcodeFormat::Aztec,
+            "(01)09501101530003(10)AZ1(21)99",
+            &gs1_opts,
+        )
+        .expect("encode GS1 Aztec");
+        let gs1_dec = decode_pixmap(
+            &gs1_sym.to_pixmap(4).expect("pm"),
+            &DecodeOptions::default(),
+        )
+        .expect("decode GS1 Aztec");
+        assert_eq!(gs1_dec[0].text, "010950110153000310AZ1\x1D2199");
+
+        // BAR-15: Tilted (24 degree) Compact and Full-Range Aztec symbols decode in RotationMode::Auto.
+        for (style, payload) in [
+            (AztecStyle::Compact, "BOARDING-COMPACT-24"),
+            (
+                AztecStyle::FullRange,
+                "BOARDING-PASS-FULL-RANGE-TILTED-24-DEGREES-OK",
+            ),
+        ] {
+            let opts = EncodeOptions {
+                aztec_style: style,
+                ..Default::default()
+            };
+            let sym = crate::encode(BarcodeFormat::Aztec, payload, &opts).expect("encode Aztec");
+            let rotated = rotate_pixmap_for_test(&sym.to_pixmap(6).expect("pm"), 24.0);
+            let dec_opts = DecodeOptions {
+                formats: vec![BarcodeFormat::Aztec],
+                ..Default::default()
+            };
+            let found = decode_pixmap(&rotated, &dec_opts)
+                .unwrap_or_else(|e| panic!("decode tilted {style:?} failed: {e}"));
+            assert_eq!(found.len(), 1, "tilted {style:?}");
+            assert_eq!(found[0].text, payload);
+        }
+    }
 }

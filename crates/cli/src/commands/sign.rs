@@ -1,13 +1,16 @@
-//! `rupdf sign` — list, verify, clear, and apply PDF digital signatures (SHA-256 default,
+//! `rupdf sign` -- list, verify, clear, and apply PDF digital signatures (SHA-256 default,
 //! CMS and `PAdES` B-B/B-T/B-LT/B-LTA, visible appearance).
 
-use std::fs;
+use std::fs::{self, OpenOptions as FsOpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rupdf_core::Rect;
 use rupdf_pdf::protect::{
-    ByteRangeCoverage, Certificate, Certification, ExternalError, KeySigner, SignOptions,
-    SignatureCheck, SignatureLevel, SignatureReport, TimestampSource, VerifyOptions,
+    ByteRangeCoverage, Certificate, CertificateChain, Certification, ExternalError, KeySigner,
+    SignOptions, SignatureCheck, SignatureLevel, SignatureReport, TimestampSource, VerifyOptions,
     VisibleAppearance, clear_signature, sign_document, verify,
 };
 use rupdf_pdf::syntax::write::{WriteMode, WriteOptions, save};
@@ -17,6 +20,8 @@ use serde_json::{Value, json};
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::RunIo;
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SIGN_SHORT: &str = "vlcs:p:P:o:";
 const SIGN_LONG: &[LongFlag] = &[
@@ -30,6 +35,8 @@ const SIGN_LONG: &[LongFlag] = &[
     LongFlag::value("tsa-file"),
     LongFlag::value("ca"),
     LongFlag::value("certify"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
 ];
 
 /// Runs the `sign` command.
@@ -116,10 +123,20 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             report.coverage,
             ByteRangeCoverage::WholeFile | ByteRangeCoverage::SignedRevision { .. }
         );
-        let sig_ok = report.digest_matches
+        let crypto_intact = report.digest_matches
             && report.signature_check == SignatureCheck::Valid
             && coverage_ok
             && (!report.later_changes.has_changes || report.later_changes.allowed_by_locks);
+
+        let chain_eval = evaluate_chain(report.chain.as_ref());
+        let sig_ok = crypto_intact && chain_eval.trusted && chain_eval.clean;
+        let status_label = if sig_ok {
+            "VALID"
+        } else if crypto_intact && chain_eval.clean && !chain_eval.trusted {
+            "UNTRUSTED"
+        } else {
+            "INVALID"
+        };
         if !sig_ok {
             all_valid = false;
         }
@@ -148,6 +165,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 )?;
                 writeln!(io.stdout, "  Crypto:    {:?}", report.signature_check)?;
                 writeln!(io.stdout, "  Coverage:  {:?}", report.coverage)?;
+                writeln!(io.stdout, "  Chain:     {}", chain_eval.summary)?;
+                for problem in &chain_eval.problems {
+                    writeln!(io.stdout, "  Problem:   {problem}")?;
+                }
                 if report.later_changes.has_changes {
                     writeln!(
                         io.stdout,
@@ -159,11 +180,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 for warn in &report.warnings {
                     writeln!(io.stdout, "  Warning:   {warn}")?;
                 }
-                writeln!(
-                    io.stdout,
-                    "  Status:    {}",
-                    if sig_ok { "VALID" } else { "INVALID" }
-                )?;
+                writeln!(io.stdout, "  Status:    {status_label}")?;
             }
         }
 
@@ -180,6 +197,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "coverage": format!("{:?}", report.coverage),
             "has_later_changes": report.later_changes.has_changes,
             "later_changes_allowed": report.later_changes.allowed_by_locks,
+            "chain": chain_eval.json,
+            "status": status_label,
             "valid": sig_ok,
             "warnings": report.warnings,
         }));
@@ -327,7 +346,7 @@ fn run_sign(
 
     let signed = sign_document(file, &signer, &sign_opts)?;
     let output_path = parsed.value('o').unwrap_or(input_path);
-    fs::write(output_path, signed.source().as_ref())?;
+    atomic_write_file(Path::new(output_path), signed.source().as_ref())?;
 
     if json_mode {
         io.write_json(&json!({
@@ -378,6 +397,128 @@ impl TimestampSource for StaticTimestampSource {
     fn timestamp(&self, _request: &[u8]) -> Result<Vec<u8>, ExternalError> {
         Ok(self.response.clone())
     }
+}
+
+struct ChainEvaluation {
+    trusted: bool,
+    clean: bool,
+    problems: Vec<String>,
+    summary: String,
+    json: Value,
+}
+
+fn evaluate_chain(chain: Option<&CertificateChain>) -> ChainEvaluation {
+    let Some(chain) = chain else {
+        return ChainEvaluation {
+            trusted: false,
+            clean: false,
+            problems: vec!["no signer certificate chain present".to_owned()],
+            summary: "Missing (no signer certificate chain present)".to_owned(),
+            json: json!({
+                "present": false,
+                "trusted": false,
+                "valid": false,
+                "end": Value::Null,
+                "certificates": 0,
+                "problems": ["no signer certificate chain present"],
+                "revocation": [],
+            }),
+        };
+    };
+
+    let trusted = chain.leads_to_supplied_root();
+    let mut problems: Vec<String> = chain.problems.iter().map(|p| format!("{p:?}")).collect();
+    let revocation: Vec<String> = chain.revocation.iter().map(|r| format!("{r:?}")).collect();
+    for rev in &revocation {
+        if rev.starts_with("Revoked") && !problems.iter().any(|p| p.contains("Revoked")) {
+            problems.push(rev.clone());
+        }
+    }
+    let clean = problems.is_empty();
+    let valid = trusted && clean;
+    let end_str = format!("{:?}", chain.end);
+    let cert_count = chain.certificates.len();
+
+    let summary = if valid {
+        format!("Trusted ({end_str}, {cert_count} certificate(s))")
+    } else if clean && !trusted {
+        format!("Untrusted ({end_str}; signature intact, signer not trusted)")
+    } else {
+        format!(
+            "Invalid ({end_str}, {} problem(s): {})",
+            problems.len(),
+            problems.join("; ")
+        )
+    };
+
+    ChainEvaluation {
+        trusted,
+        clean,
+        json: json!({
+            "present": true,
+            "trusted": trusted,
+            "valid": valid,
+            "end": end_str,
+            "certificates": cert_count,
+            "problems": problems,
+            "revocation": revocation,
+        }),
+        problems,
+        summary,
+    }
+}
+
+/// Atomically writes `data` to `dest` via a sibling temporary file + rename so in-place signing
+/// or clearing never truncates or corrupts the input file.
+fn atomic_write_file(dest: &Path, data: &[u8]) -> CliResult<()> {
+    let resolved: PathBuf = if dest.exists() {
+        fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf())
+    } else {
+        dest.to_path_buf()
+    };
+    let parent = match resolved.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let base_name = resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out.pdf".to_owned());
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.rupdf-tmp-{pid}-{seq}"));
+        match FsOpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(CliError::Io(err)),
+        }
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(data)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp_path, &resolved) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
+    }
+    Ok(())
 }
 
 fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {

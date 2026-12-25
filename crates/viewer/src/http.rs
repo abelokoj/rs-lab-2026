@@ -353,6 +353,7 @@ pub fn parse_content_range(header: &str) -> Option<(usize, usize, Option<usize>)
 struct InnerState {
     buffer: Vec<u8>,
     ranges: Vec<Range<usize>>,
+    streamed_bytes: usize,
     total_len: Option<usize>,
     supports_ranges: bool,
     complete: bool,
@@ -386,10 +387,12 @@ impl InnerState {
     }
 
     fn downloaded_bytes(&self) -> usize {
-        self.ranges
+        let ranged: usize = self
+            .ranges
             .iter()
             .map(|r| r.end.saturating_sub(r.start))
-            .sum()
+            .sum();
+        ranged.max(self.streamed_bytes)
     }
 
     fn missing_subranges(&self, wanted: Range<usize>) -> Vec<Range<usize>> {
@@ -458,6 +461,7 @@ impl HttpRangeSource {
             state: Mutex::new(InnerState {
                 buffer: Vec::new(),
                 ranges: Vec::new(),
+                streamed_bytes: 0,
                 total_len: None,
                 supports_ranges: false,
                 complete: false,
@@ -478,6 +482,20 @@ impl HttpRangeSource {
     ///
     /// Returns [`ViewerError::Http`] or [`ViewerError::Cancelled`].
     pub fn initialize(&self, cancel: &CancelToken) -> Result<HttpProgress, ViewerError> {
+        self.initialize_with_progress(cancel, |_| {})
+    }
+
+    /// Probes the server via `HEAD` and fetches the initial chunk (or streams the full file),
+    /// reporting live [`HttpProgress`] updates via `on_progress`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError::Http`] or [`ViewerError::Cancelled`].
+    pub fn initialize_with_progress(
+        &self,
+        cancel: &CancelToken,
+        mut on_progress: impl FnMut(HttpProgress),
+    ) -> Result<HttpProgress, ViewerError> {
         let probe = self.transport.head(&self.url, cancel)?;
         if let Some(total) = probe.content_length
             && total > self.config.max_bytes
@@ -498,18 +516,41 @@ impl HttpRangeSource {
                 st.total_len = Some(total);
                 st.buffer.resize(total, 0);
             }
+            on_progress(self.progress());
             let head_end = self.config.chunk_size.min(total);
-            self.ensure_range(0..head_end, cancel)?;
-            return Ok(self.progress());
+            let progress = self.ensure_range(0..head_end, cancel)?;
+            on_progress(progress);
+            return Ok(progress);
         }
 
+        if let Some(total) = probe.content_length {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.total_len = Some(total);
+        }
+        on_progress(self.progress());
+
         // Server does not advertise Accept-Ranges: bytes (or length is unknown); stream sequentially.
-        let mut progress_noop = |_: usize, _: Option<usize>| {};
+        let mut report = |done: usize, total: Option<usize>| {
+            let snap = {
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.streamed_bytes = done;
+                if let Some(t) = total {
+                    st.total_len = Some(t);
+                }
+                HttpProgress {
+                    downloaded_bytes: st.downloaded_bytes(),
+                    total_bytes: st.total_len,
+                    range_mode: false,
+                    complete: false,
+                }
+            };
+            on_progress(snap);
+        };
         let full = self.transport.download_stream(
             &self.url,
             self.config.max_bytes,
             cancel,
-            &mut progress_noop,
+            &mut report,
         )?;
         let len = full.len();
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -519,11 +560,14 @@ impl HttpRangeSource {
         } else {
             Vec::new()
         };
+        st.streamed_bytes = len;
         st.total_len = Some(len);
         st.supports_ranges = false;
         st.complete = true;
         drop(st);
-        Ok(self.progress())
+        let final_progress = self.progress();
+        on_progress(final_progress);
+        Ok(final_progress)
     }
 
     /// Ensures every byte in `wanted` has been downloaded, issuing chunk-aligned HTTP `Range`
@@ -615,12 +659,40 @@ impl HttpRangeSource {
     ///
     /// Returns [`ViewerError::Http`] or [`ViewerError::Cancelled`].
     pub fn download_remaining(&self, cancel: &CancelToken) -> Result<HttpProgress, ViewerError> {
-        let mut progress_noop = |_: usize, _: Option<usize>| {};
+        self.download_remaining_with_progress(cancel, |_| {})
+    }
+
+    /// Downloads the entire file sequentially while emitting live [`HttpProgress`] updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError::Http`] or [`ViewerError::Cancelled`].
+    pub fn download_remaining_with_progress(
+        &self,
+        cancel: &CancelToken,
+        mut on_progress: impl FnMut(HttpProgress),
+    ) -> Result<HttpProgress, ViewerError> {
+        let mut report = |done: usize, total: Option<usize>| {
+            let snap = {
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.streamed_bytes = st.streamed_bytes.max(done);
+                if let Some(t) = total {
+                    st.total_len = Some(t);
+                }
+                HttpProgress {
+                    downloaded_bytes: st.downloaded_bytes(),
+                    total_bytes: st.total_len,
+                    range_mode: st.supports_ranges,
+                    complete: false,
+                }
+            };
+            on_progress(snap);
+        };
         let data = self.transport.download_stream(
             &self.url,
             self.config.max_bytes,
             cancel,
-            &mut progress_noop,
+            &mut report,
         )?;
         let len = data.len();
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -630,10 +702,13 @@ impl HttpRangeSource {
         } else {
             Vec::new()
         };
+        st.streamed_bytes = len;
         st.total_len = Some(len);
         st.complete = true;
         drop(st);
-        Ok(self.progress())
+        let final_progress = self.progress();
+        on_progress(final_progress);
+        Ok(final_progress)
     }
 
     /// Returns a snapshot of the downloaded byte buffer and its [`Available`] range map (or `None`

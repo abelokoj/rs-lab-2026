@@ -1,4 +1,4 @@
-//! `rupdf draw` — full `MuPDF`-compatible multi-format renderer, text extractor, and OCR runner.
+//! `rupdf draw` -- full `MuPDF`-compatible multi-format renderer, text extractor, and OCR runner.
 
 use std::fs::{self, File as FsFile};
 use std::io::{BufWriter, Write};
@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rupdf::{Document, Sink, create_writer};
+use rupdf::Document;
 use rupdf_codec::crypto::md5;
-use rupdf_codec::image::ImageData;
 use rupdf_codec::image::encode::{
     BandFormat, Jpeg2000Quality, band_encoder, jpeg, jpeg2000, png, tiff,
 };
+use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile};
 use rupdf_core::options::Options;
 use rupdf_core::{CancelToken, ColorRgba8, Limits, Matrix, Rect};
@@ -24,31 +24,41 @@ use rupdf_ocr::{
     OcrOptions, OcrResult, OcrScope, OcrWriteOptions, TemplateOcrEngine, ocr_display_list,
     write_ocr_output,
 };
-use rupdf_output::{OutputFormat, PageExtras, PagePattern, WriterOptions};
+use rupdf_output::{OutputFormat, PageExtras, PagePattern, Sink, WriterOptions, create_writer};
 use rupdf_pdf::content::{LayerState, LayerVisibility};
 use rupdf_pdf::{ObjRef, PdfDocument};
 use rupdf_render::{
-    AlphaChannel, AntiAliasing, Background, OverprintMode, Pixmap, RenderOptions, Renderer,
+    AlphaChannel, AntiAliasing, Background, Depth, OverprintMode, Pixmap, RenderOptions, Renderer,
     Samples, Splitting,
 };
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
+use crate::muraster::parse_muraster_aa;
 use crate::output_fmt::{
-    NullSink, OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options,
-    hex_lower, is_null_output, parse_byte_size, parse_colorspace, parse_hex_rgb,
-    pixmap_to_image_data,
+    OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options, hex_lower,
+    is_null_output, parse_byte_size, parse_colorspace, parse_hex_rgb, pixmap_to_image_data,
 };
 use crate::pages::parse_page_ranges;
+
+/// Environment variable supplying an external neural OCR model directory when `--model-dir` is omitted.
+pub(crate) const OCR_ENV_MODEL_DIR: &str = "RUPDF_OCR_MODEL_DIR";
+
+/// Warning emitted whenever OCR falls back to the built-in basic ASCII template recognizer.
+pub(crate) const OCR_TEMPLATE_FALLBACK_WARNING: &str = "no neural OCR model directory was provided (pass --model-dir or set RUPDF_OCR_MODEL_DIR); \
+     using built-in basic ASCII template OCR fallback";
 
 const DRAW_SHORT: &str = "qp:o:F:R:r:w:h:fB:c:e:G:Is:A:DiW:H:S:T:t:d:U:XLvPl:y:Yz:Z:M:NO:am:Kb:k:";
 
 const DRAW_LONG: &[LongFlag] = &[
     LongFlag::value("models"),
+    LongFlag::value("model-dir"),
     LongFlag::value("scope"),
     LongFlag::value("tint"),
     LongFlag::switch("alpha"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
 ];
 
 /// Runs the `draw` command.
@@ -92,6 +102,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         disable_doc_css: parsed.has('X'),
         low_memory,
         memory_limit,
+        font_dirs: parsed.long_values("font-dir"),
+        cmap_dirs: parsed.long_values("cmap-dir"),
     })?;
 
     let doc = Document::open_with(input_path, &open_opts)?;
@@ -115,9 +127,11 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let fit_width = parsed.parse_u32('w')?;
     let fit_height = parsed.parse_u32('h')?;
     let fit_exact = parsed.has('f');
-    let band_height = parsed
-        .parse_u32('B')?
-        .or(if low_memory { Some(256) } else { None });
+    let explicit_band = parsed.parse_u32('B')?;
+    if explicit_band == Some(0) {
+        return Err(CliError::usage("band height -B must be at least 1"));
+    }
+    let band_height = explicit_band.or(if low_memory { Some(256) } else { None });
     let gamma = parsed.parse_f32('G')?;
     let invert = parsed.has('I');
     let tint = parse_tint_arg(parsed.long_value("tint"))?;
@@ -176,6 +190,15 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let started_total = Instant::now();
     let mut page_reports: Vec<Value> = Vec::with_capacity(selected_pages.len());
+    let use_streaming_raster_writer = (band_height.is_some() || !extra_writer_opts.is_empty())
+        && gamma.is_none()
+        && !invert
+        && tint.is_none()
+        && proof_space.is_none()
+        && !(fit_exact && fit_width.is_some() && fit_height.is_some())
+        && !show_md5
+        && overprint_mode != OverprintMode::Ignore
+        && parsed.value('c').is_none_or(is_writer_supported_cs);
 
     match target {
         TargetFormat::Ocr(ocr_fmt) => {
@@ -195,8 +218,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             if let Some(scope_name) = parsed.long_value("scope") {
                 ocr_opts.selective.scope = OcrScope::parse(scope_name)?;
             }
-            let model_dir = parsed.value('d').or_else(|| parsed.long_value("models"));
-            let engine = build_ocr_engine(model_dir, &ocr_opts.language, &ocr_opts.limits)?;
+            let model_dirs = resolve_ocr_model_dirs(&parsed);
+            let engine = build_ocr_engine(
+                &model_dirs,
+                &ocr_opts.language,
+                &ocr_opts.limits,
+                &ocr_opts.diagnostics,
+                io,
+            )?;
 
             let ocr_pages = run_with_threads(threads, || {
                 selected_pages
@@ -235,221 +264,318 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             let buf = write_ocr_output(&doc_result, ocr_fmt, Vec::new(), &write_opts)?;
             write_final_bytes(io, output_path, &buf, json_mode)?;
         }
-        TargetFormat::Standard(fmt) if is_direct_raster_format(fmt) => {
+        TargetFormat::Standard(fmt)
+            if is_direct_raster_format(fmt) && !use_streaming_raster_writer =>
+        {
             let pattern = output_path
                 .filter(|p| *p != "-" && !is_null_output(p))
                 .map(PagePattern::new);
-            let render_fn = |page_idx: usize| -> CliResult<(usize, PageRenderOutcome)> {
-                let t0 = Instant::now();
-                let list = load_page_list(
-                    &doc,
-                    custom_pdf.as_ref(),
-                    page_idx,
-                    page_box_name,
-                    text_filter,
-                )?;
-                let transform = compute_transform(
-                    list.bounds(),
-                    dpi_x,
-                    dpi_y,
-                    rotation,
-                    fit_width,
-                    fit_height,
-                    fit_exact,
-                )
-                .unwrap_or_else(|| {
-                    let s = dpi_x / 72.0;
-                    Matrix::scale(s, s)
-                });
+            let discard_output = output_path.is_some_and(is_null_output)
+                || (output_path.is_none() && (show_md5 || show_timing || json_mode));
 
-                let mut render_opts = RenderOptions::default();
-                render_opts.transform = transform;
-                render_opts.space = colorspace.space.clone();
-                render_opts.proof_space = proof_space.clone();
-                render_opts.overprint = overprint_mode;
-                render_opts.alpha = colorspace.alpha;
-                render_opts.background = if colorspace.alpha == AlphaChannel::Premultiplied {
-                    Background::Transparent
-                } else {
-                    Background::Paper
-                };
-                render_opts.anti_aliasing = aa_graphics;
-                render_opts.text_anti_aliasing = aa_text;
-                if low_memory {
-                    render_opts.splitting = Splitting::Whole;
-                }
-                render_opts.resolution = (dpi_x, dpi_y);
-                render_opts.limits = doc.limits();
+            let render_fn =
+                |(seq, page_idx): (usize, usize)| -> CliResult<(usize, PageRenderOutcome)> {
+                    let t0 = Instant::now();
+                    let list = load_page_list(
+                        &doc,
+                        custom_pdf.as_ref(),
+                        page_idx,
+                        page_box_name,
+                        text_filter,
+                    )?;
+                    let transform = compute_transform(
+                        list.bounds(),
+                        dpi_x,
+                        dpi_y,
+                        rotation,
+                        fit_width,
+                        fit_height,
+                        fit_exact,
+                    )
+                    .unwrap_or_else(|| {
+                        let s = dpi_x / 72.0;
+                        Matrix::scale(s, s)
+                    });
 
-                let renderer = Renderer::new(render_opts);
-                let mut pixmap = if let Some(bh) = band_height {
-                    render_banded_into_pixmap(&renderer, &list, bh)?
-                } else {
-                    renderer.render(&list)?
-                };
-                if let Some(g) = gamma {
-                    pixmap.gamma(g);
-                }
-                if invert {
-                    pixmap.invert();
-                }
-                if let Some((black, white)) = tint {
-                    let _ = pixmap.tint(black, white);
-                }
-
-                let is_color = !matches!(
-                    pixmap.color_space().kind(),
-                    ColorSpaceKind::Gray | ColorSpaceKind::CalGray
-                );
-                let pixel_bytes = pixmap_raw_bytes(&pixmap);
-                let digest = if show_md5 || json_mode {
-                    Some(hex_lower(&md5(&pixel_bytes)))
-                } else {
-                    None
-                };
-                let encoded = if output_path.is_some_and(is_null_output)
-                    || (output_path.is_none() && (show_md5 || show_timing || json_mode))
-                {
-                    Vec::new()
-                } else {
-                    encode_pixmap_format(&pixmap, fmt, colorspace.mono)?
-                };
-
-                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                Ok((
-                    page_idx,
-                    PageRenderOutcome {
-                        width: pixmap.width(),
-                        height: pixmap.height(),
-                        channels: pixmap.channels(),
-                        bytes_len: pixel_bytes.len(),
-                        is_color,
-                        md5: digest,
-                        elapsed_ms,
-                        encoded,
-                    },
-                ))
-            };
-
-            let outcomes: Vec<(usize, Result<PageRenderOutcome, CliError>)> =
-                run_with_threads(threads, || {
-                    if selected_pages.len() > 1 && threads != Some(1) {
-                        selected_pages
-                            .par_iter()
-                            .map(|&idx| match render_fn(idx) {
-                                Ok((i, out)) => (i, Ok(out)),
-                                Err(err) => (idx, Err(err)),
-                            })
-                            .collect()
+                    let mut render_opts = RenderOptions::default();
+                    render_opts.transform = transform;
+                    render_opts.space = colorspace.space.clone();
+                    render_opts.proof_space = proof_space.clone();
+                    render_opts.overprint = overprint_mode;
+                    render_opts.alpha = colorspace.alpha;
+                    render_opts.background = if colorspace.alpha == AlphaChannel::Premultiplied {
+                        Background::Transparent
                     } else {
-                        selected_pages
-                            .iter()
-                            .map(|&idx| match render_fn(idx) {
+                        Background::Paper
+                    };
+                    render_opts.anti_aliasing = aa_graphics;
+                    render_opts.text_anti_aliasing = aa_text;
+                    if low_memory {
+                        render_opts.splitting = Splitting::Whole;
+                    }
+                    render_opts.resolution = (dpi_x, dpi_y);
+                    render_opts.limits = doc.limits();
+
+                    let renderer = Renderer::new(render_opts);
+
+                    // Stream bands directly into band encoders when -B is requested without MD5.
+                    if let Some(bh) = band_height
+                        && !show_md5
+                        && !json_mode
+                        && let Some(band_fmt) = band_format_for(fmt, colorspace.mono)
+                    {
+                        let mut written_path: Option<String> = None;
+                        let mut stdout_bytes: Vec<u8> = Vec::new();
+                        let (width, height, channels, bytes_len, is_color) = if discard_output {
+                            stream_bands_to_writer(
+                                &renderer,
+                                &list,
+                                bh,
+                                band_fmt,
+                                gamma,
+                                invert,
+                                tint,
+                                std::io::sink(),
+                            )?
+                        } else if let Some(ref pat) = pattern {
+                            let dest = pat.page(seq + 1);
+                            if let Some(parent) = dest.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                fs::create_dir_all(parent)?;
+                            }
+                            let file_out = BufWriter::new(FsFile::create(&dest)?);
+                            let meta = stream_bands_to_writer(
+                                &renderer, &list, bh, band_fmt, gamma, invert, tint, file_out,
+                            )?;
+                            written_path = Some(dest.display().to_string());
+                            meta
+                        } else {
+                            stream_bands_to_writer(
+                                &renderer,
+                                &list,
+                                bh,
+                                band_fmt,
+                                gamma,
+                                invert,
+                                tint,
+                                &mut stdout_bytes,
+                            )?
+                        };
+
+                        return Ok((
+                            page_idx,
+                            PageRenderOutcome {
+                                width,
+                                height,
+                                channels,
+                                bytes_len,
+                                is_color,
+                                md5: None,
+                                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                written_path,
+                                stdout_bytes,
+                            },
+                        ));
+                    }
+
+                    let mut pixmap = if let Some(bh) = band_height {
+                        render_banded_into_pixmap(&renderer, &list, bh)?
+                    } else {
+                        renderer.render(&list)?
+                    };
+                    if let Some(g) = gamma {
+                        pixmap.gamma(g);
+                    }
+                    if invert {
+                        pixmap.invert();
+                    }
+                    if let Some((black, white)) = tint {
+                        let _ = pixmap.tint(black, white);
+                    }
+
+                    let is_color = !matches!(
+                        pixmap.color_space().kind(),
+                        ColorSpaceKind::Gray | ColorSpaceKind::CalGray
+                    );
+                    let pixel_bytes = pixmap_raw_bytes(&pixmap);
+                    let bytes_len = pixel_bytes.len();
+                    let digest = if show_md5 || json_mode {
+                        Some(hex_lower(&md5(&pixel_bytes)))
+                    } else {
+                        None
+                    };
+                    drop(pixel_bytes);
+
+                    let width = pixmap.width();
+                    let height = pixmap.height();
+                    let channels = pixmap.channels();
+
+                    let mut written_path: Option<String> = None;
+                    let mut stdout_bytes: Vec<u8> = Vec::new();
+                    if !discard_output {
+                        let encoded = encode_pixmap_format(&pixmap, fmt, colorspace.mono)?;
+                        drop(pixmap);
+                        if let Some(ref pat) = pattern {
+                            let dest = pat.page(seq + 1);
+                            if let Some(parent) = dest.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                fs::create_dir_all(parent)?;
+                            }
+                            fs::write(&dest, &encoded)?;
+                            written_path = Some(dest.display().to_string());
+                        } else if output_path == Some("-") || output_path.is_none() {
+                            stdout_bytes = encoded;
+                        }
+                    }
+
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    Ok((
+                        page_idx,
+                        PageRenderOutcome {
+                            width,
+                            height,
+                            channels,
+                            bytes_len,
+                            is_color,
+                            md5: digest,
+                            elapsed_ms,
+                            written_path,
+                            stdout_bytes,
+                        },
+                    ))
+                };
+
+            let indexed_pages: Vec<(usize, usize)> =
+                selected_pages.iter().copied().enumerate().collect();
+            let use_parallel = indexed_pages.len() > 1 && threads != Some(1);
+
+            let mut handle_outcome =
+                |page_idx: usize, res: Result<PageRenderOutcome, CliError>| -> CliResult<()> {
+                    let outcome = match res {
+                        Ok(o) => o,
+                        Err(err) if ignore_errors => {
+                            if !quiet {
+                                writeln!(io.stderr, "warning: page {}: {err}", page_idx + 1)?;
+                            }
+                            return Ok(());
+                        }
+                        Err(err) => return Err(err),
+                    };
+
+                    if !outcome.stdout_bytes.is_empty() && !json_mode {
+                        io.stdout.write_all(&outcome.stdout_bytes)?;
+                    }
+
+                    if !json_mode && !quiet {
+                        if show_md5 && let Some(ref hash) = outcome.md5 {
+                            writeln!(io.stderr, "page {} {hash}", page_idx + 1)?;
+                        }
+                        if show_timing {
+                            writeln!(
+                                io.stderr,
+                                "page {} {:.2}ms",
+                                page_idx + 1,
+                                outcome.elapsed_ms
+                            )?;
+                        }
+                        if show_memory {
+                            writeln!(
+                                io.stderr,
+                                "page {} {}x{} ({} bytes)",
+                                page_idx + 1,
+                                outcome.width,
+                                outcome.height,
+                                outcome.bytes_len
+                            )?;
+                        }
+                        if show_features {
+                            writeln!(
+                                io.stderr,
+                                "page {} {}",
+                                page_idx + 1,
+                                if outcome.is_color { "color" } else { "gray" }
+                            )?;
+                        }
+                        if verbose {
+                            writeln!(
+                                io.stderr,
+                                "rendered page {} ({}x{})",
+                                page_idx + 1,
+                                outcome.width,
+                                outcome.height
+                            )?;
+                        }
+                    }
+
+                    page_reports.push(json!({
+                        "page": page_idx + 1,
+                        "width": outcome.width,
+                        "height": outcome.height,
+                        "channels": outcome.channels,
+                        "bytes": outcome.bytes_len,
+                        "md5": outcome.md5,
+                        "elapsed_ms": outcome.elapsed_ms,
+                        "output": outcome.written_path,
+                    }));
+                    Ok(())
+                };
+
+            if use_parallel {
+                let outcomes: Vec<(usize, Result<PageRenderOutcome, CliError>)> =
+                    run_with_threads(threads, || {
+                        indexed_pages
+                            .par_iter()
+                            .map(|&(seq, idx)| match render_fn((seq, idx)) {
                                 Ok((i, out)) => (i, Ok(out)),
                                 Err(err) => (idx, Err(err)),
                             })
                             .collect()
-                    }
-                });
-
-            for (seq, (page_idx, res)) in outcomes.into_iter().enumerate() {
-                let outcome = match res {
-                    Ok(o) => o,
-                    Err(err) if ignore_errors => {
-                        if !quiet {
-                            writeln!(io.stderr, "warning: page {}: {err}", page_idx + 1)?;
-                        }
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-
-                let mut written_path: Option<String> = None;
-                if !outcome.encoded.is_empty() {
-                    if let Some(ref pat) = pattern {
-                        let dest = pat.page(seq + 1);
-                        if let Some(parent) = dest.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(&dest, &outcome.encoded)?;
-                        written_path = Some(dest.display().to_string());
-                    } else if output_path == Some("-") && !json_mode {
-                        io.stdout.write_all(&outcome.encoded)?;
-                    }
+                    });
+                for (page_idx, res) in outcomes {
+                    handle_outcome(page_idx, res)?;
                 }
-
-                if !json_mode && !quiet {
-                    if show_md5 && let Some(ref hash) = outcome.md5 {
-                        writeln!(io.stderr, "page {} {hash}", page_idx + 1)?;
-                    }
-                    if show_timing {
-                        writeln!(
-                            io.stderr,
-                            "page {} {:.2}ms",
-                            page_idx + 1,
-                            outcome.elapsed_ms
-                        )?;
-                    }
-                    if show_memory {
-                        writeln!(
-                            io.stderr,
-                            "page {} {}x{} ({} bytes)",
-                            page_idx + 1,
-                            outcome.width,
-                            outcome.height,
-                            outcome.bytes_len
-                        )?;
-                    }
-                    if show_features {
-                        writeln!(
-                            io.stderr,
-                            "page {} {}",
-                            page_idx + 1,
-                            if outcome.is_color { "color" } else { "gray" }
-                        )?;
-                    }
-                    if verbose {
-                        writeln!(
-                            io.stderr,
-                            "rendered page {} ({}x{})",
-                            page_idx + 1,
-                            outcome.width,
-                            outcome.height
-                        )?;
-                    }
+            } else {
+                for &(seq, idx) in &indexed_pages {
+                    let res = render_fn((seq, idx)).map(|(_, out)| out);
+                    handle_outcome(idx, res)?;
                 }
-
-                page_reports.push(json!({
-                    "page": page_idx + 1,
-                    "width": outcome.width,
-                    "height": outcome.height,
-                    "channels": outcome.channels,
-                    "bytes": outcome.bytes_len,
-                    "md5": outcome.md5,
-                    "elapsed_ms": outcome.elapsed_ms,
-                    "output": written_path,
-                }));
             }
         }
         TargetFormat::Standard(fmt) => {
-            // Streaming DocumentWriter path: PDF, SVG, PCL, PCLm, PWG, URF, PS, CBZ, Text,
-            // HTML, XHTML, StextXml, StextJson, Markdown, CSV, Trace, DOCX, ODT, XLSX, ODS,
-            // PPTX, EPUB.
+            // Streaming DocumentWriter path: banded/-O raster formats plus PDF, SVG, PCL, PCLm,
+            // PWG, URF, PS, CBZ, Text, HTML, XHTML, StextXml, StextJson, Markdown, CSV, Trace,
+            // DOCX, ODT, XLSX, ODS, PPTX, EPUB.
             let mut opt_parts: Vec<String> = Vec::new();
             if !extra_writer_opts.is_empty() {
                 opt_parts.push(extra_writer_opts);
             }
-            if is_printer_or_cbz_format(fmt) {
+            if is_printer_or_cbz_format(fmt) || is_direct_raster_format(fmt) {
                 if parsed.value('r').is_some() {
                     opt_parts.push(format!("x-resolution={dpi_x},y-resolution={dpi_y}"));
                 }
                 if let Some(bh) = band_height {
                     opt_parts.push(format!("band-height={bh}"));
                 }
+                if let Some(w) = fit_width {
+                    opt_parts.push(format!("width={w}"));
+                }
+                if let Some(h) = fit_height {
+                    opt_parts.push(format!("height={h}"));
+                }
                 if let Some(cs) = parsed.value('c') {
                     opt_parts.push(format!("colorspace={}", normalize_writer_cs(cs)));
+                }
+                if is_direct_raster_format(fmt) && colorspace.alpha == AlphaChannel::Premultiplied {
+                    opt_parts.push("alpha=yes".to_owned());
+                }
+                if let Some(aa_raw) = parsed.value('A') {
+                    let (g_aa, t_aa) = parse_muraster_aa(aa_raw)?;
+                    opt_parts.push(format!("graphics={g_aa}"));
+                    if let Some(t_level) = t_aa {
+                        opt_parts.push(format!("text={t_level}"));
+                    }
                 }
                 if rotation != 0.0 {
                     opt_parts.push(format!("rotate={rotation}"));
@@ -463,16 +589,41 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             };
             writer_opts.limits = doc.limits();
 
-            let (sink, mem_buf) = match output_path {
-                Some(p) if is_null_output(p) => (Sink::stream(NullSink), None),
-                Some("-") | None => {
-                    let (s, buf) = Sink::memory();
-                    (s, Some(buf))
-                }
-                Some(path) => (Sink::path(PathBuf::from(path)), None),
-            };
+            let discard_raster = is_direct_raster_format(fmt)
+                && output_path.is_none()
+                && (show_timing || show_memory || show_features || json_mode);
+            let file_pattern = output_path
+                .filter(|p| is_direct_raster_format(fmt) && *p != "-" && !is_null_output(p))
+                .map(PagePattern::new);
 
-            let mut writer = create_writer(fmt, writer_opts, sink)?;
+            enum CollectedBuf {
+                Facade(rupdf::SharedBuffer),
+                Output(rupdf_output::SharedBuffer),
+            }
+
+            let (mut writer, mem_buf) = if fmt == OutputFormat::Pdf {
+                let (sink, buf) = match output_path {
+                    Some(p) if is_null_output(p) => (rupdf::Sink::stream(std::io::sink()), None),
+                    Some("-") | None => {
+                        let (s, b) = rupdf::Sink::memory();
+                        (s, Some(CollectedBuf::Facade(b)))
+                    }
+                    Some(path) => (rupdf::Sink::path(PathBuf::from(path)), None),
+                };
+                (rupdf::create_writer(fmt, writer_opts, sink)?, buf)
+            } else {
+                let (sink, buf) = match output_path {
+                    Some(p) if is_null_output(p) => (Sink::discard(), None),
+                    None if discard_raster => (Sink::discard(), None),
+                    Some("-") | None => {
+                        let (s, b) = Sink::memory();
+                        (s, Some(CollectedBuf::Output(b)))
+                    }
+                    Some(path) => (Sink::path(PathBuf::from(path)), None),
+                };
+                (create_writer(fmt, writer_opts, sink)?, buf)
+            };
+            let mut written_seq = 0_usize;
             for &page_idx in &selected_pages {
                 let t0 = Instant::now();
                 let list = match load_page_list(
@@ -492,25 +643,48 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     Err(err) => return Err(err),
                 };
                 let mut extras = PageExtras::default();
-                extras.links = doc
-                    .page(page_idx)
-                    .and_then(|p| p.links())
-                    .unwrap_or_default();
-                writer.add_page_with(&list, &extras)?;
+                if !is_direct_raster_format(fmt) {
+                    extras.links = doc
+                        .page(page_idx)
+                        .and_then(|p| p.links())
+                        .unwrap_or_default();
+                }
+                if let Err(err) = writer.add_page_with(&list, &extras) {
+                    if ignore_errors {
+                        if !quiet {
+                            writeln!(io.stderr, "warning: page {}: {err}", page_idx + 1)?;
+                        }
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+                written_seq += 1;
+                let written_path = file_pattern
+                    .as_ref()
+                    .map(|pat| pat.page(written_seq).display().to_string());
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                if !json_mode && !quiet && show_timing {
-                    writeln!(io.stderr, "page {} {:.2}ms", page_idx + 1, elapsed_ms)?;
+                if !json_mode && !quiet {
+                    if show_timing {
+                        writeln!(io.stderr, "page {} {:.2}ms", page_idx + 1, elapsed_ms)?;
+                    }
+                    if verbose {
+                        writeln!(io.stderr, "rendered page {}", page_idx + 1)?;
+                    }
                 }
                 page_reports.push(json!({
                     "page": page_idx + 1,
                     "events": list.len(),
                     "elapsed_ms": elapsed_ms,
+                    "output": written_path,
                 }));
             }
             writer.finish()?;
 
             if let Some(buf) = mem_buf {
-                let data = buf.take();
+                let data = match buf {
+                    CollectedBuf::Facade(b) => b.take(),
+                    CollectedBuf::Output(b) => b.take(),
+                };
                 if !json_mode {
                     io.stdout.write_all(&data)?;
                     io.stdout.flush()?;
@@ -557,7 +731,8 @@ struct PageRenderOutcome {
     is_color: bool,
     md5: Option<String>,
     elapsed_ms: f64,
-    encoded: Vec<u8>,
+    written_path: Option<String>,
+    stdout_bytes: Vec<u8>,
 }
 
 fn configure_pdf_layers(
@@ -806,17 +981,31 @@ fn parse_aa(raw: Option<&str>) -> CliResult<(AntiAliasing, AntiAliasing)> {
         return Ok((AntiAliasing::Full, AntiAliasing::Full));
     };
     let to_aa = |s: &str| -> CliResult<AntiAliasing> {
-        let bits: u32 = s
-            .trim()
+        let token = s.trim().to_ascii_lowercase();
+        match token.as_str() {
+            "off" | "none" => return Ok(AntiAliasing::Off),
+            "cop" => return Ok(AntiAliasing::CenterOfPixel),
+            "app" => return Ok(AntiAliasing::AnyPartOfPixel),
+            _ => {}
+        }
+        let digits = token.strip_prefix("aa").unwrap_or(token.as_str());
+        let bits: u32 = digits
             .parse()
             .map_err(|_| CliError::usage(format!("invalid anti-aliasing level {spec:?}")))?;
-        Ok(if bits == 0 {
-            AntiAliasing::Off
-        } else {
-            AntiAliasing::Full
+        Ok(match bits {
+            0 => AntiAliasing::Off,
+            1..=7 => AntiAliasing::Bits(bits as u8),
+            9 => AntiAliasing::CenterOfPixel,
+            10 => AntiAliasing::AnyPartOfPixel,
+            _ => AntiAliasing::Full,
         })
     };
     if let Some((g, t)) = spec.split_once('/') {
+        if t.contains('/') {
+            return Err(CliError::usage(format!(
+                "invalid anti-aliasing level {spec:?}"
+            )));
+        }
         Ok((to_aa(g)?, to_aa(t)?))
     } else {
         let aa = to_aa(spec)?;
@@ -998,40 +1187,207 @@ const fn is_printer_or_cbz_format(fmt: OutputFormat) -> bool {
     )
 }
 
+const fn band_format_for(fmt: OutputFormat, mono: bool) -> Option<BandFormat> {
+    match fmt {
+        OutputFormat::Png if !mono => Some(BandFormat::Png),
+        OutputFormat::Pnm | OutputFormat::Pgm | OutputFormat::Ppm => Some(if mono {
+            BandFormat::Pbm
+        } else {
+            BandFormat::Pnm
+        }),
+        OutputFormat::Pam => Some(BandFormat::Pam),
+        OutputFormat::Pbm => Some(BandFormat::Pbm),
+        OutputFormat::Pkm => Some(BandFormat::Pkm),
+        OutputFormat::Psd if !mono => Some(BandFormat::Psd),
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "banded post-processing parameters"
+)]
+fn stream_bands_to_writer<W: Write>(
+    renderer: &Renderer,
+    list: &DisplayList,
+    band_height: u32,
+    band_fmt: BandFormat,
+    gamma: Option<f32>,
+    invert: bool,
+    tint: Option<(ColorRgba8, ColorRgba8)>,
+    mut sink: W,
+) -> CliResult<(u32, u32, usize, usize, bool)> {
+    let area = renderer.area(list);
+    let total_w = area.width();
+    let total_h = area.height();
+    let opts = renderer.options();
+    let model = match opts.space.kind() {
+        ColorSpaceKind::Gray | ColorSpaceKind::CalGray => SampleModel::Gray,
+        ColorSpaceKind::Rgb | ColorSpaceKind::CalRgb => SampleModel::Rgb,
+        ColorSpaceKind::Cmyk => SampleModel::Cmyk,
+        ColorSpaceKind::Lab => SampleModel::Lab,
+        _ => SampleModel::Other(opts.space.components().min(255) as u8),
+    };
+    let alpha = match opts.alpha {
+        AlphaChannel::None => AlphaMode::None,
+        AlphaChannel::Premultiplied => AlphaMode::Premultiplied,
+    };
+    let bits_per_component = match opts.depth {
+        Depth::Eight => 8,
+        Depth::Sixteen => 16,
+    };
+    let channels = opts.space.components() + usize::from(opts.alpha != AlphaChannel::None);
+    let is_color = !matches!(
+        opts.space.kind(),
+        ColorSpaceKind::Gray | ColorSpaceKind::CalGray
+    );
+    let mut header = ImageData {
+        width: total_w,
+        height: total_h,
+        bits_per_component,
+        model,
+        alpha,
+        stride: 0,
+        data: Vec::new(),
+        icc: None,
+        dpi: Some(opts.resolution),
+        orientation: 1,
+    };
+    header.stride = header.row_bytes();
+
+    let mut total_bytes = 0_usize;
+    let mut enc_err: Option<CliError> = None;
+    {
+        let mut encoder = band_encoder(&mut sink, band_fmt, &header)?;
+        renderer.render_bands(list, band_height.max(1), |mut band| {
+            if let Some(g) = gamma {
+                band.gamma(g);
+            }
+            if invert {
+                band.invert();
+            }
+            if let Some((black, white)) = tint {
+                let _ = band.tint(black, white);
+            }
+            let img = match pixmap_to_image_data(&band) {
+                Ok(i) => i,
+                Err(err) => {
+                    enc_err = Some(err);
+                    return Err(rupdf_render::RenderError::Cancelled);
+                }
+            };
+            total_bytes = total_bytes.saturating_add(img.data.len());
+            for y in 0..img.height {
+                if let Some(row) = img.row(y)
+                    && let Err(err) = encoder.write_rows(row)
+                {
+                    enc_err = Some(err.into());
+                    return Err(rupdf_render::RenderError::Cancelled);
+                }
+            }
+            Ok(())
+        })?;
+        if let Some(err) = enc_err {
+            return Err(err);
+        }
+        encoder.finish()?;
+    }
+    sink.flush()?;
+    Ok((total_w, total_h, channels, total_bytes, is_color))
+}
+
+fn is_writer_supported_cs(cs: &str) -> bool {
+    matches!(
+        cs.trim().to_ascii_lowercase().as_str(),
+        "m" | "mono"
+            | "g"
+            | "gray"
+            | "grey"
+            | "ga"
+            | "grayalpha"
+            | "greyalpha"
+            | "rgb"
+            | "rgba"
+            | "rgbalpha"
+            | "cmyk"
+            | "cmyka"
+            | "cmykalpha"
+    )
+}
+
 fn normalize_writer_cs(cs: &str) -> &str {
-    match cs.to_ascii_lowercase().as_str() {
+    match cs.trim().to_ascii_lowercase().as_str() {
         "m" | "mono" => "mono",
-        "g" | "gray" | "grey" | "ga" | "grayalpha" => "gray",
+        "g" | "gray" | "grey" | "ga" | "grayalpha" | "greyalpha" => "gray",
         "cmyk" | "cmyka" | "cmykalpha" => "cmyk",
         _ => "rgb",
     }
 }
 
-/// Builds an OCR engine from an explicit local model directory, default local store, or falls
-/// back to the built-in zero-download [`TemplateOcrEngine`].
+/// Resolves OCR model directories from `-d`, `--models`, `--model-dir`, or `RUPDF_OCR_MODEL_DIR`.
+pub(crate) fn resolve_ocr_model_dirs(parsed: &ParsedArgs) -> Vec<PathBuf> {
+    resolve_ocr_model_dirs_with_env(parsed, std::env::var_os(OCR_ENV_MODEL_DIR).as_deref())
+}
+
+/// Testable implementation of [`resolve_ocr_model_dirs`] accepting an explicit environment value.
+pub(crate) fn resolve_ocr_model_dirs_with_env(
+    parsed: &ParsedArgs,
+    env_val: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = parsed
+        .values('d')
+        .iter()
+        .chain(parsed.long_values("models").iter())
+        .chain(parsed.long_values("model-dir").iter())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+
+    if dirs.is_empty()
+        && let Some(os_val) = env_val
+        && !os_val.is_empty()
+    {
+        for path in std::env::split_paths(os_val) {
+            if !path.as_os_str().is_empty() && !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+    }
+    dirs
+}
+
+/// Builds an OCR engine from configured local model directories, default local store, or falls
+/// back to the built-in zero-download [`TemplateOcrEngine`] with an explicit warning.
 pub(crate) fn build_ocr_engine(
-    model_dir: Option<&str>,
+    model_dirs: &[PathBuf],
     language: &LanguageSpec,
     limits: &Limits,
+    diagnostics: &rupdf_core::Diagnostics,
+    io: &mut RunIo<'_>,
 ) -> CliResult<Box<dyn OcrEngine>> {
-    let store = match model_dir {
-        Some(dir) => {
-            let mut s = ModelStore::new();
-            s.add_directory(dir);
-            s
+    if !model_dirs.is_empty() {
+        let mut store = ModelStore::new();
+        for dir in model_dirs {
+            store.add_directory(dir);
         }
-        None => ModelStore::with_default_paths(),
-    };
+        return match store.load_bundle(language, limits) {
+            Ok(_) => Ok(Box::new(NeuralOcrEngine::new(store))),
+            Err(err) => Err(CliError::runtime(format!(
+                "no matching OCR model bundle for '{}' found in {:?}: {err}",
+                language.canonical_string(),
+                model_dirs
+            ))),
+        };
+    }
+
+    let store = ModelStore::with_default_paths();
     if store.load_bundle(language, limits).is_ok() {
         return Ok(Box::new(NeuralOcrEngine::new(store)));
     }
-    if let Some(dir) = model_dir {
-        return Err(CliError::runtime(format!(
-            "no matching OCR model bundle for '{}' found in {:?}",
-            language.canonical_string(),
-            dir
-        )));
-    }
+
+    writeln!(io.stderr, "warning: {OCR_TEMPLATE_FALLBACK_WARNING}")?;
+    diagnostics.warn(OCR_TEMPLATE_FALLBACK_WARNING);
     Ok(Box::new(TemplateOcrEngine::builtin_latin()))
 }
 

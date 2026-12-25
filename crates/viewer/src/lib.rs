@@ -50,7 +50,9 @@ pub use panels::{
     SignaturesPanel, SnapshotHistory, ThumbnailPanel,
 };
 pub use platform::run_desktop;
-pub use tabs::{DocumentSource, DocumentTab, ModalDialog, TabId, TextSelectionState, ViewerApp};
+pub use tabs::{
+    DocumentSource, DocumentTab, ModalDialog, PendingHttpLoad, TabId, TextSelectionState, ViewerApp,
+};
 pub use tiles::{
     AsyncTileWorker, DEFAULT_PREVIEW_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES,
     DEFAULT_TILE_CACHE_BYTES, LOW_RES_PREVIEW_DPI, PreviewKey, RenderOutput, THUMBNAIL_MAX_SIDE_PX,
@@ -59,7 +61,8 @@ pub use tiles::{
 };
 pub use transitions::{RgbaFrame, TransitionSpec, TransitionState, composite_transition};
 pub use ui::{
-    Framebuffer, UiCompositor, UiHitRegion, UiHitTarget, UiLayout, UiTheme, dispatch_chrome_click,
+    Framebuffer, UiCompositor, UiFontCache, UiHitRegion, UiHitTarget, UiLayout, UiTheme,
+    dispatch_chrome_click,
 };
 pub use viewport::{BookmarkPos, FitMode, NavHistory, PagePlacement, Rotation, ViewMode, Viewport};
 
@@ -100,10 +103,12 @@ const _: () = {
     assert_send_sync::<JsWorker>();
     assert_send_sync::<JsConsolePanel>();
     assert_send_sync::<ColorPanel>();
+    assert_send_sync::<PendingHttpLoad>();
     assert_send_sync::<DocumentTab>();
     assert_send_sync::<ViewerApp>();
     assert_send_sync::<AccessibilityTreeBuilder>();
     assert_send_sync::<Framebuffer>();
+    assert_send_sync::<UiFontCache>();
     assert_send_sync::<UiCompositor>();
     assert_send_sync::<UiLayout>();
 };

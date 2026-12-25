@@ -159,6 +159,7 @@ struct TrackedState {
     overprint_fill: bool,
     overprint_stroke: bool,
     overprint_mode: u8,
+    text_mode: u8,
 }
 
 impl Default for TrackedState {
@@ -181,6 +182,7 @@ impl Default for TrackedState {
             overprint_fill: false,
             overprint_stroke: false,
             overprint_mode: 0,
+            text_mode: 0,
         }
     }
 }
@@ -309,14 +311,19 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
         }
     }
 
-    /// Creates a nested device for rendering a Type 3 glyph drawing (em space scaled by 1000).
+    /// Creates a nested device for rendering a Type 3 glyph drawing (em space scaled by 1000),
+    /// seeded with the Type 3 font bucket's shared [`LocalResources`] so per-glyph resources
+    /// receive distinct names across all glyphs in the bucket.
     fn new_type3(
         target: &'a mut T,
         resources: &'a mut ResourceStore,
         fonts: &'a mut FontStore,
         structure: &'a mut StructureBuilder,
         page_ref: ObjRef,
+        bucket_resources: LocalResources,
     ) -> Self {
+        let mut root = StreamFrame::new(FrameKind::Type3, Matrix::scale(1000.0, 1000.0));
+        root.resources = bucket_resources;
         Self {
             target,
             resources,
@@ -326,13 +333,41 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
             page_bounds: Rect::new(0.0, 0.0, 1000.0, 1000.0),
             page_struct_key: None,
             next_mcid: 0,
-            frames: vec![StreamFrame::new(
-                FrameKind::Type3,
-                Matrix::scale(1000.0, 1000.0),
-            )],
+            frames: vec![root],
             muted: true,
             used_transparency: false,
         }
+    }
+
+    fn render_type3_list(
+        mut self,
+        list: &DisplayList,
+    ) -> Result<(Vec<u8>, LocalResources), WritePdfError> {
+        let replay_opts = ReplayOptions {
+            transform: Matrix::IDENTITY,
+            area: None,
+            cancel: self.resources.cancel().clone(),
+        };
+        list.replay(&mut self, &replay_opts)?;
+        while self.frames.len() > 1 {
+            if let Some(mut frame) = self.frames.pop() {
+                match std::mem::replace(&mut frame.kind, FrameKind::Type3) {
+                    FrameKind::Group(g) => self.finish_group_frame(frame, g)?,
+                    FrameKind::Mask(m) => self.finish_mask_frame(frame, m)?,
+                    FrameKind::Tile(t) => self.finish_tile_frame(frame, t)?,
+                    FrameKind::Page | FrameKind::Type3 => {}
+                }
+            }
+        }
+        let mut root = self
+            .frames
+            .pop()
+            .expect("Type 3 device always has a root frame");
+        root.close_mcid();
+        while root.states.len() > 1 {
+            root.pop_q();
+        }
+        Ok((root.content, root.resources))
     }
 
     /// Replays `list` into this device and returns the finished page content and resources.
@@ -1041,6 +1076,18 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
             self.ensure_marked_for_draw();
         }
 
+        let to_stream = self.frame().to_stream;
+        let page_to_stream = transform.concat(to_stream);
+
+        // For stroked text (`1 Tr`), PDF evaluates line width `w` and dash array `d` in user space
+        // governed by the CTM (not `Tm`), so emit `q ... cm ... Q` just as `stroke_path` does.
+        let need_stroke_cm =
+            matches!(mode, TextDrawMode::Stroke(..)) && page_to_stream != Matrix::IDENTITY;
+        if need_stroke_cm {
+            self.frame_mut().push_q();
+            emit_cm(&mut self.frame_mut().content, page_to_stream);
+        }
+
         let tr_code: u8 = match mode {
             TextDrawMode::Fill(paint) => {
                 self.apply_paint(paint, false)?;
@@ -1055,18 +1102,25 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
             TextDrawMode::Clip => 7,
         };
 
-        let to_stream = self.frame().to_stream;
-        let page_to_stream = transform.concat(to_stream);
+        let span_to_stream = if matches!(mode, TextDrawMode::Stroke(..)) {
+            Matrix::IDENTITY
+        } else {
+            page_to_stream
+        };
 
         if is_clip {
             // Keep all spans of a single ClipText inside one `BT 7 Tr ... ET` so their glyph
             // paths union rather than intersect.
-            self.frame_mut().content.extend_from_slice(b"BT\n7 Tr\n");
+            self.frame_mut().content.extend_from_slice(b"BT\n");
+            if self.frame().state().text_mode != 7 {
+                self.frame_mut().content.extend_from_slice(b"7 Tr\n");
+                self.frame_mut().state_mut().text_mode = 7;
+            }
             for span in &text.spans {
                 if span.glyphs.is_empty() {
                     continue;
                 }
-                self.emit_span_text(span, page_to_stream, 7, true)?;
+                self.emit_span_text(span, span_to_stream, 7, true, None)?;
             }
             self.frame_mut().content.extend_from_slice(b"ET\n");
             return Ok(());
@@ -1092,22 +1146,27 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                     }
                 }
                 if has_color_glyph {
-                    for glyph in &span.glyphs {
+                    let mut color_painted = vec![false; span.glyphs.len()];
+                    for (idx, glyph) in span.glyphs.iter().enumerate() {
                         if let Some(gid) = glyph.id
                             && let Some(cg) = font.color_glyph(gid)
                         {
                             let gm = span.glyph_matrix(glyph).concat(page_to_stream);
-                            self.emit_color_glyph(&cg, gm, paint)?;
+                            color_painted[idx] = self.emit_color_glyph(&cg, gm, paint)?;
                         }
                     }
-                    // Still emit the span as invisible `3 Tr` text so text extraction & PDF/UA
-                    // keep full searchable text.
-                    self.emit_span_text(span, page_to_stream, 3, false)?;
+                    // Ensure foreground fill paint is active for any plain/fallback glyphs (`0 Tr`)
+                    // while glyphs already painted in color are emitted as `3 Tr` searchable text.
+                    self.apply_paint(paint, false)?;
+                    self.emit_span_text(span, span_to_stream, 0, false, Some(&color_painted))?;
                     continue;
                 }
             }
 
-            self.emit_span_text(span, page_to_stream, tr_code, false)?;
+            self.emit_span_text(span, span_to_stream, tr_code, false, None)?;
+        }
+        if need_stroke_cm {
+            self.frame_mut().pop_q();
         }
         Ok(())
     }
@@ -1118,6 +1177,7 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
         page_to_stream: Matrix,
         tr_code: u8,
         shared_bt: bool,
+        color_painted: Option<&[bool]>,
     ) -> Result<(), WritePdfError> {
         let mut active_font_ref: Option<ObjRef> = None;
         let mut in_bt = shared_bt;
@@ -1151,7 +1211,7 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
             out.extend_from_slice(b"] TJ\n");
         };
 
-        for glyph in &span.glyphs {
+        for (glyph_idx, glyph) in span.glyphs.iter().enumerate() {
             let gid = glyph.id.unwrap_or(GlyphId::NOTDEF);
             let gtext = span.glyph_text(glyph);
             let encoded = match &span.font {
@@ -1173,14 +1233,30 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                         gid,
                         glyph.advance,
                         gtext,
-                        |target, drawing, width_1000, bbox_1000| {
+                        |target, type3_resources, drawing, width_1000, bbox_1000| {
                             render_type3_drawing(
-                                target, resources, structure, page_ref, drawing, width_1000,
+                                target,
+                                resources,
+                                structure,
+                                page_ref,
+                                type3_resources,
+                                drawing,
+                                width_1000,
                                 bbox_1000,
                             )
                         },
                     )?
                 }
+            };
+
+            let want_tr = if color_painted
+                .and_then(|flags| flags.get(glyph_idx))
+                .copied()
+                .unwrap_or(false)
+            {
+                3
+            } else {
+                tr_code
             };
 
             let wrap_actual = !shared_bt && encoded.needs_actual_text && !gtext.is_empty();
@@ -1200,12 +1276,14 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
 
             if !in_bt {
                 self.frame_mut().content.extend_from_slice(b"BT\n");
-                if tr_code != 0 {
-                    let _ = writeln!(self.frame_mut().content, "{tr_code} Tr");
-                }
                 in_bt = true;
                 active_font_ref = None;
                 current_tm_origin = None;
+            }
+            if self.frame().state().text_mode != want_tr {
+                flush_tj(&mut self.frame_mut().content, &mut pending_tj);
+                let _ = writeln!(self.frame_mut().content, "{want_tr} Tr");
+                self.frame_mut().state_mut().text_mode = want_tr;
             }
 
             if active_font_ref != Some(encoded.font_ref) {
@@ -1328,19 +1406,21 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
     }
 
     /// Renders a COLR vector paint or bitmap color glyph directly into the current stream.
+    /// Returns `Ok(true)` if the color glyph painted visual content, or `Ok(false)` when the
+    /// caller should fall back to painting the normal outline glyph (`0 Tr`).
     fn emit_color_glyph(
         &mut self,
         color_glyph: &ColorGlyph,
         glyph_to_stream: Matrix,
         foreground: &Paint,
-    ) -> Result<(), WritePdfError> {
+    ) -> Result<bool, WritePdfError> {
         match color_glyph {
             ColorGlyph::Paint(nodes) => {
                 self.frame_mut().push_q();
                 emit_cm(&mut self.frame_mut().content, glyph_to_stream);
                 self.emit_colr_nodes(nodes, foreground, Rect::new(-1.0, -1.0, 2.0, 2.0))?;
                 self.frame_mut().pop_q();
-                Ok(())
+                Ok(true)
             }
             ColorGlyph::Bitmap(bitmap) => {
                 let (w, h, rgba) = match &bitmap.pixels {
@@ -1385,29 +1465,43 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                         }
                         (bitmap.width, bitmap.height, straight)
                     }
-                    _ => return Ok(()),
+                    _ => return Ok(false),
                 };
                 if w == 0 || h == 0 {
-                    return Ok(());
+                    return Ok(false);
+                }
+                if rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255) {
+                    self.used_transparency = true;
                 }
                 let img_ref = self.resources.rgba_image(self.target, w, h, &rgba)?;
                 let xname = self.frame_mut().resources.xobject(img_ref);
                 let b = bitmap.bounds;
-                let place = Matrix::new(b.width(), 0.0, 0.0, b.height(), b.x0, b.y0)
-                    .concat(glyph_to_stream);
+                let bw = if b.width().is_finite() && b.width().abs() > 1e-6 {
+                    b.width()
+                } else {
+                    1.0
+                };
+                let bh = if b.height().is_finite() && b.height().abs() > 1e-6 {
+                    b.height()
+                } else {
+                    1.0
+                };
+                let bx = if b.x0.is_finite() { b.x0 } else { 0.0 };
+                let by = if b.y0.is_finite() { b.y0 } else { 0.0 };
+                let place = Matrix::new(bw, 0.0, 0.0, bh, bx, by).concat(glyph_to_stream);
                 self.frame_mut().push_q();
                 emit_cm(&mut self.frame_mut().content, place);
                 let _ = writeln!(self.frame_mut().content, "/{xname} Do");
                 self.frame_mut().pop_q();
-                Ok(())
+                Ok(true)
             }
             ColorGlyph::Svg(_) => {
                 self.resources.diagnostics().warn(
                     "SVG color glyph cannot be vectorized inside rupdf-pdf; falling back to text",
                 );
-                Ok(())
+                Ok(false)
             }
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
@@ -1945,15 +2039,17 @@ enum TjItem {
     Adjust(f32),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_type3_drawing<T: Target + ?Sized>(
     target: &mut T,
     resources: &mut ResourceStore,
     structure: &mut StructureBuilder,
     page_ref: ObjRef,
+    type3_resources: &mut LocalResources,
     drawing: &GlyphDrawing,
     width_1000: f32,
     bbox_1000: Rect,
-) -> Result<(Vec<u8>, Dict), WritePdfError> {
+) -> Result<Vec<u8>, WritePdfError> {
     let mut local_fonts = FontStore::new(false);
     let (prefix, list) = match drawing {
         GlyphDrawing::Shape(list) => (
@@ -1969,12 +2065,21 @@ fn render_type3_drawing<T: Target + ?Sized>(
         ),
         GlyphDrawing::Colored(list) => (format!("{} 0 d0\n", format_real_f32(width_1000)), list),
     };
-    let device = PageDevice::new_type3(target, resources, &mut local_fonts, structure, page_ref);
-    let finished = device.render_list(list)?;
+    let seeded = std::mem::take(type3_resources);
+    let device = PageDevice::new_type3(
+        target,
+        resources,
+        &mut local_fonts,
+        structure,
+        page_ref,
+        seeded,
+    );
+    let (content, updated_resources) = device.render_type3_list(list)?;
+    *type3_resources = updated_resources;
     local_fonts.finish(target, None, &mut resources.conformance)?;
     let mut bytes = prefix.into_bytes();
-    bytes.extend_from_slice(&finished.content);
-    Ok((bytes, finished.resources))
+    bytes.extend_from_slice(&content);
+    Ok(bytes)
 }
 
 fn effective_bbox(

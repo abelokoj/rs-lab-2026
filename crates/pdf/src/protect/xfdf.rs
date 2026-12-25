@@ -718,6 +718,7 @@ fn parse_xfdf_annot(elem: Node<'_>) -> Option<(usize, Dict)> {
     if let Some(op) = elem
         .attr("opacity")
         .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
     {
         dict.set("CA", read::number(op.clamp(0.0, 1.0)));
     }
@@ -747,6 +748,7 @@ fn parse_xfdf_annot(elem: Node<'_>) -> Option<(usize, Dict)> {
     if let Some(w) = elem
         .attr("width")
         .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
     {
         bs.set("W", read::number(w));
     }
@@ -1119,12 +1121,25 @@ fn format_hex_color(nums: &[f32]) -> Option<String> {
 
 fn parse_hex_color(text: &str) -> Option<[f32; 3]> {
     let hex = text.trim().strip_prefix('#')?;
-    if hex.len() != 6 {
+    if !hex.is_ascii() {
         return None;
     }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    let (r, g, b) = match hex.len() {
+        6 => (
+            u8::from_str_radix(hex.get(0..2)?, 16).ok()?,
+            u8::from_str_radix(hex.get(2..4)?, 16).ok()?,
+            u8::from_str_radix(hex.get(4..6)?, 16).ok()?,
+        ),
+        3 => {
+            let expand = |s: &str| u8::from_str_radix(s, 16).ok().map(|n| n * 17);
+            (
+                expand(hex.get(0..1)?)?,
+                expand(hex.get(1..2)?)?,
+                expand(hex.get(2..3)?)?,
+            )
+        }
+        _ => return None,
+    };
     Some([
         f32::from(r) / 255.0,
         f32::from(g) / 255.0,
@@ -1251,5 +1266,34 @@ mod tests {
                 .to_text(),
             "Alice"
         );
+    }
+
+    #[test]
+    fn malformed_xfdf_colors_and_attributes_do_not_panic() {
+        // 6-byte UTF-8 string after '#' where byte 2 splits a multi-byte scalar, plus short/bad hex
+        // and non-finite numeric attributes.
+        assert_eq!(parse_hex_color("#1\u{00e9}234"), None);
+        assert_eq!(parse_hex_color("#"), None);
+        assert_eq!(parse_hex_color("#12"), None);
+        assert_eq!(parse_hex_color("#zzzzzz"), None);
+        assert_eq!(parse_hex_color("#f0a"), Some([1.0, 0.0, 170.0 / 255.0]));
+
+        let dst = page_file_with("", "", "", "");
+        let bad_xfdf = r##"<?xml version="1.0" encoding="UTF-8"?>
+<xfdf>
+  <annots>
+    <text page="0" rect="10,20" color="#1é234" interior-color="#12" opacity="NaN" width="inf" unknown-attr="xyz"/>
+  </annots>
+</xfdf>"##;
+        let (imported, rep) = import_xfdf(&dst, bad_xfdf.as_bytes(), &ImportOptions::default())
+            .expect("imports cleanly");
+        assert_eq!(rep.annotations_imported, 1);
+        let annots = read::array(&imported, imported.page(0).expect("page").dict(), "Annots");
+        let annot = imported.resolve(&annots[0]);
+        let dict = annot.as_dict().expect("annot dict");
+        assert!(!dict.contains_key("C"));
+        assert!(!dict.contains_key("IC"));
+        assert!(!dict.contains_key("CA"));
+        assert!(!dict.contains_key("BS"));
     }
 }

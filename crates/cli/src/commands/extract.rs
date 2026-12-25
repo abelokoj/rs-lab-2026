@@ -1,4 +1,4 @@
-//! `rupdf extract` — extract embedded images and font programs from a PDF document.
+//! `rupdf extract` -- extract embedded images and font programs from a PDF document.
 
 use std::collections::HashSet;
 use std::fs;
@@ -9,16 +9,20 @@ use rupdf_codec::image::{AlphaMode, ImageData, SampleModel, encode};
 use rupdf_color::{ColorParams, ColorSpace, Converter};
 use rupdf_core::CancelToken;
 use rupdf_display::{ImageKind, ImageRequest, RasterSamples};
-use rupdf_pdf::resource::{Loader, LoaderOptions};
+use rupdf_pdf::resource::Loader;
 use rupdf_pdf::syntax::{Dict, File, ObjRef, Object, OpenOptions, Stream};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::RunIo;
+use crate::output_fmt::{RunIo, build_loader_options};
 
 const EXTRACT_SHORT: &str = "p:arN";
-const EXTRACT_LONG: &[LongFlag] = &[LongFlag::value("out-dir")];
+const EXTRACT_LONG: &[LongFlag] = &[
+    LongFlag::value("out-dir"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
+];
 
 /// Runs the `extract` command.
 ///
@@ -62,7 +66,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             ..OpenOptions::default()
         },
     )?;
-    let loader = Loader::new(file.clone(), LoaderOptions::default());
+    let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
     let cancel = CancelToken::new();
 
     let mut extracted: Vec<Value> = Vec::new();

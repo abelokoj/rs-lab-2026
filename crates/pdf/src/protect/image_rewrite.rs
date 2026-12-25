@@ -297,9 +297,54 @@ impl ImageRewriter<'_> {
             }
         }
 
-        // Also downsample an external /SMask if dimensions changed.
-        let mut smask_obj = stream.dict.get("SMask").cloned();
-        if let Some(alpha_bytes) = alpha {
+        let is_mono_output = is_stencil
+            || (image.bits_per_component() == 1
+                && space.kind() == ColorSpaceKind::Gray
+                && settings.convert_to.is_none());
+
+        let dims_changed = width != raster.width || height != raster.height;
+        let orig_smask_resolved = file.get(&stream.dict, "SMask");
+        let orig_mask_resolved = file.get(&stream.dict, "Mask");
+        let has_smask_stream = matches!(orig_smask_resolved, Object::Stream(_));
+        let has_explicit_mask_stream = matches!(orig_mask_resolved, Object::Stream(_));
+        let has_color_key_mask = matches!(orig_mask_resolved, Object::Array(_));
+
+        // Guard /Matte soft-masked images if dimensions or color space change, since base samples
+        // are pre-matted in the original color space.
+        if let Object::Stream(ref sm_stream) = orig_smask_resolved
+            && sm_stream.dict.contains_key("Matte")
+            && (dims_changed || needs_recolor)
+        {
+            return Ok(None);
+        }
+
+        let mut smask_obj = None;
+        let mut mask_obj = None;
+
+        if has_color_key_mask {
+            let lossless_same = !dims_changed
+                && !needs_recolor
+                && matches!(
+                    settings.compression,
+                    ImageCompression::Flate(_) | ImageCompression::Keep
+                )
+                && image.bits_per_component() == (if is_mono_output { 1 } else { 8 })
+                && !stream.dict.contains_key("Decode");
+            if lossless_same {
+                mask_obj = stream.dict.get("Mask").cloned();
+            } else if let Some(alpha_bytes) = alpha {
+                let mut mdict = Dict::new();
+                mdict.set("Type", Object::name("XObject"));
+                mdict.set("Subtype", Object::name("Image"));
+                mdict.set("Width", width);
+                mdict.set("Height", height);
+                mdict.set("BitsPerComponent", 8);
+                mdict.set("ColorSpace", Object::name("DeviceGray"));
+                mdict.set("Filter", Object::name("FlateDecode"));
+                let mref = context.add_object(Stream::new(mdict, encode_flate(&alpha_bytes, 6)));
+                smask_obj = Some(mref);
+            }
+        } else if let Some(alpha_bytes) = alpha {
             let mut mdict = Dict::new();
             mdict.set("Type", Object::name("XObject"));
             mdict.set("Subtype", Object::name("Image"));
@@ -310,41 +355,87 @@ impl ImageRewriter<'_> {
             mdict.set("Filter", Object::name("FlateDecode"));
             let mref = context.add_object(Stream::new(mdict, encode_flate(&alpha_bytes, 6)));
             smask_obj = Some(mref);
-        } else if (width != raster.width || height != raster.height)
-            && let Some(mask_img) = image.soft_mask()
-            && let Ok(mask_raster) = mask_img.decode(request, context.cancel_token())
-        {
-            let m8 = raster_to_u8(&mask_raster, 1);
-            let scaled =
-                downsample_area(&m8, mask_raster.width, mask_raster.height, width, height, 1);
-            let mut mdict = Dict::new();
-            mdict.set("Type", Object::name("XObject"));
-            mdict.set("Subtype", Object::name("Image"));
-            mdict.set("Width", width);
-            mdict.set("Height", height);
-            mdict.set("BitsPerComponent", 8);
-            mdict.set("ColorSpace", Object::name("DeviceGray"));
-            mdict.set("Filter", Object::name("FlateDecode"));
-            let mref = context.add_object(Stream::new(mdict, encode_flate(&scaled, 6)));
-            smask_obj = Some(mref);
+        } else if has_smask_stream {
+            if dims_changed {
+                let Some(mask_img) = image.soft_mask() else {
+                    return Ok(None);
+                };
+                let Ok(mask_raster) = mask_img.decode(request, context.cancel_token()) else {
+                    return Ok(None);
+                };
+                let m8 = raster_to_u8(&mask_raster, 1);
+                let scaled =
+                    downsample_area(&m8, mask_raster.width, mask_raster.height, width, height, 1);
+                let mut mdict = Dict::new();
+                mdict.set("Type", Object::name("XObject"));
+                mdict.set("Subtype", Object::name("Image"));
+                mdict.set("Width", width);
+                mdict.set("Height", height);
+                mdict.set("BitsPerComponent", 8);
+                mdict.set("ColorSpace", Object::name("DeviceGray"));
+                mdict.set("Filter", Object::name("FlateDecode"));
+                let mref = context.add_object(Stream::new(mdict, encode_flate(&scaled, 6)));
+                smask_obj = Some(mref);
+            } else {
+                smask_obj = stream.dict.get("SMask").cloned();
+            }
+        } else if has_explicit_mask_stream {
+            // Preserve the explicit 1-bit stencil `/Mask` stream (valid across unit-square sizes
+            // per ISO 32000-2, 8.9.6.3).
+            mask_obj = stream.dict.get("Mask").cloned();
         }
 
-        let is_mono_output = is_stencil
-            || (image.bits_per_component() == 1
-                && space.kind() == ColorSpaceKind::Gray
-                && settings.convert_to.is_none());
+        // Preserve `/Decode` when compatible with the rewritten samples, inverting samples if the
+        // original `/Decode` was an exact `[1 0 ...]` inversion so pixels never double-invert.
+        let is_cmyk_jpeg = matches!(settings.compression, ImageCompression::Jpeg(_))
+            && space.kind() == ColorSpaceKind::Cmyk
+            && !is_mono_output;
+        let mut preserved_decode = None;
+        let mut invert_encoded_samples = false;
+        if !needs_recolor
+            && !is_cmyk_jpeg
+            && let Some(raw_decode) = stream.dict.get("Decode")
+        {
+            let nums = read::numbers(file, &stream.dict, "Decode");
+            let pairs = nums.as_chunks::<2>().0;
+            if pairs.len() == components && nums.len() == components * 2 {
+                if pairs.iter().all(|p| *p == [0.0, 1.0]) {
+                    preserved_decode = Some(raw_decode.clone());
+                } else if pairs.iter().all(|p| *p == [1.0, 0.0]) {
+                    preserved_decode = Some(raw_decode.clone());
+                    invert_encoded_samples = true;
+                }
+            }
+        }
+        if invert_encoded_samples
+            && !is_mono_output
+            && settings.compression != ImageCompression::CcittG4
+        {
+            for s in &mut samples {
+                *s = 255 - *s;
+            }
+        }
 
-        let new_stream = encode_pdf_image(EncodeImageInput {
+        let mut new_stream = encode_pdf_image(EncodeImageInput {
             width,
             height,
             samples: &samples,
             space: &space,
             is_stencil,
             is_mono: is_mono_output,
+            invert_mono_bits: invert_encoded_samples,
             compression: settings.compression,
             smask: smask_obj,
+            mask: mask_obj,
+            decode: preserved_decode,
             limit: context.loader().limits().max_bitmap,
         })?;
+
+        for key in ["OC", "Intent", "Interpolate", "StructParent", "Metadata"] {
+            if let Some(val) = stream.dict.get(key) {
+                new_stream.dict.set(key, val.clone());
+            }
+        }
 
         let orig_bytes = stream.data.len();
         let new_bytes = new_stream.data.len();
@@ -410,7 +501,10 @@ impl ContentFilter for ImageRewriter<'_> {
             }
             Operation::InlineImage(stream) => match self.process_image(None, stream, context)? {
                 Some(new_stream) => {
-                    if new_stream.dict.contains_key("SMask") {
+                    let needs_xobj = ["SMask", "Mask", "OC", "Metadata"]
+                        .iter()
+                        .any(|k| new_stream.dict.contains_key(k));
+                    if needs_xobj {
                         let obj = context.add_object(new_stream);
                         let name = context.add_resource(ResourceKind::XObject, obj);
                         Ok(Step::Replace(vec![Operation::XObject(name)]))
@@ -611,8 +705,11 @@ struct EncodeImageInput<'a> {
     space: &'a ColorSpace,
     is_stencil: bool,
     is_mono: bool,
+    invert_mono_bits: bool,
     compression: ImageCompression,
     smask: Option<Object>,
+    mask: Option<Object>,
+    decode: Option<Object>,
     limit: usize,
 }
 
@@ -624,8 +721,11 @@ fn encode_pdf_image(input: EncodeImageInput<'_>) -> Result<Stream, ContentError>
         space,
         is_stencil,
         is_mono,
+        invert_mono_bits,
         compression,
         smask,
+        mask,
+        decode,
         limit,
     } = input;
     let mut dict = Dict::new();
@@ -643,10 +743,17 @@ fn encode_pdf_image(input: EncodeImageInput<'_>) -> Result<Stream, ContentError>
         };
         dict.set("ColorSpace", Object::name(cs_name));
     }
-    if let Some(mask) = smask
+    if let Some(sm) = smask
         && !is_stencil
     {
-        dict.set("SMask", mask);
+        dict.set("SMask", sm);
+    } else if let Some(m) = mask
+        && !is_stencil
+    {
+        dict.set("Mask", m);
+    }
+    if let Some(dec) = decode {
+        dict.set("Decode", dec);
     }
 
     // 1-bit encoding path (CCITT Group 4 or 1-bit Flate).
@@ -666,7 +773,10 @@ fn encode_pdf_image(input: EncodeImageInput<'_>) -> Result<Stream, ContentError>
                 } else {
                     samples.get(idx).copied().unwrap_or(255)
                 };
-                let is_black = if is_stencil { luma >= 128 } else { luma < 128 };
+                let mut is_black = if is_stencil { luma >= 128 } else { luma < 128 };
+                if invert_mono_bits {
+                    is_black = !is_black;
+                }
                 let byte_i = y * row_bytes + x / 8;
                 let bit = 0x80_u8 >> (x % 8);
                 if is_black {
@@ -886,5 +996,104 @@ mod tests {
         };
         assert_eq!(&samples[..4], &[0, 0, 0, 0]);
         assert_eq!(&samples[4..8], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn rewrite_preserves_explicit_mask_oc_and_decode_without_double_inversion() {
+        let mut edit = Edit::new(&page_file("", "", ""));
+
+        let mut ocg = Dict::new();
+        ocg.set("Type", Object::name("OCG"));
+        ocg.set("Name", crate::syntax::PdfString::from_text("Layer1"));
+        let ocg_ref = edit.add(ocg);
+
+        let mut stencil_dict = Dict::new();
+        stencil_dict.set("Type", Object::name("XObject"));
+        stencil_dict.set("Subtype", Object::name("Image"));
+        stencil_dict.set("Width", 2);
+        stencil_dict.set("Height", 1);
+        stencil_dict.set("BitsPerComponent", 1);
+        stencil_dict.set("ImageMask", true);
+        let mask_ref = edit.add(Stream::new(stencil_dict, vec![0x80_u8]));
+
+        // 2x1 8-bit Gray image with /Decode [1 0] (0 -> white 255, 200 -> dark 55), /Mask, /OC.
+        let mut img_dict = Dict::new();
+        img_dict.set("Type", Object::name("XObject"));
+        img_dict.set("Subtype", Object::name("Image"));
+        img_dict.set("Width", 2);
+        img_dict.set("Height", 1);
+        img_dict.set("BitsPerComponent", 8);
+        img_dict.set("ColorSpace", Object::name("DeviceGray"));
+        img_dict.set("Decode", vec![Object::Int(1), Object::Int(0)]);
+        img_dict.set("Mask", mask_ref);
+        img_dict.set("OC", ocg_ref);
+        img_dict.set("Interpolate", true);
+        let img_ref = edit.add(Stream::new(img_dict, vec![0_u8, 200_u8]));
+
+        let mut xobjs = Dict::new();
+        xobjs.set("Im1", img_ref);
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"q 20 0 0 10 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = edit.file().page(0).expect("page").id().expect("id");
+        edit.update_dict(page_id, |d| {
+            d.set("Resources", res);
+            d.set("Contents", content_ref);
+        })
+        .expect("updates");
+        let file = edit.commit();
+
+        let loader = Loader::new(
+            file.clone(),
+            LoaderOptions {
+                fonts: Arc::new(FontLibrary::new()),
+                cmaps: Arc::new(NoCMaps),
+            },
+        );
+        let opts = ImageRewriteOptions {
+            gray: ImageClassSettings::uniform(ImageSubSettings {
+                compression: ImageCompression::Flate(6),
+                keep_larger: KeepLarger::Always,
+                ..ImageSubSettings::default()
+            }),
+            ..ImageRewriteOptions::default()
+        };
+        let (out, report) =
+            rewrite_images(&file, &loader, &opts, &CancelToken::default()).expect("rewrites");
+        assert_eq!(report.images_rewritten, 1);
+
+        let res = read::page_resources(&out, &out.page(0).expect("p"));
+        let xobjs = read::dict(&out, &res, "XObject");
+        let Object::Stream(rewritten) = out.resolve(xobjs.iter().next().expect("xobj").1) else {
+            panic!("expected image stream");
+        };
+        assert_eq!(rewritten.dict.get("Mask"), Some(&Object::from(mask_ref)));
+        assert_eq!(rewritten.dict.get("OC"), Some(&Object::from(ocg_ref)));
+        assert_eq!(rewritten.dict.get("Interpolate"), Some(&Object::Bool(true)));
+        assert_eq!(
+            read::numbers(&out, &rewritten.dict, "Decode"),
+            vec![1.0, 0.0]
+        );
+
+        // Decoded pixel values must match the original [255, 55] (no double inversion).
+        let out_loader = loader.with_file(out);
+        let decoded = out_loader
+            .image(&rewritten, &res)
+            .expect("loads rewritten")
+            .decode(
+                ImageRequest {
+                    reduce: 0,
+                    limit: 1024,
+                },
+                &CancelToken::default(),
+            )
+            .expect("decodes rewritten");
+        let RasterSamples::Eight(samples) = &decoded.samples else {
+            panic!("8-bit");
+        };
+        assert_eq!(samples, &[255, 55]);
     }
 }

@@ -720,3 +720,81 @@ pub(crate) fn decode_upce_row(runs: &[Run]) -> Option<RowDecode> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DecodeOptions, decode_pixmap};
+
+    fn bits_to_str(modules: &[u8]) -> String {
+        modules
+            .iter()
+            .map(|&b| if b != 0 { '1' } else { '0' })
+            .collect()
+    }
+
+    #[test]
+    fn iso_15420_ean13_ean8_upca_upce_published_bit_patterns() {
+        // 1. Published ISO/IEC 15420 EAN-13 "5901234123457" (95 modules, first digit 5 -> LGGLLG).
+        let ean13 = encode_ean13("590123412345", &EncodeOptions::default()).expect("EAN-13");
+        assert_eq!(ean13.payload_text(), "5901234123457");
+        let want_ean13 = concat!(
+            "101", "0001011", // 9 (L)
+            "0100111", // 0 (G)
+            "0110011", // 1 (G)
+            "0010011", // 2 (L)
+            "0111101", // 3 (L)
+            "0011101", // 4 (G)
+            "01010", "1100110", // 1 (R)
+            "1101100", // 2 (R)
+            "1000010", // 3 (R)
+            "1011100", // 4 (R)
+            "1001110", // 5 (R)
+            "1000100", // 7 (R)
+            "101"
+        );
+        assert_eq!(bits_to_str(ean13.modules()), want_ean13);
+
+        // 2. Published EAN-8 "96385074" (67 modules).
+        let ean8 = encode_ean8("9638507", &EncodeOptions::default()).expect("EAN-8");
+        assert_eq!(ean8.payload_text(), "96385074");
+        let want_ean8 = concat!(
+            "101", "0001011", // 9 (L)
+            "0101111", // 6 (L)
+            "0111101", // 3 (L)
+            "0110111", // 8 (L)
+            "01010", "1001110", // 5 (R)
+            "1110010", // 0 (R)
+            "1000100", // 7 (R)
+            "1011100", // 4 (R)
+            "101"
+        );
+        assert_eq!(bits_to_str(ean8.modules()), want_ean8);
+
+        // 3. Published UPC-A "036000291452" (95 modules).
+        let upca = encode_upca("03600029145", &EncodeOptions::default()).expect("UPC-A");
+        assert_eq!(upca.payload_text(), "036000291452");
+        assert_eq!(upca.modules().len(), 95);
+        let upca_opts = DecodeOptions {
+            formats: vec![BarcodeFormat::UpcA],
+            ..Default::default()
+        };
+        let upca_dec =
+            decode_pixmap(&upca.to_pixmap(4).expect("pm"), &upca_opts).expect("decode UPC-A");
+        assert_eq!(upca_dec[0].text, "036000291452");
+
+        // 4. Published UPC-E "04252614" -> expands to UPC-A "042100005264" (51 modules, check=4 -> EOEEOO).
+        let upce = encode_upce("0425261", &EncodeOptions::default()).expect("UPC-E");
+        assert_eq!(upce.payload_text(), "04252614");
+        let want_upce = concat!(
+            "101", "0011101", // 4 (G/E)
+            "0010011", // 2 (L/O)
+            "0111001", // 5 (G/E)
+            "0011011", // 2 (G/E)
+            "0101111", // 6 (L/O)
+            "0011001", // 1 (L/O)
+            "010101"
+        );
+        assert_eq!(bits_to_str(upce.modules()), want_upce);
+    }
+}

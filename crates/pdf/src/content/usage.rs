@@ -30,6 +30,10 @@ pub struct FontUsage {
     pub is_embedded: bool,
     /// The character codes shown, also in invisible text.
     pub codes: BTreeSet<u32>,
+    /// Character codes paired with their encoded byte lengths in the content stream.
+    pub(crate) code_lengths: BTreeSet<(u32, u8)>,
+    /// Resolved glyph identifiers drawn with this font.
+    pub(crate) glyphs: BTreeSet<u32>,
 }
 
 /// An image that is drawn.
@@ -133,12 +137,20 @@ impl PageUsage {
                 is_embedded: is_embedded(context.loader().file(), &text.font_object),
                 font: Arc::clone(&font),
                 codes: BTreeSet::new(),
+                code_lengths: BTreeSet::new(),
+                glyphs: BTreeSet::new(),
             });
             self.fonts.len() - 1
         });
         if let Some(usage) = self.fonts.get_mut(at) {
             text.show(operation, |code, _| {
                 usage.codes.insert(code.code);
+                if let Ok(len) = u8::try_from(code.len) {
+                    usage.code_lengths.insert((code.code, len));
+                }
+                if let Some(gid) = code.glyph {
+                    usage.glyphs.insert(gid.0);
+                }
             });
         }
         if text.mode.fills() {

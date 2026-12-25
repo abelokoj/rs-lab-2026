@@ -40,6 +40,8 @@ pub const THUMBNAIL_MAX_SIDE_PX: f32 = 160.0;
 /// Unique cache key identifying one rendered page tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileKey {
+    /// Owning document tab identifier (`0` for standalone renders outside a tab).
+    pub tab_id: u64,
     /// Document snapshot / layer generation counter.
     pub doc_generation: u64,
     /// 0-based page index.
@@ -72,6 +74,8 @@ impl TileKey {
 /// Unique cache key for a low-resolution progressive preview bitmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PreviewKey {
+    /// Owning document tab identifier (`0` for standalone renders outside a tab).
+    pub tab_id: u64,
     /// Document snapshot / layer generation counter.
     pub doc_generation: u64,
     /// 0-based page index.
@@ -85,6 +89,8 @@ pub struct PreviewKey {
 /// Unique cache key for a sidebar page thumbnail bitmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ThumbnailKey {
+    /// Owning document tab identifier (`0` for standalone renders outside a tab).
+    pub tab_id: u64,
     /// Document snapshot / layer generation counter.
     pub doc_generation: u64,
     /// 0-based page index.
@@ -237,6 +243,7 @@ pub struct TileCache {
     tiles: BoundedBitmapLru<TileKey>,
     previews: BoundedBitmapLru<PreviewKey>,
     thumbnails: BoundedBitmapLru<ThumbnailKey>,
+    tab_id: u64,
     generation: u64,
 }
 
@@ -258,8 +265,27 @@ impl TileCache {
             tiles: BoundedBitmapLru::new(tile_bytes),
             previews: BoundedBitmapLru::new(preview_bytes),
             thumbnails: BoundedBitmapLru::new(thumbnail_bytes),
+            tab_id: 0,
             generation: 1,
         }
+    }
+
+    /// Binds this cache exclusively to `tab_id`, rejecting foreign-tab keys on insertion.
+    #[must_use]
+    pub const fn with_tab_id(mut self, tab_id: u64) -> Self {
+        self.tab_id = tab_id;
+        self
+    }
+
+    /// Returns the owning tab identifier (`0` when unbound).
+    #[must_use]
+    pub const fn tab_id(&self) -> u64 {
+        self.tab_id
+    }
+
+    /// Updates the owning tab identifier.
+    pub fn set_tab_id(&mut self, tab_id: u64) {
+        self.tab_id = tab_id;
     }
 
     /// Returns the current document/layer generation counter.
@@ -286,7 +312,13 @@ impl TileCache {
     }
 
     /// Inserts a rendered high-resolution tile, evicting oldest entries if needed.
+    ///
+    /// When this cache is bound to a non-zero `tab_id`, keys belonging to a different tab are
+    /// ignored so cross-tab render results can never corrupt this tab's pages.
     pub fn insert_tile(&mut self, key: TileKey, bitmap: TileBitmap) {
+        if self.tab_id != 0 && key.tab_id != self.tab_id {
+            return;
+        }
         self.tiles.insert(key, bitmap);
     }
 
@@ -303,6 +335,9 @@ impl TileCache {
 
     /// Inserts a low-resolution preview bitmap.
     pub fn insert_preview(&mut self, key: PreviewKey, bitmap: TileBitmap) {
+        if self.tab_id != 0 && key.tab_id != self.tab_id {
+            return;
+        }
         self.previews.insert(key, bitmap);
     }
 
@@ -319,6 +354,9 @@ impl TileCache {
 
     /// Inserts a sidebar thumbnail bitmap.
     pub fn insert_thumbnail(&mut self, key: ThumbnailKey, bitmap: TileBitmap) {
+        if self.tab_id != 0 && key.tab_id != self.tab_id {
+            return;
+        }
         self.thumbnails.insert(key, bitmap);
     }
 
@@ -465,6 +503,7 @@ impl TileCache {
 pub fn visible_tile_specs(
     placement: &PagePlacement,
     viewport: &Viewport,
+    tab_id: u64,
     doc_generation: u64,
     color_fingerprint: u64,
 ) -> Vec<(TileKey, IntRect)> {
@@ -501,6 +540,7 @@ pub fn visible_tile_specs(
                 continue;
             }
             let key = TileKey {
+                tab_id,
                 doc_generation,
                 page: placement.page,
                 dpi_millis,
@@ -612,6 +652,7 @@ pub fn render_visible_tiles_sync(
     cache: &mut TileCache,
     cancel: &CancelToken,
 ) -> Result<usize, ViewerError> {
+    let tab_id = cache.tab_id();
     let doc_gen = cache.generation();
     let fp = color.cache_fingerprint();
     let dpi = viewport.dpi();
@@ -622,7 +663,7 @@ pub fn render_visible_tiles_sync(
     for placement in placements {
         cancel.check()?;
         let missing: Vec<(TileKey, IntRect)> =
-            visible_tile_specs(&placement, viewport, doc_gen, fp)
+            visible_tile_specs(&placement, viewport, tab_id, doc_gen, fp)
                 .into_iter()
                 .filter(|(key, _)| cache.peek_tile(*key).is_none())
                 .collect();
@@ -818,6 +859,8 @@ pub enum RenderOutput {
     },
     /// A page requires missing progressive HTTP byte ranges before it can render.
     MissingData {
+        /// Owning tab identifier.
+        tab_id: u64,
         /// Page that hit missing data.
         page: usize,
         /// Byte range needed from the progressive loader.
@@ -826,6 +869,7 @@ pub enum RenderOutput {
 }
 
 struct RenderBatchJob {
+    tab_id: u64,
     document: Document,
     color: DisplayColorSettings,
     layers: Option<LayerState>,
@@ -874,6 +918,7 @@ impl AsyncTileWorker {
                         WorkerMessage::Shutdown => break,
                         WorkerMessage::RenderBatch(job) => {
                             execute_worker_batch(
+                                job.tab_id,
                                 &job.document,
                                 &job.color,
                                 job.layers.as_ref(),
@@ -912,6 +957,7 @@ impl AsyncTileWorker {
     #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &self,
+        tab_id: u64,
         document: Document,
         color: DisplayColorSettings,
         layers: Option<LayerState>,
@@ -935,6 +981,7 @@ impl AsyncTileWorker {
         };
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.send(WorkerMessage::RenderBatch(Box::new(RenderBatchJob {
+                tab_id,
                 document,
                 color,
                 layers,
@@ -977,6 +1024,7 @@ impl Drop for AsyncTileWorker {
 
 #[allow(clippy::too_many_arguments)]
 fn execute_worker_batch(
+    tab_id: u64,
     document: &Document,
     color: &DisplayColorSettings,
     layers: Option<&LayerState>,
@@ -999,6 +1047,7 @@ fn execute_worker_batch(
             }
             Err(ViewerError::MissingData(range)) => {
                 let _ = out_tx.send(RenderOutput::MissingData {
+                    tab_id: key.tab_id,
                     page: key.page,
                     range,
                 });
@@ -1017,10 +1066,15 @@ fn execute_worker_batch(
         if cancel.is_cancelled() {
             return;
         }
+        let page_tab_id = page_tiles.first().map_or(tab_id, |(k, _)| k.tab_id);
         let (list, bounds) = match build_page_display_list(document, page, layers, cancel) {
             Ok(pair) => pair,
             Err(ViewerError::MissingData(range)) => {
-                let _ = out_tx.send(RenderOutput::MissingData { page, range });
+                let _ = out_tx.send(RenderOutput::MissingData {
+                    tab_id: page_tab_id,
+                    page,
+                    range,
+                });
                 continue;
             }
             Err(_) => continue,
@@ -1085,8 +1139,9 @@ mod tests {
     #[test]
     fn tile_cache_enforces_lru_memory_bound() {
         // Each 16x16 RGBA tile = 1024 bytes; budget holds at most 2 tiles (2048 bytes).
-        let mut cache = TileCache::new(2048, 1024, 1024);
+        let mut cache = TileCache::new(2048, 1024, 1024).with_tab_id(1);
         let mk_key = |tx: i32| TileKey {
+            tab_id: 1,
             doc_generation: 1,
             page: 0,
             dpi_millis: 72_000,
@@ -1099,6 +1154,12 @@ mod tests {
 
         cache.insert_tile(mk_key(0), mk_bmp());
         cache.insert_tile(mk_key(1), mk_bmp());
+        // Foreign tab tile must be rejected by a tab-bound cache.
+        let mut foreign = mk_key(9);
+        foreign.tab_id = 2;
+        cache.insert_tile(foreign, mk_bmp());
+        assert!(cache.peek_tile(foreign).is_none());
+
         // Touch tile 0 so tile 1 becomes least recently used.
         assert!(cache.get_tile(mk_key(0)).is_some());
         cache.insert_tile(mk_key(2), mk_bmp());

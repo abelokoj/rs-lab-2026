@@ -1,4 +1,4 @@
-//! `rupdf pages` — report per-page PDF boxes, rotation, and `UserUnit`.
+//! `rupdf pages` -- report per-page PDF boxes, rotation, and `UserUnit`.
 
 use std::fs;
 use std::sync::Arc;
@@ -7,13 +7,13 @@ use rupdf_core::Rect;
 use rupdf_pdf::syntax::{File, OpenOptions, Page};
 use serde_json::{Value, json};
 
-use crate::args::FlagSpec;
-use crate::args::ParsedArgs;
+use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::CliResult;
 use crate::output_fmt::RunIo;
 use crate::pages::parse_page_ranges;
 
 const PAGES_SHORT: &str = "p:";
+const PAGES_LONG: &[LongFlag] = &[LongFlag::value("font-dir"), LongFlag::value("cmap-dir")];
 
 /// Runs the `pages` command.
 ///
@@ -23,7 +23,7 @@ const PAGES_SHORT: &str = "p:";
 pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let spec = FlagSpec {
         short: PAGES_SHORT,
-        long: &[],
+        long: PAGES_LONG,
         stop_at_first_positional: false,
     };
     let parsed = ParsedArgs::parse(args, &spec)?;

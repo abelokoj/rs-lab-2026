@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK};
-use crate::output_fmt::{RunIo, pixmap_to_image_data};
+use crate::output_fmt::{RunIo, apply_parsed_resource_dirs, pixmap_to_image_data};
 use crate::pages::parse_page_ranges;
 
 const COMPARE_SHORT: &str = "m:r:p:";
@@ -27,6 +27,8 @@ const COMPARE_LONG: &[LongFlag] = &[
     LongFlag::value("password"),
     LongFlag::value("password-right"),
     LongFlag::value("pages"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
 ];
 
 const VALIDATE_SHORT: &str = "p:";
@@ -34,6 +36,8 @@ const VALIDATE_LONG: &[LongFlag] = &[
     LongFlag::value("pdfa"),
     LongFlag::value("pdfua"),
     LongFlag::value("password"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
 ];
 
 /// Runs `rupdf compare`. Returns exit code `0` if equal, `3` if differences are found.
@@ -88,10 +92,12 @@ pub(crate) fn run_compare(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> 
     if let Some(pw) = left_pw {
         left_open = left_open.with_password(pw);
     }
+    left_open = apply_parsed_resource_dirs(left_open, &parsed)?;
     let mut right_open = OpenOptions::default();
     if let Some(pw) = right_pw {
         right_open = right_open.with_password(pw);
     }
+    right_open = apply_parsed_resource_dirs(right_open, &parsed)?;
 
     let left = Document::open_with(left_path, &left_open)?;
     let right = Document::open_with(right_path, &right_open)?;
@@ -384,6 +390,7 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
     if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
         open_opts = open_opts.with_password(pw);
     }
+    open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
     let doc = Document::open_with(input, &open_opts)?;
     if doc.needs_password() {
         return Err(CliError::runtime(format!(

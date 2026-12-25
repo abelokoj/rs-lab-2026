@@ -12,6 +12,12 @@ use crate::syntax::{Dict, File, ObjRef, Object, OpenOptions, Page};
 /// Maximum incremental revisions recognized in one file.
 const MAX_REVISIONS: usize = 10_000;
 
+/// Maximum object graph recursion depth when comparing dictionaries, arrays, and streams.
+const MAX_COMPARE_DEPTH: usize = 64;
+
+/// Maximum object pairs visited in one deep semantic equality check.
+const MAX_COMPARE_PAIRS: usize = 50_000;
+
 /// One saved revision in a PDF file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -160,8 +166,16 @@ pub fn open_revision(
 pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
     let mut changes = Vec::new();
     let mut classified_objects: BTreeSet<u32> = BTreeSet::new();
+    let mut flagged_pages: BTreeSet<usize> = BTreeSet::new();
 
-    // 1. Page count and per-page content/annotation changes.
+    let old_fields_list = read_fields(older);
+    let new_fields_list = read_fields(newer);
+    let old_acro_widgets = collect_field_widget_ids(&old_fields_list);
+    let new_acro_widgets = collect_field_widget_ids(&new_fields_list);
+    let old_widget_pages = map_widgets_to_pages(older);
+    let new_widget_pages = map_widgets_to_pages(newer);
+
+    // 1. Page count and per-page content/resource/box/rotation/annotation changes.
     let old_pages = older.page_count();
     let new_pages = newer.page_count();
     if old_pages != new_pages {
@@ -175,18 +189,31 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
             if let Some(id) = new_page.id() {
                 classified_objects.insert(id.number);
             }
-            if page_content_differs(older, &old_page, newer, &new_page) {
-                changes.push(RevisionChange::PageContentChanged { page: index });
+            let unowned_widget_changed = unowned_widgets_differ(
+                older,
+                &old_page,
+                &old_acro_widgets,
+                newer,
+                &new_page,
+                &new_acro_widgets,
+            );
+            if page_content_differs(older, &old_page, newer, &new_page) || unowned_widget_changed {
+                flagged_pages.insert(index);
             }
             if annotations_differ(older, &old_page, newer, &new_page) {
                 changes.push(RevisionChange::AnnotationChanged { page: index });
+                classify_non_widget_annotations(newer, &new_page, &mut classified_objects);
+            } else {
+                classify_non_widget_annotations(newer, &new_page, &mut classified_objects);
             }
         }
     }
 
-    // 2. Form fields and signatures.
-    let old_fields = field_map(&read_fields(older));
-    let new_fields = field_map(&read_fields(newer));
+    // 2. Form fields, widget visual integrity, and signatures.
+    let old_fields = field_map(&old_fields_list);
+    let new_fields = field_map(&new_fields_list);
+    let mut any_legit_ap_update = false;
+
     for (name, new_field) in &new_fields {
         if let Some(id) = new_field.id {
             classified_objects.insert(id.number);
@@ -199,11 +226,35 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
                 classified_objects.insert(id.number);
             }
         }
+
         let old_field = old_fields.get(name);
         if new_field.is("Sig") {
             let old_has_sig = old_field.is_some_and(|field| has_signature_value(older, field));
             let new_has_sig = has_signature_value(newer, new_field);
             if new_has_sig && !old_has_sig {
+                // Signing an unsigned field or adding a new signature field. Verify that if the
+                // widget already existed before signing, its /Rect was not stretched/moved.
+                let rect_tampered = old_field.is_some_and(|of| {
+                    existing_sig_widget_rect_changed(older, of, newer, new_field)
+                });
+                if rect_tampered {
+                    flag_field_pages(
+                        old_field,
+                        Some(new_field),
+                        &old_widget_pages,
+                        &new_widget_pages,
+                        &mut flagged_pages,
+                    );
+                } else {
+                    collect_referenced_objects(
+                        newer,
+                        Some(&new_field.value),
+                        &mut classified_objects,
+                        0,
+                    );
+                    classify_field_appearances(newer, new_field, &mut classified_objects);
+                    any_legit_ap_update = true;
+                }
                 if is_doc_timestamp(newer, new_field) {
                     changes.push(RevisionChange::DocumentTimestampAdded {
                         field: name.clone(),
@@ -219,30 +270,120 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
                 changes.push(RevisionChange::FormFieldChanged {
                     field: name.clone(),
                 });
+                if let Some(of) = old_field
+                    && widgets_geometry_or_flags_differ(older, of, newer, new_field)
+                {
+                    flag_field_pages(
+                        Some(of),
+                        Some(new_field),
+                        &old_widget_pages,
+                        &new_widget_pages,
+                        &mut flagged_pages,
+                    );
+                }
+                continue;
+            }
+            if old_has_sig
+                && new_has_sig
+                && let Some(of) = old_field
+            {
+                let sig_val_changed = !deep_equal(older, &of.value, newer, &new_field.value);
+                let widget_changed = widgets_visually_differ(older, of, newer, new_field);
+                if sig_val_changed || widget_changed {
+                    changes.push(RevisionChange::FormFieldChanged {
+                        field: name.clone(),
+                    });
+                    flag_field_pages(
+                        Some(of),
+                        Some(new_field),
+                        &old_widget_pages,
+                        &new_widget_pages,
+                        &mut flagged_pages,
+                    );
+                } else {
+                    collect_referenced_objects(
+                        newer,
+                        Some(&new_field.value),
+                        &mut classified_objects,
+                        0,
+                    );
+                    classify_field_appearances(newer, new_field, &mut classified_objects);
+                }
                 continue;
             }
         }
+
         match old_field {
-            None => changes.push(RevisionChange::FormFieldChanged {
-                field: name.clone(),
-            }),
-            Some(old_field) => {
-                let old_val = older.resolve(&old_field.value);
-                let new_val = newer.resolve(&new_field.value);
-                if old_val != new_val {
+            None => {
+                changes.push(RevisionChange::FormFieldChanged {
+                    field: name.clone(),
+                });
+                // Adding a brand-new non-signature widget with visual appearance or non-empty Rect
+                // onto an already-signed page alters the visual page rather than filling an
+                // existing field.
+                let adds_visible_overlay = new_field.widgets.iter().any(|(_, w)| {
+                    w.contains_key("AP")
+                        || read::rect(newer, w, "Rect").is_some_and(|r| !r.is_empty())
+                });
+                if adds_visible_overlay {
+                    flag_field_pages(
+                        None,
+                        Some(new_field),
+                        &old_widget_pages,
+                        &new_widget_pages,
+                        &mut flagged_pages,
+                    );
+                }
+            }
+            Some(of) => {
+                let val_changed = !deep_equal(older, &of.value, newer, &new_field.value);
+                let geom_or_flags_changed =
+                    widgets_geometry_or_flags_differ(older, of, newer, new_field);
+                let ap_or_as_changed =
+                    widgets_appearance_or_state_differ(older, of, newer, new_field);
+                let meta_changed = field_non_value_entries_differ(older, of, newer, new_field);
+
+                if val_changed || geom_or_flags_changed || ap_or_as_changed || meta_changed {
                     changes.push(RevisionChange::FormFieldChanged {
                         field: name.clone(),
                     });
                 }
+                if geom_or_flags_changed || (!val_changed && ap_or_as_changed) {
+                    // Unauthorized visual tampering: widget /Rect, /F, /MK, /BS, /A, /AA changed,
+                    // or /AP / /AS changed without a field value update.
+                    flag_field_pages(
+                        Some(of),
+                        Some(new_field),
+                        &old_widget_pages,
+                        &new_widget_pages,
+                        &mut flagged_pages,
+                    );
+                } else {
+                    if val_changed {
+                        any_legit_ap_update = true;
+                    }
+                    classify_field_appearances(newer, new_field, &mut classified_objects);
+                }
             }
         }
     }
-    for name in old_fields.keys() {
+    for (name, of) in &old_fields {
         if !new_fields.contains_key(name) {
             changes.push(RevisionChange::FormFieldChanged {
                 field: name.clone(),
             });
+            flag_field_pages(
+                Some(of),
+                None,
+                &old_widget_pages,
+                &new_widget_pages,
+                &mut flagged_pages,
+            );
         }
+    }
+
+    for page in flagged_pages {
+        changes.push(RevisionChange::PageContentChanged { page });
     }
 
     // 3. Catalog entries: DSS, Metadata, AcroForm, Perms, etc.
@@ -253,11 +394,16 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
     }
     let old_dss = older.get(&old_root, "DSS");
     let new_dss = newer.get(&new_root, "DSS");
-    if old_dss != new_dss {
+    if !deep_equal(older, &old_dss, newer, &new_dss) {
         changes.push(RevisionChange::DssAndVri);
         collect_referenced_objects(newer, new_root.get("DSS"), &mut classified_objects, 0);
     }
-    let info_differs = older.get(older.trailer(), "Info") != newer.get(newer.trailer(), "Info");
+    let info_differs = !deep_equal(
+        older,
+        older.trailer().get("Info").unwrap_or(&Object::Null),
+        newer,
+        newer.trailer().get("Info").unwrap_or(&Object::Null),
+    );
     let xmp_differs = !streams_equal(
         older,
         &older.get(&old_root, "Metadata"),
@@ -274,8 +420,16 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
         }
     }
 
-    // Mark AcroForm and Perms objects as classified when accounted for by fields/signatures.
-    collect_referenced_objects(newer, new_root.get("AcroForm"), &mut classified_objects, 0);
+    // Classify AcroForm container and field group containers without blindly hiding /XFA tampering.
+    classify_acroform(
+        older,
+        &old_root,
+        newer,
+        &new_root,
+        any_legit_ap_update,
+        &mut classified_objects,
+        &mut changes,
+    );
     collect_referenced_objects(newer, new_root.get("Perms"), &mut classified_objects, 0);
 
     let known_catalog_keys = ["DSS", "Metadata", "AcroForm", "Perms", "Pages"];
@@ -288,7 +442,12 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
         catalog_keys.remove(key);
     }
     for key in catalog_keys {
-        if older.get(&old_root, &key) != newer.get(&new_root, &key) {
+        if !deep_equal(
+            older,
+            old_root.get(&key).unwrap_or(&Object::Null),
+            newer,
+            new_root.get(&key).unwrap_or(&Object::Null),
+        ) {
             changes.push(RevisionChange::CatalogEntryChanged { key });
         }
     }
@@ -457,19 +616,85 @@ fn is_doc_timestamp(file: &File, field: &Field) -> bool {
 }
 
 fn page_content_differs(older: &File, old_page: &Page, newer: &File, new_page: &Page) -> bool {
-    let old_content = read::page_content(older, old_page).unwrap_or_default();
-    let new_content = read::page_content(newer, new_page).unwrap_or_default();
+    let old_content = read::page_content(older, old_page).ok();
+    let new_content = read::page_content(newer, new_page).ok();
     if old_content != new_content {
         return true;
     }
-    let old_media = old_page.media_box(older);
-    let new_media = new_page.media_box(newer);
-    if old_media != new_media {
+    if old_page.media_box(older) != new_page.media_box(newer) {
         return true;
     }
-    let old_crop = old_page.crop_box(older);
-    let new_crop = new_page.crop_box(newer);
-    old_crop != new_crop
+    if old_page.crop_box(older) != new_page.crop_box(newer) {
+        return true;
+    }
+    let old_geom = old_page.geometry(older);
+    let new_geom = new_page.geometry(newer);
+    if old_geom.rotation() != new_geom.rotation()
+        || (old_geom.user_unit() - new_geom.user_unit()).abs() > 1e-6
+    {
+        return true;
+    }
+
+    // Compare direct and inherited `/Resources` deeply (fonts, XObjects, ExtGStates, patterns,
+    // shadings, color spaces, property lists) to defeat resource-swapping shadow attacks.
+    let old_res = Object::Dict(read::page_resources(older, old_page));
+    let new_res = Object::Dict(read::page_resources(newer, new_page));
+    if !deep_equal(older, &old_res, newer, &new_res) {
+        return true;
+    }
+
+    // Compare `/Rotate`, `/UserUnit`, `/BleedBox`, `/TrimBox`, `/ArtBox`, `/Group`, and any other
+    // visual/action page attribute (direct or inherited).
+    for key in [
+        "Rotate", "UserUnit", "BleedBox", "TrimBox", "ArtBox", "Group", "AA", "B", "Trans", "Dur",
+        "PZ", "VP",
+    ] {
+        let a = old_page.attribute(key).unwrap_or(&Object::Null);
+        let b = new_page.attribute(key).unwrap_or(&Object::Null);
+        if !deep_equal(older, a, newer, b) {
+            return true;
+        }
+    }
+
+    // Check any remaining keys on the page dictionary itself (excluding keys handled separately).
+    const HANDLED_PAGE_KEYS: [&str; 18] = [
+        "Type",
+        "Parent",
+        "Contents",
+        "Resources",
+        "MediaBox",
+        "CropBox",
+        "BleedBox",
+        "TrimBox",
+        "ArtBox",
+        "Rotate",
+        "UserUnit",
+        "Group",
+        "AA",
+        "B",
+        "Trans",
+        "Dur",
+        "PZ",
+        "VP",
+    ];
+    let mut extra_keys: BTreeSet<String> = old_page
+        .dict()
+        .iter()
+        .chain(new_page.dict().iter())
+        .map(|(k, _)| k.to_text().into_owned())
+        .collect();
+    for k in HANDLED_PAGE_KEYS {
+        extra_keys.remove(k);
+    }
+    extra_keys.remove("Annots");
+    for key in extra_keys {
+        let a = old_page.dict().get(&key).unwrap_or(&Object::Null);
+        let b = new_page.dict().get(&key).unwrap_or(&Object::Null);
+        if !deep_equal(older, a, newer, b) {
+            return true;
+        }
+    }
+    false
 }
 
 fn annotations_differ(older: &File, old_page: &Page, newer: &File, new_page: &Page) -> bool {
@@ -477,16 +702,447 @@ fn annotations_differ(older: &File, old_page: &Page, newer: &File, new_page: &Pa
         read::array(file, page.dict(), "Annots")
             .into_iter()
             .filter_map(|item| {
-                let dict = file.resolve(&item).as_dict()?.clone();
-                // Widgets are tracked under form fields / signatures.
+                let mut dict = file.resolve(&item).as_dict()?.clone();
+                // Widgets are tracked under form fields / signatures (or unowned_widgets_differ).
                 if read::name(file, &dict, "Subtype").as_deref() == Some("Widget") {
                     return None;
                 }
+                dict.remove("P");
                 Some(dict)
             })
             .collect()
     };
-    extract(older, old_page) != extract(newer, new_page)
+    let old_annots = extract(older, old_page);
+    let new_annots = extract(newer, new_page);
+    if old_annots.len() != new_annots.len() {
+        return true;
+    }
+    old_annots.into_iter().zip(new_annots).any(|(a, b)| {
+        !deep_equal(
+            older,
+            &Object::Dict(Arc::new(a)),
+            newer,
+            &Object::Dict(Arc::new(b)),
+        )
+    })
+}
+
+fn classify_non_widget_annotations(file: &File, page: &Page, seen: &mut BTreeSet<u32>) {
+    for item in read::array(file, page.dict(), "Annots") {
+        let Some(dict) = file.resolve(&item).as_dict().cloned() else {
+            continue;
+        };
+        if read::name(file, &dict, "Subtype").as_deref() == Some("Widget") {
+            continue;
+        }
+        if let Some(id) = item.as_reference() {
+            seen.insert(id.number);
+        }
+        collect_referenced_objects(file, dict.get("AP"), seen, 0);
+        if let Some(popup_id) = dict.get("Popup").and_then(Object::as_reference) {
+            seen.insert(popup_id.number);
+        }
+    }
+}
+
+fn collect_field_widget_ids(fields: &[Field]) -> BTreeSet<u32> {
+    let mut ids = BTreeSet::new();
+    for field in fields {
+        if let Some(id) = field.id {
+            ids.insert(id.number);
+        }
+        for (wid, _) in &field.widgets {
+            if let Some(id) = wid {
+                ids.insert(id.number);
+            }
+        }
+    }
+    ids
+}
+
+fn map_widgets_to_pages(file: &File) -> BTreeMap<u32, Vec<usize>> {
+    let mut map: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for page_index in 0..file.page_count() {
+        let Ok(page) = file.page(page_index) else {
+            continue;
+        };
+        for item in read::array(file, page.dict(), "Annots") {
+            if let Some(id) = item.as_reference() {
+                let pages = map.entry(id.number).or_default();
+                if !pages.contains(&page_index) {
+                    pages.push(page_index);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn unowned_widgets_differ(
+    older: &File,
+    old_page: &Page,
+    old_acro_widgets: &BTreeSet<u32>,
+    newer: &File,
+    new_page: &Page,
+    new_acro_widgets: &BTreeSet<u32>,
+) -> bool {
+    let collect_unowned = |file: &File, page: &Page, owned: &BTreeSet<u32>| -> Vec<Dict> {
+        read::array(file, page.dict(), "Annots")
+            .into_iter()
+            .filter_map(|item| {
+                if let Some(id) = item.as_reference()
+                    && owned.contains(&id.number)
+                {
+                    return None;
+                }
+                let mut dict = file.resolve(&item).as_dict()?.clone();
+                if read::name(file, &dict, "Subtype").as_deref() != Some("Widget") {
+                    return None;
+                }
+                dict.remove("P");
+                Some(dict)
+            })
+            .collect()
+    };
+    let a = collect_unowned(older, old_page, old_acro_widgets);
+    let b = collect_unowned(newer, new_page, new_acro_widgets);
+    if a.len() != b.len() {
+        return true;
+    }
+    a.into_iter().zip(b).any(|(da, db)| {
+        !deep_equal(
+            older,
+            &Object::Dict(Arc::new(da)),
+            newer,
+            &Object::Dict(Arc::new(db)),
+        )
+    })
+}
+
+fn existing_sig_widget_rect_changed(
+    older: &File,
+    old_field: &Field,
+    newer: &File,
+    new_field: &Field,
+) -> bool {
+    if old_field.widgets.len() != new_field.widgets.len() {
+        return true;
+    }
+    for ((old_id, old_w), (new_id, new_w)) in old_field.widgets.iter().zip(&new_field.widgets) {
+        if old_id.map(|i| i.number) != new_id.map(|i| i.number) {
+            return true;
+        }
+        if read::rect(older, old_w, "Rect") != read::rect(newer, new_w, "Rect") {
+            return true;
+        }
+    }
+    false
+}
+
+fn widgets_geometry_or_flags_differ(
+    older: &File,
+    old_field: &Field,
+    newer: &File,
+    new_field: &Field,
+) -> bool {
+    if old_field.widgets.len() != new_field.widgets.len() {
+        return true;
+    }
+    for ((old_id, old_w), (new_id, new_w)) in old_field.widgets.iter().zip(&new_field.widgets) {
+        if old_id.map(|i| i.number) != new_id.map(|i| i.number) {
+            return true;
+        }
+        if read::rect(older, old_w, "Rect") != read::rect(newer, new_w, "Rect") {
+            return true;
+        }
+        if read::int(older, old_w, "F").unwrap_or(0) != read::int(newer, new_w, "F").unwrap_or(0) {
+            return true;
+        }
+        for key in ["MK", "BS", "Border", "C", "A", "AA", "OC"] {
+            let a = old_w.get(key).unwrap_or(&Object::Null);
+            let b = new_w.get(key).unwrap_or(&Object::Null);
+            if !deep_equal(older, a, newer, b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn widgets_appearance_or_state_differ(
+    older: &File,
+    old_field: &Field,
+    newer: &File,
+    new_field: &Field,
+) -> bool {
+    if old_field.widgets.len() != new_field.widgets.len() {
+        return true;
+    }
+    for ((_, old_w), (_, new_w)) in old_field.widgets.iter().zip(&new_field.widgets) {
+        for key in ["AP", "AS"] {
+            let a = old_w.get(key).unwrap_or(&Object::Null);
+            let b = new_w.get(key).unwrap_or(&Object::Null);
+            if !deep_equal(older, a, newer, b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn widgets_visually_differ(
+    older: &File,
+    old_field: &Field,
+    newer: &File,
+    new_field: &Field,
+) -> bool {
+    widgets_geometry_or_flags_differ(older, old_field, newer, new_field)
+        || widgets_appearance_or_state_differ(older, old_field, newer, new_field)
+}
+
+fn field_non_value_entries_differ(
+    older: &File,
+    old_field: &Field,
+    newer: &File,
+    new_field: &Field,
+) -> bool {
+    for key in ["FT", "Ff", "DV", "Opt", "MaxLen", "DA", "Q", "DS", "RV"] {
+        let a = old_field.dict.get(key).unwrap_or(&Object::Null);
+        let b = new_field.dict.get(key).unwrap_or(&Object::Null);
+        if !deep_equal(older, a, newer, b) {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_field_appearances(file: &File, field: &Field, seen: &mut BTreeSet<u32>) {
+    collect_referenced_objects(file, field.dict.get("AP"), seen, 0);
+    for (_, w) in &field.widgets {
+        collect_referenced_objects(file, w.get("AP"), seen, 0);
+    }
+}
+
+fn flag_field_pages(
+    old_field: Option<&Field>,
+    new_field: Option<&Field>,
+    old_widget_pages: &BTreeMap<u32, Vec<usize>>,
+    new_widget_pages: &BTreeMap<u32, Vec<usize>>,
+    flagged: &mut BTreeSet<usize>,
+) {
+    let mut any = false;
+    let mut record = |file_pages: &BTreeMap<u32, Vec<usize>>, field: &Field| {
+        if let Some(fid) = field.id
+            && let Some(pages) = file_pages.get(&fid.number)
+        {
+            for &p in pages {
+                flagged.insert(p);
+                any = true;
+            }
+        }
+        for (wid, _) in &field.widgets {
+            if let Some(id) = wid
+                && let Some(pages) = file_pages.get(&id.number)
+            {
+                for &p in pages {
+                    flagged.insert(p);
+                    any = true;
+                }
+            }
+        }
+    };
+    if let Some(of) = old_field {
+        record(old_widget_pages, of);
+    }
+    if let Some(nf) = new_field {
+        record(new_widget_pages, nf);
+    }
+    if !any {
+        flagged.insert(0);
+    }
+}
+
+fn classify_acroform(
+    older: &File,
+    old_root: &Dict,
+    newer: &File,
+    new_root: &Dict,
+    allow_dr_growth: bool,
+    classified: &mut BTreeSet<u32>,
+    changes: &mut Vec<RevisionChange>,
+) {
+    if let Some(id) = new_root.get("AcroForm").and_then(Object::as_reference) {
+        classified.insert(id.number);
+    }
+    let old_acro = older
+        .get(old_root, "AcroForm")
+        .as_dict()
+        .cloned()
+        .unwrap_or_default();
+    let new_acro = newer
+        .get(new_root, "AcroForm")
+        .as_dict()
+        .cloned()
+        .unwrap_or_default();
+
+    // Detect any tampering with `/AcroForm /XFA`.
+    if !deep_equal(
+        older,
+        old_acro.get("XFA").unwrap_or(&Object::Null),
+        newer,
+        new_acro.get("XFA").unwrap_or(&Object::Null),
+    ) {
+        changes.push(RevisionChange::CatalogEntryChanged {
+            key: "AcroForm.XFA".into(),
+        });
+    } else {
+        collect_referenced_objects(newer, new_acro.get("XFA"), classified, 0);
+    }
+
+    // Classify `/DR` when unchanged or legitimately extended for regenerated field appearances.
+    let dr_unchanged = deep_equal(
+        older,
+        old_acro.get("DR").unwrap_or(&Object::Null),
+        newer,
+        new_acro.get("DR").unwrap_or(&Object::Null),
+    );
+    if dr_unchanged || allow_dr_growth {
+        collect_referenced_objects(newer, new_acro.get("DR"), classified, 0);
+    }
+
+    // Classify intermediate field group nodes along `/Fields` -> `/Kids`.
+    if let Some(fields_arr) = newer.get(&new_acro, "Fields").as_array() {
+        let mut stack: Vec<(Object, usize)> =
+            fields_arr.iter().map(|o| (o.clone(), 0_usize)).collect();
+        let mut visited = BTreeSet::new();
+        while let Some((obj, depth)) = stack.pop() {
+            if depth > 64 {
+                continue;
+            }
+            if let Some(id) = obj.as_reference() {
+                if !visited.insert(id.number) {
+                    continue;
+                }
+                classified.insert(id.number);
+            }
+            if let Object::Dict(dict) = newer.resolve(&obj)
+                && let Object::Array(kids) = newer.get(&dict, "Kids")
+            {
+                for kid in kids.iter() {
+                    stack.push((kid.clone(), depth + 1));
+                }
+            }
+        }
+    }
+}
+
+fn deep_equal(older: &File, a: &Object, newer: &File, b: &Object) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut budget = MAX_COMPARE_PAIRS;
+    deep_equal_inner(older, a, newer, b, &mut seen, &mut budget, 0)
+}
+
+fn deep_equal_inner(
+    older: &File,
+    a: &Object,
+    newer: &File,
+    b: &Object,
+    seen: &mut BTreeSet<(u32, u32)>,
+    budget: &mut usize,
+    depth: usize,
+) -> bool {
+    if *budget == 0 || depth > MAX_COMPARE_DEPTH {
+        return false;
+    }
+    *budget -= 1;
+
+    if let (Object::Reference(ia), Object::Reference(ib)) = (a, b) {
+        if !seen.insert((ia.number, ib.number)) {
+            return true;
+        }
+        let oa = older.object(*ia);
+        let ob = newer.object(*ib);
+        return deep_equal_inner(older, &oa, newer, &ob, seen, budget, depth + 1);
+    }
+
+    let ra = older.resolve(a);
+    let rb = newer.resolve(b);
+    match (&ra, &rb) {
+        (Object::Null, Object::Null) => true,
+        (Object::Bool(x), Object::Bool(y)) => x == y,
+        (Object::Int(x), Object::Int(y)) => x == y,
+        (Object::Real(x), Object::Real(y)) => x == y,
+        (Object::Int(x), Object::Real(y)) => (*x as f64) == y.value(),
+        (Object::Real(x), Object::Int(y)) => x.value() == (*y as f64),
+        (Object::Name(x), Object::Name(y)) => x == y,
+        (Object::String(x), Object::String(y)) => x == y,
+        (Object::Array(xa), Object::Array(xb)) => {
+            xa.len() == xb.len()
+                && xa
+                    .iter()
+                    .zip(xb.iter())
+                    .all(|(va, vb)| deep_equal_inner(older, va, newer, vb, seen, budget, depth + 1))
+        }
+        (Object::Dict(da), Object::Dict(db)) => {
+            dicts_deep_equal(older, da, newer, db, &[], seen, budget, depth + 1)
+        }
+        (Object::Stream(sa), Object::Stream(sb)) => {
+            let da = older.stream_bytes(sa);
+            let db = newer.stream_bytes(sb);
+            let bytes_match = if da.error.is_none() && db.error.is_none() {
+                da.data == db.data
+            } else {
+                older.stream_raw(sa) == newer.stream_raw(sb)
+            };
+            bytes_match
+                && dicts_deep_equal(
+                    older,
+                    &sa.dict,
+                    newer,
+                    &sb.dict,
+                    &["Length", "Filter", "DecodeParms"],
+                    seen,
+                    budget,
+                    depth + 1,
+                )
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dicts_deep_equal(
+    older: &File,
+    da: &Dict,
+    newer: &File,
+    db: &Dict,
+    skip_keys: &[&str],
+    seen: &mut BTreeSet<(u32, u32)>,
+    budget: &mut usize,
+    depth: usize,
+) -> bool {
+    if depth > MAX_COMPARE_DEPTH {
+        return false;
+    }
+    let mut keys: BTreeSet<&[u8]> = BTreeSet::new();
+    for (k, _) in da.iter() {
+        if !skip_keys.iter().any(|s| s.as_bytes() == k.as_bytes()) {
+            keys.insert(k.as_bytes());
+        }
+    }
+    for (k, _) in db.iter() {
+        if !skip_keys.iter().any(|s| s.as_bytes() == k.as_bytes()) {
+            keys.insert(k.as_bytes());
+        }
+    }
+    for key in keys {
+        let va = da.get_bytes(key).unwrap_or(&Object::Null);
+        let vb = db.get_bytes(key).unwrap_or(&Object::Null);
+        if !deep_equal_inner(older, va, newer, vb, seen, budget, depth) {
+            return false;
+        }
+    }
+    true
 }
 
 fn streams_equal(older: &File, a: &Object, newer: &File, b: &Object) -> bool {
@@ -584,5 +1240,174 @@ mod tests {
         let reopened = open_revision(&v2, 0, &OpenOptions::default()).expect("opens rev 0");
         let diff = diff_revisions(&reopened, &v2);
         assert!(diff.changes.contains(&RevisionChange::MetadataChanged));
+    }
+
+    #[test]
+    fn detects_shadow_attacks_on_resources_inherited_pages_boxes_rotation_and_widgets() {
+        use crate::protect::testing::{open_text, page_file_with, stream};
+        use crate::syntax::Stream;
+
+        let inc_save = |file: &File| -> File {
+            let bytes = write(
+                file,
+                &WriteOptions {
+                    mode: WriteMode::Incremental,
+                    ..WriteOptions::default()
+                },
+            )
+            .expect("incremental write");
+            File::open(Arc::from(bytes), &OpenOptions::default()).expect("reopens")
+        };
+
+        // 1. Resource-swap shadow attack: two images pre-exist before signing; incremental update
+        // swaps page /Resources /XObject /Im1 from 6 0 R to 7 0 R without touching /Contents!
+        let im_orig = stream(
+            "/Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray",
+            "\x10",
+        );
+        let im_shadow = stream(
+            "/Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray",
+            "\x70",
+        );
+        let base_raw = format!(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj \
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R/Resources<</XObject<</Im1 6 0 R>>>>/Contents 5 0 R>>endobj \
+             5 0 obj{}endobj \
+             6 0 obj{im_orig}endobj \
+             7 0 obj{im_shadow}endobj",
+            stream("", "q 100 0 0 100 0 0 cm /Im1 Do Q")
+        );
+        let v1_bytes = write(&open_text(&base_raw), &WriteOptions::default()).expect("v1");
+        let v1 = File::open(Arc::from(v1_bytes), &OpenOptions::default()).expect("opens v1");
+
+        let mut edit = Edit::new(&v1);
+        let page_id = v1.page(0).expect("page").id().expect("page id");
+        let mut xobjs = Dict::new();
+        xobjs.set("Im1", ObjRef::new(7, 0));
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        edit.update_dict(page_id, |d| d.set("Resources", res))
+            .expect("swaps resource");
+        let v2_res = inc_save(&edit.commit());
+        let diff_res = diff_revisions(&v1, &v2_res);
+        assert!(
+            diff_res
+                .changes
+                .contains(&RevisionChange::PageContentChanged { page: 0 }),
+            "expected PageContentChanged for /Resources swap, got {diff_res:?}"
+        );
+
+        // 2. Inherited /Pages /Resources modification & /Rotate / /UserUnit / /TrimBox changes.
+        let mut edit_tree = Edit::new(&v1);
+        edit_tree
+            .update_dict(ObjRef::new(2, 0), |d| d.set("Rotate", 90))
+            .expect("rotates parent Pages node");
+        let v2_rot = inc_save(&edit_tree.commit());
+        assert!(
+            diff_revisions(&v1, &v2_rot)
+                .changes
+                .contains(&RevisionChange::PageContentChanged { page: 0 })
+        );
+
+        let mut edit_box = Edit::new(&v1);
+        edit_box
+            .update_dict(page_id, |d| {
+                d.set("UserUnit", 2);
+                d.set(
+                    "TrimBox",
+                    vec![
+                        Object::Int(5),
+                        Object::Int(5),
+                        Object::Int(95),
+                        Object::Int(95),
+                    ],
+                );
+            })
+            .expect("updates UserUnit & TrimBox");
+        let v2_box = inc_save(&edit_box.commit());
+        assert!(
+            diff_revisions(&v1, &v2_box)
+                .changes
+                .contains(&RevisionChange::PageContentChanged { page: 0 })
+        );
+
+        // 3. Widget appearance/rect tampering without value update vs legitimate value update.
+        let ap_v1 = stream("/Type/XObject/Subtype/Form/BBox[0 0 80 20]", "0 g");
+        let field_doc = page_file_with(
+            "/AcroForm<</Fields[6 0 R]>>",
+            "/Annots[6 0 R]",
+            "BT ET",
+            &format!(
+                "5 0 obj{ap_v1}endobj \
+                 6 0 obj<</Type/Annot/Subtype/Widget/FT/Tx/T(amount)/V($90)/Rect[10 10 90 30]/F 4/AP<</N 5 0 R>>>>endobj"
+            ),
+        );
+        let fv1_bytes = write(&field_doc, &WriteOptions::default()).expect("fv1");
+        let fv1 = File::open(Arc::from(fv1_bytes), &OpenOptions::default()).expect("opens fv1");
+
+        // Tamper with widget /AP while leaving /V ($90) unchanged -> must report PageContentChanged!
+        let mut tamper_ap = Edit::new(&fv1);
+        let mut fake_form = Dict::new();
+        fake_form.set("Type", Object::name("XObject"));
+        fake_form.set("Subtype", Object::name("Form"));
+        fake_form.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(80),
+                Object::Int(20),
+            ],
+        );
+        let fake_ap = tamper_ap.add(Stream::new(fake_form, b"1 0 0 rg 0 0 80 20 re f".to_vec()));
+        tamper_ap
+            .update_dict(ObjRef::new(6, 0), |d| {
+                let mut ap = Dict::new();
+                ap.set("N", fake_ap);
+                d.set("AP", ap);
+            })
+            .expect("tampers AP");
+        let fv2_tampered = inc_save(&tamper_ap.commit());
+        let diff_tamper = diff_revisions(&fv1, &fv2_tampered);
+        assert!(
+            diff_tamper
+                .changes
+                .contains(&RevisionChange::PageContentChanged { page: 0 }),
+            "non-value widget /AP spoof must report PageContentChanged: {diff_tamper:?}"
+        );
+
+        // Legitimate form fill: /V changes to ($120) and /AP updates while /Rect and /F stay intact.
+        let mut legit_fill = Edit::new(&fv1);
+        let mut new_form = Dict::new();
+        new_form.set("Type", Object::name("XObject"));
+        new_form.set("Subtype", Object::name("Form"));
+        new_form.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(80),
+                Object::Int(20),
+            ],
+        );
+        let new_ap = legit_fill.add(Stream::new(new_form, b"0.2 g".to_vec()));
+        legit_fill
+            .update_dict(ObjRef::new(6, 0), |d| {
+                d.set("V", PdfString::from_text("$120"));
+                let mut ap = Dict::new();
+                ap.set("N", new_ap);
+                d.set("AP", ap);
+            })
+            .expect("fills field");
+        let fv2_legit = inc_save(&legit_fill.commit());
+        let diff_legit = diff_revisions(&fv1, &fv2_legit);
+        assert_eq!(
+            diff_legit.changes,
+            vec![RevisionChange::FormFieldChanged {
+                field: "amount".into()
+            }],
+            "legitimate form fill with regenerated AP must only report FormFieldChanged: {diff_legit:?}"
+        );
     }
 }

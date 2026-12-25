@@ -1,14 +1,16 @@
 //! Data Matrix ECC 200 (ISO/IEC 16022) encoder and decoder for all 24 square and 6 rectangular sizes.
 
-use rupdf_core::{Point, Quad};
+use rupdf_core::Quad;
 
 use crate::gf::Gf2m;
-use crate::image::{BitMatrix, PerspectiveTransform};
+use crate::image::{
+    BitMatrix, PerspectiveTransform, orientation_from_top_edge, region_outer_quad_corners,
+};
 use crate::rs::{gf256_decode, gf256_encode};
 use crate::twod::qr::quad_from_homography;
 use crate::{
     BarcodeError, BarcodeFormat, BarcodeSymbol, DataMatrixShape, DecodeOptions, DecodedBarcode,
-    EncodeOptions, SymbolGeometry, SymbolOrientation,
+    EncodeOptions, Gs1Mode, RotationMode, SymbolGeometry, SymbolOrientation,
 };
 
 /// ISO/IEC 16022 ECC 200 symbol geometry and block layout.
@@ -352,9 +354,12 @@ const fn randomize_pad_253(pos_1based: usize) -> u8 {
     }
 }
 
-/// Encodes in ASCII mode (with double-digit pairs 130..=229 and upper-shift 235).
-fn encode_ascii(payload: &[u8], eci: Option<u32>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 6);
+/// Encodes in ASCII mode (with double-digit pairs 130..=229, upper-shift 235, and optional GS1 FNC1 232).
+fn encode_ascii(payload: &[u8], eci: Option<u32>, gs1: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 8);
+    if gs1 {
+        out.push(232); // Leading FNC1 in first codeword position (GS1 DataMatrix).
+    }
     if let Some(val) = eci {
         out.push(241);
         if val <= 126 {
@@ -371,7 +376,10 @@ fn encode_ascii(payload: &[u8], eci: Option<u32>) -> Vec<u8> {
     let mut i = 0;
     while i < payload.len() {
         let b = payload[i];
-        if i + 1 < payload.len() && b.is_ascii_digit() && payload[i + 1].is_ascii_digit() {
+        if gs1 && b == 0x1D {
+            out.push(232); // GS1 field separator FNC1.
+            i += 1;
+        } else if i + 1 < payload.len() && b.is_ascii_digit() && payload[i + 1].is_ascii_digit() {
             let pair = (b - b'0') * 10 + (payload[i + 1] - b'0');
             out.push(pair + 130);
             i += 2;
@@ -440,19 +448,38 @@ fn encode_base256(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decodes Data Matrix ECC 200 codewords (ASCII, C40, Text, X12, Base256, ECI).
-fn decode_dm_codewords(cw: &[u8]) -> Option<(Vec<u8>, Option<u32>)> {
-    let mut out = Vec::new();
-    let mut eci = None;
+/// Decodes Data Matrix ECC 200 codewords (ASCII, C40, Text, X12, EDIFACT, Base256, ECI, FNC1, Macro).
+fn decode_dm_codewords(cw: &[u8]) -> Option<(Vec<u8>, String, Option<u32>)> {
+    let mut raw_out = Vec::new();
+    let mut seg_buf = Vec::new();
+    let mut text_out = String::new();
+    let mut active_eci = None;
+    let mut last_eci = None;
     let mut i = 0_usize;
     let mut upper_shift = false;
+    let mut gs1_started = false;
+    let mut macro_trailer = false;
+
+    let flush_seg = |seg: &mut Vec<u8>, raw: &mut Vec<u8>, txt: &mut String, eci: Option<u32>| {
+        if !seg.is_empty() {
+            txt.push_str(&crate::eci::decode_bytes(seg, eci));
+            raw.extend_from_slice(seg);
+            seg.clear();
+        }
+    };
 
     while i < cw.len() {
         let code = cw[i];
         i += 1;
         if code == 129 {
             // Pad codeword ends data stream.
+            if upper_shift {
+                return None;
+            }
             break;
+        }
+        if upper_shift && !(1..=128).contains(&code) {
+            return None;
         }
         match code {
             1..=128 => {
@@ -461,20 +488,16 @@ fn decode_dm_codewords(cw: &[u8]) -> Option<(Vec<u8>, Option<u32>)> {
                     val = val.wrapping_add(128);
                     upper_shift = false;
                 }
-                out.push(val);
+                seg_buf.push(val);
             }
             130..=229 => {
                 let pair = code - 130;
-                out.push(b'0' + pair / 10);
-                out.push(b'0' + pair % 10);
+                seg_buf.push(b'0' + pair / 10);
+                seg_buf.push(b'0' + pair % 10);
             }
             230 => {
                 // C40 mode
-                decode_c40_or_text(cw, &mut i, &mut out, false)?;
-            }
-            239 => {
-                // Text mode
-                decode_c40_or_text(cw, &mut i, &mut out, true)?;
+                decode_c40_or_text(cw, &mut i, &mut seg_buf, false)?;
             }
             231 => {
                 // Base256 mode
@@ -495,47 +518,99 @@ fn decode_dm_codewords(cw: &[u8]) -> Option<(Vec<u8>, Option<u32>)> {
                     let pos = i + 1;
                     let raw = *cw.get(i)?;
                     i += 1;
-                    out.push(unrandomize_255(raw, pos));
+                    seg_buf.push(unrandomize_255(raw, pos));
                 }
+            }
+            232 => {
+                // FNC1: leading FNC1 signals GS1 format; subsequent FNC1 is ASCII 0x1D separator.
+                if raw_out.is_empty() && seg_buf.is_empty() && !gs1_started {
+                    gs1_started = true;
+                } else {
+                    seg_buf.push(0x1D);
+                }
+            }
+            233 => {
+                // Structured Append: 3 metadata codewords (symbol sequence + 2 file ID bytes).
+                if i + 3 > cw.len() {
+                    return None;
+                }
+                i += 3;
+            }
+            234 => {
+                // Reader Programming flag.
             }
             235 => {
                 upper_shift = true;
             }
-            232 => {
-                // FNC1
-                out.push(0x1D);
-            }
             236 => {
                 // 05 Macro
-                out.extend_from_slice(b"[)>\x1E05\x1D");
+                seg_buf.extend_from_slice(b"[)>\x1E05\x1D");
+                macro_trailer = true;
             }
             237 => {
                 // 06 Macro
-                out.extend_from_slice(b"[)>\x1E06\x1D");
+                seg_buf.extend_from_slice(b"[)>\x1E06\x1D");
+                macro_trailer = true;
+            }
+            238 => {
+                // ANSI X12 mode (ISO/IEC 16022 Clause 5.2.7)
+                decode_x12(cw, &mut i, &mut seg_buf)?;
+            }
+            239 => {
+                // Text mode
+                decode_c40_or_text(cw, &mut i, &mut seg_buf, true)?;
+            }
+            240 => {
+                // EDIFACT mode (ISO/IEC 16022 Clause 5.2.8)
+                decode_edifact(cw, &mut i, &mut seg_buf)?;
             }
             241 => {
-                // ECI
+                // ECI (ISO/IEC 16022 Clause 5.2.4.8)
+                flush_seg(&mut seg_buf, &mut raw_out, &mut text_out, active_eci);
                 let b1 = u32::from(*cw.get(i)?);
                 i += 1;
+                if b1 == 0 {
+                    return None;
+                }
                 let val = if b1 <= 127 {
-                    b1.saturating_sub(1)
+                    b1 - 1
                 } else if b1 <= 191 {
                     let b2 = u32::from(*cw.get(i)?);
+                    if b2 == 0 || b2 > 254 {
+                        return None;
+                    }
                     i += 1;
-                    (b1 - 128) * 254 + b2.saturating_sub(1) + 127
-                } else {
+                    (b1 - 128) * 254 + (b2 - 1) + 127
+                } else if b1 <= 207 {
                     let b2 = u32::from(*cw.get(i)?);
-                    let b3 = u32::from(*cw.get(i)?);
+                    let b3 = u32::from(*cw.get(i + 1)?);
+                    if b2 == 0 || b2 > 254 || b3 == 0 || b3 > 254 {
+                        return None;
+                    }
                     i += 2;
-                    (b1 - 192) * 64_516 + b2.saturating_sub(1) * 254 + b3.saturating_sub(1) + 16_383
+                    let v = (b1 - 192) * 64_516 + (b2 - 1) * 254 + (b3 - 1) + 16_383;
+                    if v > 999_999 {
+                        return None;
+                    }
+                    v
+                } else {
+                    return None;
                 };
-                eci = Some(val);
+                active_eci = Some(val);
+                last_eci = Some(val);
             }
             254 => {}
-            _ => {}
+            _ => return None,
         }
     }
-    Some((out, eci))
+    if upper_shift {
+        return None;
+    }
+    if macro_trailer {
+        seg_buf.extend_from_slice(b"\x1E\x04");
+    }
+    flush_seg(&mut seg_buf, &mut raw_out, &mut text_out, active_eci);
+    Some((raw_out, text_out, last_eci))
 }
 
 fn decode_c40_or_text(cw: &[u8], i: &mut usize, out: &mut Vec<u8>, is_text: bool) -> Option<()> {
@@ -553,7 +628,7 @@ fn decode_c40_or_text(cw: &[u8], i: &mut usize, out: &mut Vec<u8>, is_text: bool
         };
         *i += 2;
         let full = u16::from(b1) * 256 + u16::from(b2);
-        if full == 0 {
+        if full == 0 || full > 64_000 {
             return None;
         }
         let v = full - 1;
@@ -622,13 +697,88 @@ fn decode_c40_or_text(cw: &[u8], i: &mut usize, out: &mut Vec<u8>, is_text: bool
     Some(())
 }
 
+/// Decodes an ANSI X12 segment (`238` latch) per ISO/IEC 16022 Clause 5.2.7.
+fn decode_x12(cw: &[u8], i: &mut usize, out: &mut Vec<u8>) -> Option<()> {
+    while *i < cw.len() {
+        let b1 = cw[*i];
+        if b1 == 254 {
+            *i += 1;
+            return Some(());
+        }
+        // Single remaining codeword at end of symbol implicitly unlatches to ASCII.
+        let Some(&b2) = cw.get(*i + 1) else {
+            break;
+        };
+        *i += 2;
+        let full = u16::from(b1) * 256 + u16::from(b2);
+        if full == 0 || full > 64_000 {
+            return None;
+        }
+        let v = full - 1;
+        let c0 = (v / 1600) as u8;
+        let c1 = ((v / 40) % 40) as u8;
+        let c2 = (v % 40) as u8;
+        for c in [c0, c1, c2] {
+            let byte = match c {
+                0 => b'\r',
+                1 => b'*',
+                2 => b'>',
+                3 => b' ',
+                4..=13 => b'0' + (c - 4),
+                14..=39 => b'A' + (c - 14),
+                _ => return None,
+            };
+            out.push(byte);
+        }
+    }
+    Some(())
+}
+
+/// Decodes an EDIFACT segment (`240` latch) per ISO/IEC 16022 Clause 5.2.8.
+fn decode_edifact(cw: &[u8], i: &mut usize, out: &mut Vec<u8>) -> Option<()> {
+    while *i < cw.len() {
+        // Per ISO/IEC 16022 Clause 5.2.8.2, if 2 or fewer codewords remain at a triplet boundary,
+        // they are encoded directly in ASCII mode without an unlatch character.
+        if cw.len() - *i <= 2 {
+            return Some(());
+        }
+        let b0 = u32::from(cw[*i]);
+        let b1 = u32::from(cw[*i + 1]);
+        let b2 = u32::from(cw[*i + 2]);
+        let packed = (b0 << 16) | (b1 << 8) | b2;
+        let vals = [
+            ((packed >> 18) & 0x3F) as u8,
+            ((packed >> 12) & 0x3F) as u8,
+            ((packed >> 6) & 0x3F) as u8,
+            (packed & 0x3F) as u8,
+        ];
+        for (k, &v) in vals.iter().enumerate() {
+            if v == 31 {
+                // Unlatch to ASCII, advancing past only the byte(s) consumed so far.
+                let bytes_used = match k {
+                    0 => 1,
+                    1 => 2,
+                    _ => 3,
+                };
+                *i += bytes_used;
+                return Some(());
+            }
+            out.push(if v < 32 { v + 64 } else { v });
+        }
+        *i += 3;
+    }
+    Some(())
+}
+
 // ---------------------------------------------------------------------------
 // ISO/IEC 16022 Annex F Utah Module Placement
 // ---------------------------------------------------------------------------
 
 /// Computes the exact `(row, col)` coordinates of each of the 8 bits (MSB to LSB) of every
-/// codeword in a `nrows × ncols` data-region matrix per ISO/IEC 16022 Annex F.
-fn utah_placement_map(nrows: usize, ncols: usize) -> Vec<[(usize, usize); 8]> {
+/// codeword in a `nrows × ncols` data-region matrix per ISO/IEC 16022 Annex F, together with
+/// a flag indicating whether the bottom-right 2×2 corner remained unvisited and must receive
+/// the fixed corner pattern.
+fn utah_placement_map(nrows: usize, ncols: usize) -> (Vec<[(usize, usize); 8]>, bool) {
     let mut visited = vec![false; nrows * ncols];
     let mut map = Vec::with_capacity((nrows * ncols) / 8);
 
@@ -780,7 +930,8 @@ fn utah_placement_map(nrows: usize, ncols: usize) -> Vec<[(usize, usize); 8]> {
             break;
         }
     }
-    map
+    let corner_unvisited = !visited[nrows * ncols - 1];
+    (map, corner_unvisited)
 }
 
 /// Encodes `payload` into a Data Matrix ECC 200 symbol (square or rectangular).
@@ -788,15 +939,29 @@ pub(crate) fn encode(
     payload: &[u8],
     options: &EncodeOptions,
 ) -> Result<BarcodeSymbol, BarcodeError> {
-    let ascii_cw = encode_ascii(payload, options.eci);
+    if let Some(eci) = options.eci
+        && eci > 999_999
+    {
+        return Err(BarcodeError::InvalidOptions(format!(
+            "ECI designator {eci} exceeds maximum 999999"
+        )));
+    }
+    let gs1 = options.gs1 == Gs1Mode::Gs1;
+    let effective = if gs1 {
+        crate::gs1::prepare_gs1_bytes(BarcodeFormat::DataMatrix, payload)?
+    } else {
+        payload.to_vec()
+    };
+
+    let ascii_cw = encode_ascii(&effective, options.eci, gs1);
     let mut best_cw = ascii_cw;
-    if options.eci.is_none() {
-        if let Some(c40_cw) = encode_c40(payload)
+    if options.eci.is_none() && !gs1 {
+        if let Some(c40_cw) = encode_c40(&effective)
             && c40_cw.len() < best_cw.len()
         {
             best_cw = c40_cw;
         }
-        let b256_cw = encode_base256(payload);
+        let b256_cw = encode_base256(&effective);
         if b256_cw.len() < best_cw.len() {
             best_cw = b256_cw;
         }
@@ -858,17 +1023,19 @@ pub(crate) fn encode(
     let dr = size.data_rows();
     let dc = size.data_cols();
     let mut data_mat = vec![0_u8; dr * dc];
-    let map = utah_placement_map(dr, dc);
+    let (map, corner_unvisited) = utah_placement_map(dr, dc);
     for (cw_idx, coords) in map.iter().enumerate() {
         let byte = all_cw.get(cw_idx).copied().unwrap_or(0);
         for (bit_i, &(r, c)) in coords.iter().enumerate() {
             data_mat[r * dc + c] = (byte >> (7 - bit_i)) & 1;
         }
     }
-    // ISO/IEC 16022 Annex F fixed corner pattern when bottom-right 2×2 is left uncovered.
-    if dr % 4 == 0 && dc % 4 == 0 {
+    // ISO/IEC 16022 Annex F fixed corner pattern ONLY when bottom-right 2x2 is left uncovered.
+    if corner_unvisited {
         data_mat[(dr - 1) * dc + (dc - 1)] = 1;
         data_mat[(dr - 2) * dc + (dc - 2)] = 1;
+        data_mat[(dr - 1) * dc + (dc - 2)] = 0;
+        data_mat[(dr - 2) * dc + (dc - 1)] = 0;
     }
 
     // Assemble full matrix with finder (solid left/bottom) and timing (alternating top/right) borders.
@@ -968,7 +1135,7 @@ fn decode_dm_grid(
     }
 
     // Reverse Utah placement into interleaved codewords.
-    let map = utah_placement_map(dr, dc);
+    let (map, _) = utah_placement_map(dr, dc);
     let total_cw = size.data_cw + size.ec_cw;
     if map.len() < total_cw {
         return None;
@@ -983,33 +1150,20 @@ fn decode_dm_grid(
     }
 
     // De-interleave blocks and RS decode over GF(256) poly 0x12D, fcr = 1.
+    // For 144x144 (10 blocks: 8 of 156 data cw + 2 of 155 data cw), try standard ISO/IEC 16022
+    // EC interleave first, then fall back to the historical +2/+8 shifted 144x144 EC layout.
     let field = Gf2m::dm_256();
-    let blocks = size.blocks;
-    let ec_per_block = size.ec_cw / blocks;
-    let mut corrected_data = vec![0_u8; size.data_cw];
-    let mut errors_corrected = 0_usize;
+    let is_144 = size.rows == 144 && size.cols == 144;
+    let (corrected_data, errors_corrected) = deinterleave_and_rs_decode(&field, &all_cw, size, 0)
+        .or_else(|| {
+        if is_144 {
+            deinterleave_and_rs_decode(&field, &all_cw, size, 2)
+        } else {
+            None
+        }
+    })?;
 
-    for b in 0..blocks {
-        let mut blk = Vec::new();
-        let mut idx = b;
-        while idx < size.data_cw {
-            blk.push(all_cw[idx]);
-            idx += blocks;
-        }
-        let dlen = blk.len();
-        for j in 0..ec_per_block {
-            blk.push(all_cw[size.data_cw + j * blocks + b]);
-        }
-        errors_corrected += gf256_decode(&field, &mut blk, ec_per_block).ok()?;
-        let mut dst = b;
-        for &byte in &blk[..dlen] {
-            corrected_data[dst] = byte;
-            dst += blocks;
-        }
-    }
-
-    let (raw_bytes, eci) = decode_dm_codewords(&corrected_data)?;
-    let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let (raw_bytes, text, eci) = decode_dm_codewords(&corrected_data)?;
     Some(DecodedBarcode {
         format: BarcodeFormat::DataMatrix,
         text,
@@ -1022,6 +1176,39 @@ fn decode_dm_grid(
         addon: None,
         errors_corrected,
     })
+}
+
+fn deinterleave_and_rs_decode(
+    field: &Gf2m,
+    all_cw: &[u8],
+    size: DmSize,
+    ec_block_shift: usize,
+) -> Option<(Vec<u8>, usize)> {
+    let blocks = size.blocks;
+    let ec_per_block = size.ec_cw / blocks;
+    let mut corrected_data = vec![0_u8; size.data_cw];
+    let mut errors_corrected = 0_usize;
+
+    for b in 0..blocks {
+        let mut blk = Vec::with_capacity(size.data_cw / blocks + 1 + ec_per_block);
+        let mut idx = b;
+        while idx < size.data_cw {
+            blk.push(all_cw[idx]);
+            idx += blocks;
+        }
+        let dlen = blk.len();
+        let ec_slot = (b + ec_block_shift) % blocks;
+        for j in 0..ec_per_block {
+            blk.push(all_cw[size.data_cw + j * blocks + ec_slot]);
+        }
+        errors_corrected += gf256_decode(field, &mut blk, ec_per_block).ok()?;
+        let mut dst = b;
+        for &byte in &blk[..dlen] {
+            corrected_data[dst] = byte;
+            dst += blocks;
+        }
+    }
+    Some((corrected_data, errors_corrected))
 }
 
 /// Detects and decodes Data Matrix ECC 200 symbols by locating dark bounding regions with
@@ -1104,15 +1291,27 @@ pub(crate) fn detect_and_decode(
                 break;
             }
         }
-        // Fallback: try skewed quadrilateral corners (extreme TL/TR/BR/BL dark points) if axis-aligned missed.
-        if !tried && let Some(corners) = extreme_quad_corners(matrix, x0, y0, x1, y1) {
-            let top_len = (corners[1].x - corners[0].x).hypot(corners[1].y - corners[0].y);
-            let left_len = (corners[3].x - corners[0].x).hypot(corners[3].y - corners[0].y);
-            if top_len >= 8.0 && left_len >= 8.0 {
-                let skew_aspect = f64::from(top_len / left_len);
+        // Fallback (RotationMode::Auto): fit convex-hull outer quadrilateral corners to handle
+        // skewed, perspective-tilted, or non-cardinally rotated Data Matrix symbols.
+        if !tried
+            && options.rotation == RotationMode::Auto
+            && let Some(corners) = region_outer_quad_corners(matrix, x0, y0, x1, y1)
+        {
+            'skew: for rot_idx in 0..4_usize {
+                let c0 = corners[rot_idx];
+                let c1 = corners[(rot_idx + 1) % 4];
+                let c2 = corners[(rot_idx + 2) % 4];
+                let c3 = corners[(rot_idx + 3) % 4];
+                let top_len = (c1.0 - c0.0).hypot(c1.1 - c0.1);
+                let left_len = (c3.0 - c0.0).hypot(c3.1 - c0.1);
+                if top_len < 8.0 || left_len < 8.0 {
+                    continue;
+                }
+                let skew_aspect = top_len / left_len;
+                let ori = orientation_from_top_edge(c0, c1);
                 for &sz in &DM_SIZES {
                     let sym_aspect = f64::from(sz.cols) / f64::from(sz.rows);
-                    if (skew_aspect - sym_aspect).abs() > sym_aspect * 0.25 {
+                    if (skew_aspect - sym_aspect).abs() > sym_aspect * 0.30 {
                         continue;
                     }
                     let Some(h) = PerspectiveTransform::quad_to_quad(
@@ -1122,12 +1321,7 @@ pub(crate) fn detect_and_decode(
                             (f64::from(sz.cols), f64::from(sz.rows)),
                             (0.0, f64::from(sz.rows)),
                         ],
-                        [
-                            (f64::from(corners[0].x), f64::from(corners[0].y)),
-                            (f64::from(corners[1].x), f64::from(corners[1].y)),
-                            (f64::from(corners[2].x), f64::from(corners[2].y)),
-                            (f64::from(corners[3].x), f64::from(corners[3].y)),
-                        ],
+                        [c0, c1, c2, c3],
                     ) else {
                         continue;
                     };
@@ -1139,10 +1333,9 @@ pub(crate) fn detect_and_decode(
                     else {
                         continue;
                     };
-                    if let Some(decoded) = decode_dm_grid(&grid, sz, quad, SymbolOrientation::Deg0)
-                    {
+                    if let Some(decoded) = decode_dm_grid(&grid, sz, quad, ori) {
                         results.push(decoded);
-                        break;
+                        break 'skew;
                     }
                 }
             }
@@ -1217,64 +1410,321 @@ fn count_transitions_vert(matrix: &BitMatrix, y0: u32, y1: u32, x: u32) -> u32 {
     cnt
 }
 
-/// Finds the four extreme-diagonal dark pixels `(TL, TR, BR, BL)` for skewed matrix symbols.
-fn extreme_quad_corners(
-    matrix: &BitMatrix,
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-) -> Option<[Point; 4]> {
-    let mut min_sum = i64::MAX;
-    let mut max_sum = i64::MIN;
-    let mut min_diff = i64::MAX; // y - x -> TR
-    let mut max_diff = i64::MIN; // y - x -> BL
-    let mut tl = Point::default();
-    let mut tr = Point::default();
-    let mut br = Point::default();
-    let mut bl = Point::default();
-    let mut any = false;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            if !matrix.get(x, y) {
-                continue;
-            }
-            any = true;
-            let xi = i64::from(x);
-            let yi = i64::from(y);
-            let s = xi + yi;
-            let d = yi - xi;
-            if s < min_sum {
-                min_sum = s;
-                tl = Point::new(x as f32, y as f32);
-            }
-            if s > max_sum {
-                max_sum = s;
-                br = Point::new(x as f32 + 1.0, y as f32 + 1.0);
-            }
-            if d < min_diff {
-                min_diff = d;
-                tr = Point::new(x as f32 + 1.0, y as f32);
-            }
-            if d > max_diff {
-                max_diff = d;
-                bl = Point::new(x as f32, y as f32 + 1.0);
-            }
-        }
-    }
-    any.then_some([tl, tr, br, bl])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::rotate_pixmap_for_test;
+    use crate::{decode_pixmap, encode_bytes};
+
+    /// Builds a complete Data Matrix grid from raw data codewords (padded to `size.data_cw`)
+    /// using an optional `ec_block_shift` (0 = ISO/IEC 16022, 2 = historical 144x144 layout).
+    fn grid_from_data_codewords(
+        size: DmSize,
+        mut data_cw: Vec<u8>,
+        ec_block_shift: usize,
+    ) -> BitMatrix {
+        if data_cw.len() < size.data_cw {
+            data_cw.push(129);
+            while data_cw.len() < size.data_cw {
+                let pos = data_cw.len() + 1;
+                data_cw.push(randomize_pad_253(pos));
+            }
+        }
+        let field = Gf2m::dm_256();
+        let blocks = size.blocks;
+        let ec_per_block = size.ec_cw / blocks;
+        let mut all_cw = vec![0_u8; size.data_cw + size.ec_cw];
+        all_cw[..size.data_cw].copy_from_slice(&data_cw);
+        for b in 0..blocks {
+            let mut blk_data = Vec::new();
+            let mut idx = b;
+            while idx < size.data_cw {
+                blk_data.push(data_cw[idx]);
+                idx += blocks;
+            }
+            let ec = gf256_encode(&field, &blk_data, ec_per_block);
+            let slot = (b + ec_block_shift) % blocks;
+            for (j, &e) in ec.iter().enumerate() {
+                all_cw[size.data_cw + j * blocks + slot] = e;
+            }
+        }
+        let dr = size.data_rows();
+        let dc = size.data_cols();
+        let mut data_mat = vec![0_u8; dr * dc];
+        let (map, corner_unvisited) = utah_placement_map(dr, dc);
+        for (cw_idx, coords) in map.iter().enumerate() {
+            let byte = all_cw[cw_idx];
+            for (bit_i, &(r, c)) in coords.iter().enumerate() {
+                data_mat[r * dc + c] = (byte >> (7 - bit_i)) & 1;
+            }
+        }
+        if corner_unvisited {
+            data_mat[(dr - 1) * dc + (dc - 1)] = 1;
+            data_mat[(dr - 2) * dc + (dc - 2)] = 1;
+        }
+        let mut grid = BitMatrix::new(size.cols, size.rows);
+        let reg_h = size.rows / size.v_regions;
+        let reg_w = size.cols / size.h_regions;
+        for vr in 0..size.v_regions {
+            for hr in 0..size.h_regions {
+                let y0 = vr * reg_h;
+                let x0 = hr * reg_w;
+                for x in 0..reg_w {
+                    grid.set(x0 + x, y0, x % 2 == 0);
+                    grid.set(x0 + x, y0 + reg_h - 1, true);
+                }
+                for y in 0..reg_h {
+                    grid.set(x0, y0 + y, true);
+                    grid.set(x0 + reg_w - 1, y0 + y, (reg_h - 1 - y) % 2 == 0);
+                }
+                let dr_off = (vr * (reg_h - 2)) as usize;
+                let dc_off = (hr * (reg_w - 2)) as usize;
+                for dy in 0..(reg_h - 2) {
+                    for dx in 0..(reg_w - 2) {
+                        let dark =
+                            data_mat[(dr_off + dy as usize) * dc + (dc_off + dx as usize)] != 0;
+                        grid.set(x0 + 1 + dx, y0 + 1 + dy, dark);
+                    }
+                }
+            }
+        }
+        grid
+    }
 
     #[test]
-    fn all_30_datamatrix_sizes_match_bit_capacities() {
+    fn all_30_datamatrix_sizes_match_bit_capacities_and_utah_bijection() {
+        // BAR-08: Verify ISO/IEC 16022 Annex F placement never collides on any of the 30 sizes
+        // and leaves the 2x2 fixed corner unvisited ONLY on 12x12, 16x16, 20x20, and 24x24.
         for s in DM_SIZES {
-            let bits = s.data_rows() * s.data_cols();
-            assert_eq!(bits / 8, s.data_cw + s.ec_cw, "size {}x{}", s.rows, s.cols);
+            let dr = s.data_rows();
+            let dc = s.data_cols();
+            let bits = dr * dc;
+            let total_cw = s.data_cw + s.ec_cw;
+            assert_eq!(bits / 8, total_cw, "size {}x{}", s.rows, s.cols);
             assert_eq!(s.ec_cw % s.blocks, 0, "size {}x{}", s.rows, s.cols);
+
+            let (map, corner_unvisited) = utah_placement_map(dr, dc);
+            assert_eq!(map.len(), total_cw, "size {}x{}", s.rows, s.cols);
+            let mut seen = vec![0_u32; dr * dc];
+            for coords in &map {
+                for &(r, c) in coords {
+                    assert!(r < dr && c < dc);
+                    seen[r * dc + c] += 1;
+                    assert_eq!(
+                        seen[r * dc + c],
+                        1,
+                        "collision at ({r}, {c}) in {}x{}",
+                        s.rows,
+                        s.cols
+                    );
+                }
+            }
+            let expected_corner =
+                matches!((s.rows, s.cols), (12, 12) | (16, 16) | (20, 20) | (24, 24));
+            assert_eq!(
+                corner_unvisited, expected_corner,
+                "fixed corner flag wrong for {}x{}",
+                s.rows, s.cols
+            );
+            let unvisited: Vec<(usize, usize)> = (0..dr)
+                .flat_map(|r| (0..dc).map(move |c| (r, c)))
+                .filter(|&(r, c)| seen[r * dc + c] == 0)
+                .collect();
+            if expected_corner {
+                assert_eq!(
+                    unvisited,
+                    vec![
+                        (dr - 2, dc - 2),
+                        (dr - 2, dc - 1),
+                        (dr - 1, dc - 2),
+                        (dr - 1, dc - 1)
+                    ]
+                );
+            } else {
+                assert!(unvisited.is_empty(), "size {}x{}", s.rows, s.cols);
+            }
         }
+    }
+
+    #[test]
+    fn iso_16022_10x10_123456_external_reference_vector_has_zero_damaged_modules() {
+        // Published ISO/IEC 16022 10x10 worked example for "123456":
+        // Data codewords = [142, 164, 186], RS(8,3) EC codewords = [114, 25, 5, 88, 102].
+        let field = Gf2m::dm_256();
+        let data = [142_u8, 164, 186];
+        let ec = gf256_encode(&field, &data, 5);
+        assert_eq!(ec, vec![114, 25, 5, 88, 102]);
+
+        let sym = encode(b"123456", &EncodeOptions::default()).expect("encode 10x10");
+        assert_eq!((sym.width(), sym.height()), (10, 10));
+        // BAR-08 regression: previously 10x10 overwrote two data modules, forcing RS repair > 0.
+        let pm = sym.to_pixmap(4).expect("pixmap");
+        let found = decode_pixmap(&pm, &DecodeOptions::default()).expect("decode 10x10");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, "123456");
+        assert_eq!(
+            found[0].errors_corrected, 0,
+            "10x10 writer must not damage its own data modules"
+        );
+
+        // Also check 12x12 draws the ISO fixed corner pattern at interior (dr-1, dc-1) and (dr-2, dc-2).
+        let sym12 = encode(b"12345678", &EncodeOptions::default()).expect("encode 12x12");
+        assert_eq!((sym12.width(), sym12.height()), (12, 12));
+        // Interior (9, 9) -> grid (10, 10); interior (8, 8) -> grid (9, 9).
+        assert!(sym12.module(10, 10));
+        assert!(sym12.module(9, 9));
+        assert!(!sym12.module(9, 10));
+        assert!(!sym12.module(10, 9));
+        let pm12 = sym12.to_pixmap(4).expect("pixmap 12x12");
+        let found12 = decode_pixmap(&pm12, &DecodeOptions::default()).expect("decode 12x12");
+        assert_eq!(found12[0].text, "12345678");
+        assert_eq!(found12[0].errors_corrected, 0);
+    }
+
+    #[test]
+    fn bar09_iso_16022_x12_and_edifact_external_codewords_decode_accurately() {
+        // 1. ANSI X12 (latch 238): pack "AB1" (14, 15, 5) and "\r*>": (0, 1, 2), then unlatch 254 + 'Z' (91).
+        let pack_x12 = |c0: u16, c1: u16, c2: u16| -> [u8; 2] {
+            let v = 1600 * c0 + 40 * c1 + c2 + 1;
+            [(v >> 8) as u8, (v & 0xFF) as u8]
+        };
+        let p1 = pack_x12(14, 15, 5); // "AB1"
+        let p2 = pack_x12(0, 1, 2); // "\r*>"
+        let x12_cw = vec![238, p1[0], p1[1], p2[0], p2[1], 254, b'Z' + 1];
+        let grid_x12 = grid_from_data_codewords(DM_SIZES[2], x12_cw, 0); // 14x14 (8 data cw)
+        let decoded_x12 = decode_dm_grid(
+            &grid_x12,
+            DM_SIZES[2],
+            Quad::default(),
+            SymbolOrientation::Deg0,
+        )
+        .expect("decode X12 symbol");
+        assert_eq!(decoded_x12.text, "AB1\r*>Z");
+
+        // 2. EDIFACT (latch 240): pack "EDI1" ('E'=5, 'D'=4, 'I'=9, '1'=49) into 3 bytes,
+        // then 'A'=1 + unlatch 31 in 2nd 6-bit slot (2 bytes used), followed by ASCII '!' (34).
+        let pack4 = |a: u32, b: u32, c: u32, d: u32| -> [u8; 3] {
+            let w = (a << 18) | (b << 12) | (c << 6) | d;
+            [
+                ((w >> 16) & 0xFF) as u8,
+                ((w >> 8) & 0xFF) as u8,
+                (w & 0xFF) as u8,
+            ]
+        };
+        let g1 = pack4(5, 4, 9, 49); // "EDI1"
+        let g2 = pack4(1, 31, 0, 0); // "A" + unlatch (consumes only 2 bytes!)
+        let edi_cw = vec![240, g1[0], g1[1], g1[2], g2[0], g2[1], b'!' + 1];
+        let grid_edi = grid_from_data_codewords(DM_SIZES[2], edi_cw, 0);
+        let decoded_edi = decode_dm_grid(
+            &grid_edi,
+            DM_SIZES[2],
+            Quad::default(),
+            SymbolOrientation::Deg0,
+        )
+        .expect("decode EDIFACT symbol");
+        assert_eq!(decoded_edi.text, "EDI1A!");
+
+        // 3. EDIFACT implicit end-of-symbol unlatch when <= 2 codewords remain (10x10 = 3 data cw ->
+        //    12x12 = 5 data cw: [240, g1[0], g1[1], g1[2], b'?' + 1] = 5 codewords, 1 trailing ASCII).
+        let edi_eof_cw = vec![240, g1[0], g1[1], g1[2], b'?' + 1];
+        let grid_eof = grid_from_data_codewords(DM_SIZES[1], edi_eof_cw, 0); // 12x12 (5 data cw)
+        let decoded_eof = decode_dm_grid(
+            &grid_eof,
+            DM_SIZES[1],
+            Quad::default(),
+            SymbolOrientation::Deg0,
+        )
+        .expect("decode EDIFACT implicit unlatch");
+        assert_eq!(decoded_eof.text, "EDI1?");
+    }
+
+    #[test]
+    fn datamatrix_eci_gs1_144x144_and_skew_regressions() {
+        // BAR-13: ECI 20 (Shift-JIS) and unlabelled Latin-1 fallback + 3-byte ECI roundtrip.
+        let eci_opts = EncodeOptions {
+            eci: Some(20),
+            ..Default::default()
+        };
+        let sjis_sym = encode_bytes(
+            BarcodeFormat::DataMatrix,
+            &[0x93, 0x5F, 0xE4, 0xAA],
+            &eci_opts,
+        )
+        .expect("encode DM ECI 20");
+        let sjis_pm = sjis_sym.to_pixmap(4).expect("pixmap");
+        let sjis_dec = decode_pixmap(&sjis_pm, &DecodeOptions::default()).expect("decode ECI 20");
+        assert_eq!(sjis_dec[0].eci, Some(20));
+        assert_eq!(sjis_dec[0].text, "\u{70B9}\u{8317}");
+
+        // 3-byte ECI (>= 16383) regression for b3 offset bug.
+        let eci3_opts = EncodeOptions {
+            eci: Some(20_000),
+            ..Default::default()
+        };
+        let sym_3b = encode_bytes(BarcodeFormat::DataMatrix, b"ECI3B", &eci3_opts)
+            .expect("encode 3-byte ECI");
+        let dec_3b = decode_pixmap(&sym_3b.to_pixmap(4).expect("pm"), &DecodeOptions::default())
+            .expect("decode 3-byte ECI");
+        assert_eq!(dec_3b[0].eci, Some(20_000));
+        assert_eq!(dec_3b[0].text, "ECI3B");
+
+        // Unlabelled Latin-1 fallback ("caf\xe9").
+        let lat_sym = encode_bytes(
+            BarcodeFormat::DataMatrix,
+            b"caf\xe9",
+            &EncodeOptions::default(),
+        )
+        .expect("encode Latin-1");
+        let lat_dec = decode_pixmap(
+            &lat_sym.to_pixmap(4).expect("pm"),
+            &DecodeOptions::default(),
+        )
+        .expect("decode Latin-1");
+        assert_eq!(lat_dec[0].text, "caf\u{00e9}");
+
+        // BAR-16: GS1 Data Matrix bracketed AI encoding.
+        let gs1_opts = EncodeOptions {
+            gs1: Gs1Mode::Gs1,
+            ..Default::default()
+        };
+        let gs1_sym = crate::encode(
+            BarcodeFormat::DataMatrix,
+            "(01)09501101530003(17)261231(10)LOT9(21)SN7",
+            &gs1_opts,
+        )
+        .expect("encode GS1 DM");
+        let gs1_dec = decode_pixmap(
+            &gs1_sym.to_pixmap(4).expect("pm"),
+            &DecodeOptions::default(),
+        )
+        .expect("decode GS1 DM");
+        assert_eq!(gs1_dec[0].text, "01095011015300031726123110LOT9\x1D21SN7");
+
+        // BAR-17: 144x144 Data Matrix decodes BOTH ISO/IEC 16022 and historical +2 EC block shift.
+        let sz144 = DM_SIZES[23];
+        assert_eq!((sz144.rows, sz144.cols), (144, 144));
+        let payload_cw = encode_ascii(b"DM-144X144-DUAL-INTERLEAVE", None, false);
+        for shift in [0_usize, 2_usize] {
+            let g144 = grid_from_data_codewords(sz144, payload_cw.clone(), shift);
+            let dec = decode_dm_grid(&g144, sz144, Quad::default(), SymbolOrientation::Deg0)
+                .unwrap_or_else(|| panic!("144x144 failed for shift={shift}"));
+            assert_eq!(dec.text, "DM-144X144-DUAL-INTERLEAVE");
+        }
+
+        // BAR-15: Skewed (23 degree) Data Matrix decodes in RotationMode::Auto.
+        let skew_sym = crate::encode(
+            BarcodeFormat::DataMatrix,
+            "SKEW-DM-23",
+            &EncodeOptions::default(),
+        )
+        .expect("encode skew DM");
+        let rotated = rotate_pixmap_for_test(&skew_sym.to_pixmap(6).expect("pm"), 23.0);
+        let auto_opts = DecodeOptions {
+            formats: vec![BarcodeFormat::DataMatrix],
+            ..Default::default()
+        };
+        let skew_dec = decode_pixmap(&rotated, &auto_opts).expect("decode skewed DM");
+        assert_eq!(skew_dec.len(), 1);
+        assert_eq!(skew_dec[0].text, "SKEW-DM-23");
     }
 }

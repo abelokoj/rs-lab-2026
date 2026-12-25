@@ -21,7 +21,6 @@ pub mod script;
 
 use std::env;
 use std::io;
-use std::path::Path;
 use std::process::ExitCode;
 
 pub use error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE};
@@ -65,9 +64,21 @@ pub fn run_cli(args: &[String]) -> u8 {
 /// Runs the `rupdf` CLI against caller-provided stdout/stderr streams and returns the exit code.
 pub fn run_cli_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
     let mut slice = args;
+    let mut forwarded_global: Vec<String> = Vec::new();
     while let Some((first, rest)) = slice.split_first() {
         if first == "--json" {
             io.global_json = true;
+            slice = rest;
+        } else if first == "--font-dir" || first == "--cmap-dir" {
+            let Some((val, after)) = rest.split_first() else {
+                let _ = writeln!(io.stderr, "error: option '{first}' requires an argument");
+                return EXIT_USAGE;
+            };
+            forwarded_global.push(first.clone());
+            forwarded_global.push(val.clone());
+            slice = after;
+        } else if first.starts_with("--font-dir=") || first.starts_with("--cmap-dir=") {
+            forwarded_global.push(first.clone());
             slice = rest;
         } else {
             break;
@@ -78,7 +89,21 @@ pub fn run_cli_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
         let _ = write!(io.stdout, "{}", commands::top_level_usage(&io.program));
         return EXIT_USAGE;
     };
-    match commands::dispatch(first, rest, io) {
+    let merged_args: Vec<String>;
+    let sub_args: &[String] = if forwarded_global.is_empty()
+        || matches!(
+            first.as_str(),
+            "version" | "-v" | "--version" | "help" | "-h" | "--help"
+        ) {
+        rest
+    } else {
+        merged_args = forwarded_global
+            .into_iter()
+            .chain(rest.iter().cloned())
+            .collect();
+        &merged_args
+    };
+    match commands::dispatch(first, sub_args, io) {
         Ok(code) => code,
         Err(err) => {
             let _ = writeln!(io.stderr, "error: {err}");
@@ -112,11 +137,13 @@ fn detect_program_name(argv0: Option<&str>) -> String {
     let Some(raw) = argv0 else {
         return "rupdf".to_owned();
     };
-    let stem = Path::new(raw)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if stem == "mutool" {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = match base.rfind('.') {
+        Some(dot) if dot > 0 => &base[..dot],
+        _ => base,
+    };
+    if stem.eq_ignore_ascii_case("mutool") {
         "mutool".to_owned()
     } else {
         "rupdf".to_owned()
@@ -198,7 +225,13 @@ mod tests {
     fn argv0_recognizes_mutool_alias() {
         assert_eq!(detect_program_name(Some("/usr/local/bin/mutool")), "mutool");
         assert_eq!(detect_program_name(Some(r"C:\tools\mutool.exe")), "mutool");
+        assert_eq!(
+            detect_program_name(Some(r"C:\Program Files\Tools\MUTOOL.EXE")),
+            "mutool"
+        );
+        assert_eq!(detect_program_name(Some(r"..\bin\mutool")), "mutool");
         assert_eq!(detect_program_name(Some("rupdf.exe")), "rupdf");
+        assert_eq!(detect_program_name(Some(r"C:\tools\rupdf.exe")), "rupdf");
         assert_eq!(detect_program_name(None), "rupdf");
     }
 
@@ -483,5 +516,724 @@ mod tests {
         let (code, _, err) = exec(&["cmapdump", "-F", "bin", "-o", &bin_out, &cmap_path]);
         assert_eq!(code, EXIT_OK, "cmapdump bin stderr: {err}");
         assert!(fs::read(&bin_out).expect("read bin").starts_with(b"RCM1"));
+    }
+
+    const TEST_SIGNER_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIDJTCCAg2gAwIBAgIUQlxGBRqNWpKscRszPgCP7/5cGhgwDQYJKoZIhvcNAQEL
+BQAwHDEaMBgGA1UEAwwRUnVQREYgVGVzdCBTaWduZXIwIBcNMjAwMTAxMDAwMDAw
+WhgPMjA5OTEyMzEyMzU5NTlaMBwxGjAYBgNVBAMMEVJ1UERGIFRlc3QgU2lnbmVy
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt4LgXjuDYIwOzsVfftV7
+loPjYUyto8iAiDpqNUs69xuLwRwBsbXbGSjnmMRnG+vag7rJWkK5QeDAq4k21vl1
+iuf5ysvrOCOgUJuiITvgWH+T8Z5MxacR/el8VleoitJXjsLGrNSfiouX11Kp5pjT
+gNToyayVGViggl/e6jdDiDHG9J6iNDOm8sSocHrSHQzxv6R50gkaoV/fiENO0ym/
+KqFVu/vexcFo4g2TBq0y6TytRNDjUhscyibGG5YKac8P6qDtJhuh4GrZMyNrJedg
+e3fimH/tfubj5UcBhgnXJ70l9dwvcpLEO3V45O5D74rY+XHOJQHZg80w3WX8995a
+/wIDAQABo10wWzAdBgNVHQ4EFgQUUZQ2iScrMOu2xVuKhMDZ0fLojyIwHwYDVR0j
+BBgwFoAUUZQ2iScrMOu2xVuKhMDZ0fLojyIwDAYDVR0TBAUwAwEB/zALBgNVHQ8E
+BAMCAcYwDQYJKoZIhvcNAQELBQADggEBAFAls1BYhyAnL5qSIqJRbORp9sRtCLi/
+zoBzBOGKP6Du2Sa0wONMVLPV1KhggXnt9K4uPDqSgfE1TPLrMJjkJ1BUWkpfR+88
+SN5IcBNGl7M1yPNRntyJFsEyrNWV6f/4otCWuhHFRvLNM+wuHBaDhANf7nQwLB+D
+BPzZm530j1Qk305JTHjMcNcckkQ8FSnML21/JeTfU6ZRfjP82DhQXl/9f/rh1ElI
+53j7nUHb+tlbms+xkeymD/Z7FyamsZDonFuNrPXJwMsCPlwrVBg9ikHzBkYGFkvb
+4MlSbobjoCqZ+RDooFeesC0oX1bs3pXmL5BXWlVMFLHIDK25gLw7Zss=
+-----END CERTIFICATE-----
+";
+
+    const TEST_OTHER_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIDHTCCAgWgAwIBAgIUN6FI3+7nDESu8nATUp5AckcvdW0wDQYJKoZIhvcNAQEL
+BQAwGDEWMBQGA1UEAwwNT3RoZXIgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8y
+MDk5MTIzMTIzNTk1OVowGDEWMBQGA1UEAwwNT3RoZXIgUm9vdCBDQTCCASIwDQYJ
+KoZIhvcNAQEBBQADggEPADCCAQoCggEBAL15NPBlQIWO1XUIVA9SPRfuG2EZoYxk
+dpuEv/vbyvhb+n7SftCdsSQOmMpBEv7Bq5nTpqEeqZU7zhjrrDiD9Rx2Bpaf7DSI
+jH/7w6n84W8TPyZb+VThjwf3Z64ofmmf2HzYEsULL87fp/TQZdm2DfwA2kEcWN8E
+uLNAdjX7yOmeTiC6Boih/EINh57oYfPhMna+maAXVmX1bMbqT0U4kSQnUP9xnfhc
+mRSLhwRoiDQYUDZ2lRT6Hi71ZCG0PPkXlziQfALUNzbeAADR5JgqaMuEHOI2gcFr
+uWmm2kDDSrvAHFLMFGM2HR7rNurCw7VFSrOBhYLacBlrdqP5v9gOVkcCAwEAAaNd
+MFswHQYDVR0OBBYEFMv7Edyoy69e1tJyaZKzlC7p0PiOMB8GA1UdIwQYMBaAFMv7
+Edyoy69e1tJyaZKzlC7p0PiOMAwGA1UdEwQFMAMBAf8wCwYDVR0PBAQDAgEGMA0G
+CSqGSIb3DQEBCwUAA4IBAQAtSOVAw0cP9Doz7WctKIV7aVzai7xpRfPJS0m9XyuP
+Nqf8OcOLMxFZvYjHOZ3slElha65twuVdwx1mk5VCoI6Tt9+NpRzIs6fgLV2R60I0
+QxndpADC7NQPDn5fbE0mf9vNeIrhmhQ/2QzUDvx1pAfs09PwPF8woJcUx7dJLSSJ
+38VhcrsylU9YZizKuo7T4pbiM914ilBQ6nUIlA2F2eJOO3saNf0ksmj2XY+cKijC
+wxE+HjxiAtUTOy9LZhjLy7pKaQOk9ZT8twfLm3c3umZBQWZFGKijr/y0753xE0tH
+swq/AjzgMM+J8iPjEXzC4LVrF+6zryH76tCYVJjfsljk
+-----END CERTIFICATE-----
+";
+
+    const TEST_SIGNER_PFX_B64: &str = "\
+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";
+
+    fn decode_base64_test(input: &str) -> Vec<u8> {
+        fn val(b: u8) -> Option<u32> {
+            match b {
+                b'A'..=b'Z' => Some(u32::from(b - b'A')),
+                b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+                b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+        for chunk in clean.chunks(4) {
+            if chunk.len() < 2 {
+                break;
+            }
+            let a = val(chunk[0]).expect("b64");
+            let b = val(chunk[1]).expect("b64");
+            out.push(((a << 2) | (b >> 4)) as u8);
+            if chunk.len() > 2 && chunk[2] != b'=' {
+                let c = val(chunk[2]).expect("b64");
+                out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+                if chunk.len() > 3 && chunk[3] != b'=' {
+                    let d = val(chunk[3]).expect("b64");
+                    out.push((((c & 0x03) << 6) | d) as u8);
+                }
+            }
+        }
+        out
+    }
+
+    /// Builds a minimal valid TrueType font file containing `.notdef` and `'A'` (solid rectangle).
+    fn build_minimal_ttf(family: &str) -> Vec<u8> {
+        fn pad4(mut v: Vec<u8>) -> Vec<u8> {
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+            v
+        }
+        fn checksum(data: &[u8]) -> u32 {
+            data.chunks(4).fold(0_u32, |acc, chunk| {
+                let mut w = [0_u8; 4];
+                w[..chunk.len()].copy_from_slice(chunk);
+                acc.wrapping_add(u32::from_be_bytes(w))
+            })
+        }
+
+        // glyf: glyph 0 empty, glyph 1 simple square contour (100,0)-(700,700)
+        let mut glyf1 = Vec::new();
+        glyf1.extend_from_slice(&1_i16.to_be_bytes()); // numberOfContours
+        for v in [100_i16, 0, 700, 700] {
+            glyf1.extend_from_slice(&v.to_be_bytes());
+        }
+        glyf1.extend_from_slice(&3_u16.to_be_bytes()); // endPtsOfContours[0] = 3
+        glyf1.extend_from_slice(&0_u16.to_be_bytes()); // instructionLength = 0
+        glyf1.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]); // 4 on-curve points, 16-bit deltas
+        for dx in [100_i16, 600, 0, -600] {
+            glyf1.extend_from_slice(&dx.to_be_bytes());
+        }
+        for dy in [0_i16, 0, 700, 0] {
+            glyf1.extend_from_slice(&dy.to_be_bytes());
+        }
+        let glyf1 = pad4(glyf1);
+        let mut loca = Vec::new();
+        for off in [0_u16, 0, (glyf1.len() / 2) as u16] {
+            loca.extend_from_slice(&off.to_be_bytes());
+        }
+
+        // head (54 bytes)
+        let mut head = Vec::new();
+        head.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        head.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        head.extend_from_slice(&0_u32.to_be_bytes()); // checkSumAdjustment
+        head.extend_from_slice(&0x5F0F_3CF5_u32.to_be_bytes());
+        head.extend_from_slice(&0x000B_u16.to_be_bytes());
+        head.extend_from_slice(&1000_u16.to_be_bytes()); // unitsPerEm
+        head.extend_from_slice(&[0_u8; 16]); // created, modified
+        for v in [0_i16, 0, 700, 700] {
+            head.extend_from_slice(&v.to_be_bytes());
+        }
+        head.extend_from_slice(&0_u16.to_be_bytes()); // macStyle
+        head.extend_from_slice(&8_u16.to_be_bytes()); // lowestRecPPEM
+        head.extend_from_slice(&2_i16.to_be_bytes());
+        head.extend_from_slice(&0_i16.to_be_bytes()); // short loca
+        head.extend_from_slice(&0_i16.to_be_bytes());
+
+        // hhea (36 bytes)
+        let mut hhea = Vec::new();
+        hhea.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        for v in [800_i16, -200, 0] {
+            hhea.extend_from_slice(&v.to_be_bytes());
+        }
+        hhea.extend_from_slice(&800_u16.to_be_bytes());
+        hhea.extend_from_slice(&[0_u8; 22]);
+        hhea.extend_from_slice(&2_u16.to_be_bytes()); // numberOfHMetrics = 2
+
+        // hmtx (2 glyphs * 4 bytes)
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&500_u16.to_be_bytes());
+        hmtx.extend_from_slice(&0_i16.to_be_bytes());
+        hmtx.extend_from_slice(&800_u16.to_be_bytes());
+        hmtx.extend_from_slice(&100_i16.to_be_bytes());
+
+        // maxp (version 1.0, 32 bytes)
+        let mut maxp = Vec::new();
+        maxp.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        maxp.extend_from_slice(&2_u16.to_be_bytes()); // numGlyphs = 2
+        maxp.extend_from_slice(&4_u16.to_be_bytes()); // maxPoints
+        maxp.extend_from_slice(&1_u16.to_be_bytes()); // maxContours
+        maxp.extend_from_slice(&[0_u8; 22]);
+
+        // cmap format 4 mapping 'A' (0x0041) -> glyph 1
+        let mut sub4 = Vec::new();
+        let seg_count_x2: u16 = 4;
+        sub4.extend_from_slice(&4_u16.to_be_bytes());
+        sub4.extend_from_slice(&32_u16.to_be_bytes());
+        sub4.extend_from_slice(&0_u16.to_be_bytes());
+        sub4.extend_from_slice(&seg_count_x2.to_be_bytes());
+        sub4.extend_from_slice(&4_u16.to_be_bytes());
+        sub4.extend_from_slice(&1_u16.to_be_bytes());
+        sub4.extend_from_slice(&0_u16.to_be_bytes());
+        // endCount: 0x0041, 0xFFFF
+        sub4.extend_from_slice(&0x0041_u16.to_be_bytes());
+        sub4.extend_from_slice(&0xFFFF_u16.to_be_bytes());
+        sub4.extend_from_slice(&0_u16.to_be_bytes()); // reservedPad
+        // startCount: 0x0041, 0xFFFF
+        sub4.extend_from_slice(&0x0041_u16.to_be_bytes());
+        sub4.extend_from_slice(&0xFFFF_u16.to_be_bytes());
+        // idDelta: 1 - 65 = -64, 1
+        sub4.extend_from_slice(&(-64_i16).to_be_bytes());
+        sub4.extend_from_slice(&1_i16.to_be_bytes());
+        // idRangeOffset: 0, 0
+        sub4.extend_from_slice(&0_u16.to_be_bytes());
+        sub4.extend_from_slice(&0_u16.to_be_bytes());
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0_u16.to_be_bytes());
+        cmap.extend_from_slice(&1_u16.to_be_bytes());
+        cmap.extend_from_slice(&3_u16.to_be_bytes());
+        cmap.extend_from_slice(&1_u16.to_be_bytes());
+        cmap.extend_from_slice(&12_u32.to_be_bytes());
+        cmap.extend_from_slice(&sub4);
+
+        // name table (IDs 1, 2, 4, 6)
+        let records = [(1_u16, family), (2, "Regular"), (4, family), (6, family)];
+        let mut name_tbl = Vec::new();
+        let mut str_pool = Vec::new();
+        name_tbl.extend_from_slice(&0_u16.to_be_bytes());
+        name_tbl.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        name_tbl.extend_from_slice(&(6 + 12 * records.len() as u16).to_be_bytes());
+        for (name_id, val) in records {
+            let start = str_pool.len() as u16;
+            for u in val.encode_utf16() {
+                str_pool.extend_from_slice(&u.to_be_bytes());
+            }
+            let len = (str_pool.len() as u16) - start;
+            name_tbl.extend_from_slice(&3_u16.to_be_bytes());
+            name_tbl.extend_from_slice(&1_u16.to_be_bytes());
+            name_tbl.extend_from_slice(&0x0409_u16.to_be_bytes());
+            name_tbl.extend_from_slice(&name_id.to_be_bytes());
+            name_tbl.extend_from_slice(&len.to_be_bytes());
+            name_tbl.extend_from_slice(&start.to_be_bytes());
+        }
+        name_tbl.extend_from_slice(&str_pool);
+
+        // post version 3.0 (32 bytes)
+        let mut post = Vec::new();
+        post.extend_from_slice(&0x0003_0000_u32.to_be_bytes());
+        post.extend_from_slice(&[0_u8; 28]);
+
+        let tables: [(&[u8; 4], Vec<u8>); 9] = [
+            (b"cmap", cmap),
+            (b"glyf", glyf1),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+            (b"name", name_tbl),
+            (b"post", post),
+        ];
+        let num_tables = tables.len() as u16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&128_u16.to_be_bytes());
+        out.extend_from_slice(&3_u16.to_be_bytes());
+        out.extend_from_slice(&16_u16.to_be_bytes());
+
+        let mut offset = 12 + 16 * tables.len();
+        let mut head_off = 0_usize;
+        for (tag, data) in &tables {
+            if *tag == b"head" {
+                head_off = offset;
+            }
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&checksum(data).to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in tables {
+            out.extend_from_slice(&pad4(data));
+        }
+        let adj = 0xB1B0_AFBA_u32.wrapping_sub(checksum(&out));
+        out[head_off + 8..head_off + 12].copy_from_slice(&adj.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn muraster_accepts_aa_single_and_split_levels() {
+        let tmp = TempDir::new("muraster_aa");
+        let markup = tmp.file("page.txt");
+        let pdf = tmp.file("in.pdf");
+        let pwg_a8 = tmp.file("a8.pwg");
+        let pwg_split = tmp.file("split.pwg");
+
+        fs::write(
+            &markup,
+            "%%MediaBox 0 0 100 100\n\
+             %%Font F1 Helvetica\n\
+             0 0 0 rg 10 10 80 80 re f\n\
+             BT /F1 14 Tf 15 50 Td (AA) Tj ET\n",
+        )
+        .expect("write markup");
+        let (code, _, err) = exec(&["create", "-o", &pdf, &markup]);
+        assert_eq!(code, EXIT_OK, "create stderr: {err}");
+
+        let (code, _, err) =
+            exec_muraster(&["-r", "72", "-A", "8", "-F", "pwg", "-o", &pwg_a8, &pdf]);
+        assert_eq!(code, EXIT_OK, "muraster -A 8 stderr: {err}");
+        assert!(fs::metadata(&pwg_a8).expect("pwg_a8").len() > 0);
+
+        let (code, _, err) =
+            exec_muraster(&["-r", "72", "-A", "4/8", "-F", "pwg", "-o", &pwg_split, &pdf]);
+        assert_eq!(code, EXIT_OK, "muraster -A 4/8 stderr: {err}");
+        assert!(fs::metadata(&pwg_split).expect("pwg_split").len() > 0);
+    }
+
+    #[test]
+    fn sign_verify_requires_trusted_ca_and_supports_atomic_inplace_updates() {
+        let tmp = TempDir::new("sign_trust");
+        let markup = tmp.file("doc.txt");
+        let unsigned_pdf = tmp.file("unsigned.pdf");
+        let signed_pdf = tmp.file("signed.pdf");
+        let inplace_pdf = tmp.file("inplace.pdf");
+        let pfx_path = tmp.file("signer.pfx");
+        let ca_path = tmp.file("signer_ca.pem");
+        let wrong_ca_path = tmp.file("other_ca.pem");
+
+        fs::write(&pfx_path, decode_base64_test(TEST_SIGNER_PFX_B64)).expect("write pfx");
+        fs::write(&ca_path, TEST_SIGNER_CA_PEM).expect("write ca");
+        fs::write(&wrong_ca_path, TEST_OTHER_CA_PEM).expect("write wrong ca");
+        fs::write(
+            &markup,
+            "%%MediaBox 0 0 200 100\n\
+             %%Font F1 Helvetica\n\
+             BT /F1 12 Tf 20 50 Td (Signed Contract) Tj ET\n",
+        )
+        .expect("write markup");
+        let (code, _, err) = exec(&["create", "-o", &unsigned_pdf, &markup]);
+        assert_eq!(code, EXIT_OK, "create stderr: {err}");
+
+        // Sign into a separate output file.
+        let (code, _, err) = exec(&[
+            "sign",
+            "-s",
+            &pfx_path,
+            "-p",
+            "testpass",
+            "-o",
+            &signed_pdf,
+            &unsigned_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "sign stderr: {err}");
+
+        // 1. Without --ca, self-signed certificate MUST NOT report VALID / exit 0.
+        let (code, out, _) = exec(&["sign", "-v", &signed_pdf]);
+        assert_eq!(code, EXIT_CHECK_FAILED, "untrusted text out: {out}");
+        assert!(out.contains("Chain:"), "missing Chain line: {out}");
+        assert!(out.contains("UNTRUSTED"), "expected UNTRUSTED: {out}");
+        assert!(
+            !out.contains("Status:    VALID"),
+            "must not claim VALID without --ca: {out}"
+        );
+
+        let (code, json_out, _) = exec(&["sign", "-v", "--json", &signed_pdf]);
+        assert_eq!(code, EXIT_CHECK_FAILED, "untrusted json: {json_out}");
+        let j: Value = serde_json::from_str(&json_out).expect("verify json");
+        assert_eq!(j["all_valid"], false);
+        assert_eq!(j["signatures"][0]["valid"], false);
+        assert_eq!(j["signatures"][0]["status"], "UNTRUSTED");
+        assert_eq!(j["signatures"][0]["chain"]["trusted"], false);
+
+        // 2. With a non-matching --ca root, verification must still fail as UNTRUSTED.
+        let (code, out, _) = exec(&["sign", "-v", "--ca", &wrong_ca_path, &signed_pdf]);
+        assert_eq!(code, EXIT_CHECK_FAILED, "wrong ca out: {out}");
+
+        // 3. With the matching --ca root, verification passes with VALID and exit 0.
+        let (code, out, err) = exec(&["sign", "-v", "--ca", &ca_path, &signed_pdf]);
+        assert_eq!(code, EXIT_OK, "trusted verify stderr: {err}, out: {out}");
+        assert!(out.contains("Chain:     Trusted"), "out: {out}");
+        assert!(out.contains("Status:    VALID"), "out: {out}");
+
+        let (code, json_out, err) = exec(&["sign", "-v", "--ca", &ca_path, "--json", &signed_pdf]);
+        assert_eq!(code, EXIT_OK, "trusted json stderr: {err}");
+        let j: Value = serde_json::from_str(&json_out).expect("trusted json");
+        assert_eq!(j["all_valid"], true);
+        assert_eq!(j["signatures"][0]["valid"], true);
+        assert_eq!(j["signatures"][0]["status"], "VALID");
+        assert_eq!(j["signatures"][0]["chain"]["trusted"], true);
+
+        // 4. Atomic in-place signing (PRO-03): input and -o point to the exact same file.
+        fs::copy(&unsigned_pdf, &inplace_pdf).expect("copy inplace");
+        let (code, _, err) = exec(&[
+            "sign",
+            "-s",
+            &pfx_path,
+            "-p",
+            "testpass",
+            "-o",
+            &inplace_pdf,
+            &inplace_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "inplace sign stderr: {err}");
+        let (code, _, err) = exec(&["sign", "-v", "--ca", &ca_path, &inplace_pdf]);
+        assert_eq!(code, EXIT_OK, "inplace verify stderr: {err}");
+
+        // Atomic in-place clearing (PRO-03).
+        let (code, _, err) = exec(&["sign", "-c", "-o", &inplace_pdf, &inplace_pdf]);
+        assert_eq!(code, EXIT_OK, "inplace clear stderr: {err}");
+        let (code, list_json, err) = exec(&["sign", "-l", "--json", &inplace_pdf]);
+        assert_eq!(code, EXIT_OK, "list after clear stderr: {err}");
+        let j: Value = serde_json::from_str(&list_json).expect("list json");
+        assert_eq!(j["signature_count"], 0);
+    }
+
+    #[test]
+    fn font_dir_and_cmap_dir_supply_external_resources() {
+        use std::ffi::OsStr;
+
+        use rupdf_pdf::syntax::write::{WriteOptions, save};
+        use rupdf_pdf::syntax::{Dict, Edit, File, Object, PdfString, Stream};
+
+        let tmp = TempDir::new("font_cmap_dirs");
+        let font_dir = tmp.path.join("fonts");
+        let cmap_dir = tmp.path.join("cmaps");
+        fs::create_dir_all(&font_dir).expect("font_dir");
+        fs::create_dir_all(&cmap_dir).expect("cmap_dir");
+
+        // Write a custom external TrueType font and verify --font-dir loads it.
+        let ttf_bytes = build_minimal_ttf("CustomExtFont");
+        fs::write(font_dir.join("CustomExtFont.ttf"), &ttf_bytes).expect("write ttf");
+
+        // Write an external Adobe CMap `CustomTest-H` mapping 2-byte <0041> to CID 1 and 'A'.
+        fs::write(
+            cmap_dir.join("CustomTest-H"),
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Test1) /Supplement 0 >> def\n\
+             /CMapName /CustomTest-H def /WMode 0 def\n\
+             1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+             1 begincidchar <0041> 1 endcidchar\n\
+             1 beginbfchar <0041> <0041> endbfchar\n\
+             endcmap CMapName currentdict /CMap defineresource pop end end\n",
+        )
+        .expect("write cmap");
+
+        // Verify env-var search path helper (`RUPDF_FONT_DIR` / `RUPDF_CMAP_DIR`).
+        let env_fonts =
+            output_fmt::resolve_search_dirs_with_env(&[], Some(font_dir.as_os_str()), "font")
+                .expect("resolve font env");
+        assert_eq!(env_fonts, vec![font_dir.clone()]);
+        let lib = output_fmt::build_font_library(&env_fonts).expect("load font lib");
+        assert!(
+            lib.find("CustomExtFont", &rupdf_font::FallbackQuery::default())
+                .is_some(),
+            "FontLibrary should find CustomExtFont from font_dir"
+        );
+
+        let env_cmaps =
+            output_fmt::resolve_search_dirs_with_env(&[], Some(OsStr::new(&cmap_dir)), "CMap")
+                .expect("resolve cmap env");
+        assert_eq!(env_cmaps, vec![cmap_dir.clone()]);
+
+        // Build a PDF referencing unembedded `CustomExtFont` via Type0 `/Encoding /CustomTest-H`
+        // and ToUnicode mapping <0041> -> 'Z' when decoded through CustomTest-H's 2-byte codespace
+        // (without CustomTest-H, 1-byte fallback reads 0x00 and 0x41 separately!).
+        let custom_pdf = tmp.file("custom_cmap.pdf");
+        let mut edit = Edit::new(&File::empty());
+
+        let to_uni = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+            1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+            1 beginbfchar <0041> <005A> endbfchar\n\
+            endcmap end end\n";
+        let to_uni_ref = edit.add(Stream::new(Dict::new(), to_uni.to_vec()));
+
+        let mut csi = Dict::new();
+        csi.set("Registry", PdfString::new(b"Adobe"));
+        csi.set("Ordering", PdfString::new(b"Test1"));
+        csi.set("Supplement", 0_i64);
+
+        let mut desc = Dict::new();
+        desc.set("Type", Object::name("FontDescriptor"));
+        desc.set("FontName", Object::name("CustomExtFont"));
+        desc.set("Flags", 4_i64);
+        desc.set(
+            "FontBBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(1000),
+                Object::Int(1000),
+            ],
+        );
+        desc.set("Ascent", 800_i64);
+        desc.set("Descent", -200_i64);
+        desc.set("CapHeight", 700_i64);
+        desc.set("StemV", 80_i64);
+        let desc_ref = edit.add(desc);
+
+        let mut cid_font = Dict::new();
+        cid_font.set("Type", Object::name("Font"));
+        cid_font.set("Subtype", Object::name("CIDFontType2"));
+        cid_font.set("BaseFont", Object::name("CustomExtFont"));
+        cid_font.set("CIDSystemInfo", csi);
+        cid_font.set("FontDescriptor", desc_ref);
+        cid_font.set("DW", 800_i64);
+        let cid_ref = edit.add(cid_font);
+
+        let mut type0 = Dict::new();
+        type0.set("Type", Object::name("Font"));
+        type0.set("Subtype", Object::name("Type0"));
+        type0.set("BaseFont", Object::name("CustomExtFont"));
+        type0.set("Encoding", Object::name("CustomTest-H"));
+        type0.set("DescendantFonts", vec![Object::Reference(cid_ref)]);
+        type0.set("ToUnicode", to_uni_ref);
+        let font_ref = edit.add(type0);
+
+        let mut fonts_dict = Dict::new();
+        fonts_dict.set("F1", font_ref);
+        let mut resources = Dict::new();
+        resources.set("Font", fonts_dict);
+
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 24 Tf 10 40 Td <0041> Tj ET".to_vec(),
+        ));
+        let mut page = Dict::new();
+        page.set("Type", Object::name("Page"));
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(100),
+                Object::Int(80),
+            ],
+        );
+        page.set("Resources", resources);
+        page.set("Contents", content_ref);
+        edit.insert_page(0, page).expect("insert page");
+        save(&edit.commit(), &custom_pdf, &WriteOptions::default()).expect("save custom pdf");
+
+        let font_dir_s = font_dir.to_string_lossy().into_owned();
+        let cmap_dir_s = cmap_dir.to_string_lossy().into_owned();
+        let txt_out = tmp.file("extracted.txt");
+        let png_out = tmp.file("rendered.png");
+        let cleaned_out = tmp.file("cleaned.pdf");
+
+        // `convert` with `--font-dir` and `--cmap-dir` decodes <0041> -> "Z" via CustomTest-H.
+        let (code, _, err) = exec(&[
+            "convert",
+            "--font-dir",
+            &font_dir_s,
+            "--cmap-dir",
+            &cmap_dir_s,
+            "-F",
+            "txt",
+            "-o",
+            &txt_out,
+            &custom_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "convert stderr: {err}");
+        let extracted = fs::read_to_string(&txt_out).expect("read txt");
+        assert!(
+            extracted.contains('Z'),
+            "expected CustomTest-H CMap decoding to produce 'Z', got {extracted:?}"
+        );
+
+        // Global `--font-dir` / `--cmap-dir` before `draw` also works, as do `show` and `clean`.
+        let (code, _, err) = exec(&[
+            "--font-dir",
+            &font_dir_s,
+            "--cmap-dir",
+            &cmap_dir_s,
+            "draw",
+            "-r",
+            "72",
+            "-o",
+            &png_out,
+            &custom_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "draw with dirs stderr: {err}");
+        assert!(fs::metadata(&png_out).expect("png").len() > 0);
+
+        let (code, _, err) = exec(&[
+            "show",
+            "--font-dir",
+            &font_dir_s,
+            "--cmap-dir",
+            &cmap_dir_s,
+            &custom_pdf,
+            "outline",
+        ]);
+        assert_eq!(code, EXIT_OK, "show stderr: {err}");
+
+        let (code, _, err) = exec(&[
+            "clean",
+            "-c",
+            "--font-dir",
+            &font_dir_s,
+            "--cmap-dir",
+            &cmap_dir_s,
+            &custom_pdf,
+            &cleaned_out,
+        ]);
+        assert_eq!(code, EXIT_OK, "clean stderr: {err}");
+    }
+
+    #[test]
+    fn ocr_fallback_warns_and_honors_model_dir_env_helper() {
+        let tmp = TempDir::new("ocr_warn");
+        let markup = tmp.file("page.txt");
+        let pdf = tmp.file("scan.pdf");
+        let out_txt = tmp.file("ocr.txt");
+
+        fs::write(
+            &markup,
+            "%%MediaBox 0 0 120 60\n\
+             0 0 0 rg 10 10 40 20 re f\n",
+        )
+        .expect("write markup");
+        let (code, _, err) = exec(&["create", "-o", &pdf, &markup]);
+        assert_eq!(code, EXIT_OK, "create stderr: {err}");
+
+        // `rupdf ocr` without --model-dir warns on stderr and records the warning in JSON diagnostics.
+        let (code, json_out, err) = exec(&["ocr", "--json", "-o", &out_txt, &pdf]);
+        assert_eq!(code, EXIT_OK, "ocr stderr: {err}");
+        assert!(
+            err.contains("no neural OCR model directory was provided"),
+            "expected fallback warning on stderr, got: {err:?}"
+        );
+        let j: Value = serde_json::from_str(&json_out).expect("ocr json");
+        let warnings = j["warnings"].as_array().expect("warnings array");
+        assert!(
+            warnings.iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("no neural OCR model directory was provided"))),
+            "expected fallback warning in diagnostics JSON: {warnings:?}"
+        );
+
+        // `RUPDF_OCR_MODEL_DIR` resolution when `--model-dir` is omitted.
+        let spec = args::FlagSpec {
+            short: "d:",
+            long: &[
+                args::LongFlag::value("models"),
+                args::LongFlag::value("model-dir"),
+            ],
+            stop_at_first_positional: false,
+        };
+        let empty_parsed = args::ParsedArgs::parse(&[], &spec).expect("parse empty");
+        let from_env = commands::draw::resolve_ocr_model_dirs_with_env(
+            &empty_parsed,
+            Some(tmp.path.as_os_str()),
+        );
+        assert_eq!(from_env, vec![tmp.path.clone()]);
+    }
+
+    #[test]
+    fn draw_banded_raster_options_and_clockwise_rotation_are_consistent() {
+        use rupdf_codec::image::{DecodeOptions, decode_image};
+
+        let tmp = TempDir::new("draw_rot_band");
+        let p1_txt = tmp.file("p1.txt");
+        let p2_txt = tmp.file("p2.txt");
+        let pdf = tmp.file("two.pdf");
+
+        // 40x20 page whose left half [0..20, 0..20] is black and right half [20..40, 0..20] is white.
+        fs::write(
+            &p1_txt,
+            "%%MediaBox 0 0 40 20\n\
+             0 0 0 rg 0 0 20 20 re f\n",
+        )
+        .expect("p1");
+        fs::write(
+            &p2_txt,
+            "%%MediaBox 0 0 40 20\n\
+             0 0 0 rg 20 0 20 20 re f\n",
+        )
+        .expect("p2");
+        let (code, _, err) = exec(&["create", "-o", &pdf, &p1_txt, &p2_txt]);
+        assert_eq!(code, EXIT_OK, "create stderr: {err}");
+
+        // 1. `draw -O depth=16` routes through raster writer and produces 16-bit PNG.
+        let png16 = tmp.file("deep.png");
+        let (code, _, err) = exec(&["draw", "-O", "depth=16", "-o", &png16, &pdf, "1"]);
+        assert_eq!(code, EXIT_OK, "draw depth=16 stderr: {err}");
+        let img16 = decode_image(
+            &fs::read(&png16).expect("read png16"),
+            &DecodeOptions::default(),
+        )
+        .expect("decode png16");
+        assert_eq!(img16.bits_per_component, 16);
+
+        // 2. `draw -B 4` streams multi-page banded PNGs page-by-page.
+        let banded_pat = tmp.file("band-%02d.png");
+        let (code, _, err) = exec(&["draw", "-B", "4", "-o", &banded_pat, &pdf]);
+        assert_eq!(code, EXIT_OK, "draw -B 4 stderr: {err}");
+        assert!(fs::metadata(tmp.file("band-01.png")).is_ok());
+        assert!(fs::metadata(tmp.file("band-02.png")).is_ok());
+
+        // 3. Clockwise 90-degree rotation parity across `draw`, `draw -B`, `convert`, and `muraster`:
+        // rotating a 40x20 page with a black left half 90 degrees clockwise yields a 20x40 image
+        // whose top half is black (0) and bottom half is white (255).
+        let rot_draw = tmp.file("rot_draw.png");
+        let rot_band = tmp.file("rot_band.png");
+        let rot_conv = tmp.file("rot_conv.png");
+        let rot_mur = tmp.file("rot_mur.png");
+
+        let (code, _, err) = exec(&[
+            "draw", "-r", "72", "-R", "90", "-c", "gray", "-o", &rot_draw, &pdf, "1",
+        ]);
+        assert_eq!(code, EXIT_OK, "draw -R 90 stderr: {err}");
+
+        let (code, _, err) = exec(&[
+            "draw", "-r", "72", "-B", "5", "-R", "90", "-c", "gray", "-o", &rot_band, &pdf, "1",
+        ]);
+        assert_eq!(code, EXIT_OK, "draw -B -R 90 stderr: {err}");
+
+        let (code, _, err) = exec(&[
+            "convert",
+            "-O",
+            "resolution=72,rotate=90,colorspace=gray",
+            "-o",
+            &rot_conv,
+            &pdf,
+            "1",
+        ]);
+        assert_eq!(code, EXIT_OK, "convert rotate=90 stderr: {err}");
+
+        let (code, _, err) = exec_muraster(&[
+            "-r", "72", "-R", "90", "-c", "gray", "-F", "png", "-o", &rot_mur, &pdf, "1",
+        ]);
+        assert_eq!(code, EXIT_OK, "muraster -R 90 stderr: {err}");
+
+        for (label, path) in [
+            ("draw", &rot_draw),
+            ("draw -B", &rot_band),
+            ("convert", &rot_conv),
+            ("muraster", &rot_mur),
+        ] {
+            let decoded = decode_image(&fs::read(path).expect("read"), &DecodeOptions::default())
+                .expect("decode");
+            assert_eq!((decoded.width, decoded.height), (20, 40), "{label} size");
+            let top_row = decoded.row(2).expect("top row");
+            let bottom_row = decoded.row(35).expect("bottom row");
+            assert_eq!(top_row[10], 0, "{label}: top half must be black");
+            assert_eq!(bottom_row[10], 255, "{label}: bottom half must be white");
+        }
     }
 }

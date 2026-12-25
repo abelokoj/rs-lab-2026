@@ -341,7 +341,7 @@ pub fn rewrite_pages(
 }
 
 /// Shows the content of a page to a filter without changing anything.
-pub(super) fn inspect_page(
+pub(crate) fn inspect_page(
     loader: &Loader,
     page: usize,
     filter: &mut dyn ContentFilter,

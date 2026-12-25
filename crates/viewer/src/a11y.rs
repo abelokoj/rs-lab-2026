@@ -69,6 +69,8 @@ pub enum A11yTarget {
     },
     /// Jump to snapshot history index.
     JumpHistory(usize),
+    /// Save unsaved edits and confirm active close/quit modal dialog.
+    SaveAndConfirmModal,
     /// Confirm active modal dialog.
     ConfirmModal,
     /// Dismiss active modal dialog.
@@ -466,7 +468,7 @@ impl AccessibilityTreeBuilder {
         };
 
         let page_idx = tab.viewport.current_page();
-        doc_node.set_label(format!("{} — Page {}", tab.title, tab.current_page_label()));
+        doc_node.set_label(format!("{} - Page {}", tab.title, tab.current_page_label()));
 
         if tab.document.needs_password() || tab.viewport.page_count() == 0 {
             nodes.push((DOCUMENT_NODE_ID, doc_node));
@@ -750,15 +752,40 @@ impl AccessibilityTreeBuilder {
             ModalDialog::ConfirmExternalUri { .. } => "Confirm External Link",
             ModalDialog::ConfirmRemoteFile { .. } => "Confirm Open Remote File",
             ModalDialog::ConfirmLaunch { .. } => "Confirm Launch Application",
-            ModalDialog::ConfirmQuitUnsaved { .. } => "Unsaved Changes",
+            ModalDialog::ConfirmCloseTab { .. } | ModalDialog::ConfirmQuitUnsaved { .. } => {
+                "Unsaved Changes"
+            }
             ModalDialog::JsConsentPrompt => "Enable Document JavaScript",
             ModalDialog::Pkcs12PasswordPrompt { .. } => "Certificate Password Required",
         };
         dialog.set_label(title);
 
+        if matches!(
+            modal,
+            ModalDialog::ConfirmCloseTab { .. } | ModalDialog::ConfirmQuitUnsaved { .. }
+        ) {
+            let save_id = self.alloc();
+            let mut save_btn = Node::new(Role::DefaultButton);
+            save_btn.set_label("Save");
+            save_btn.add_action(A11yAction::Click);
+            self.targets
+                .insert(save_id, A11yTarget::SaveAndConfirmModal);
+            dialog.push_child(save_id);
+            nodes.push((save_id, save_btn));
+        }
+
         let ok_id = self.alloc();
         let mut ok_btn = Node::new(Role::DefaultButton);
-        ok_btn.set_label("Confirm");
+        ok_btn.set_label(
+            if matches!(
+                modal,
+                ModalDialog::ConfirmCloseTab { .. } | ModalDialog::ConfirmQuitUnsaved { .. }
+            ) {
+                "Discard"
+            } else {
+                "Confirm"
+            },
+        );
         ok_btn.add_action(A11yAction::Click);
         self.targets.insert(ok_id, A11yTarget::ConfirmModal);
         dialog.push_child(ok_id);
@@ -899,6 +926,7 @@ impl AccessibilityTreeBuilder {
                     PlatformCommand::RequestRedraw,
                 ]
             }
+            A11yTarget::SaveAndConfirmModal => app.save_and_confirm_modal(),
             A11yTarget::ConfirmModal => app.confirm_modal(),
             A11yTarget::DismissModal => app.dismiss_modal(),
         }

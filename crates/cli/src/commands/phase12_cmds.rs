@@ -25,8 +25,9 @@ use rupdf_pdf::writer::{PdfWriteOptions, PdfWriter};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
+use crate::commands::draw::{OCR_TEMPLATE_FALLBACK_WARNING, resolve_ocr_model_dirs};
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::{RunIo, parse_hex_rgb, write_output_bytes};
+use crate::output_fmt::{RunIo, apply_parsed_resource_dirs, parse_hex_rgb, write_output_bytes};
 use crate::pages::parse_page_ranges;
 
 const BARCODE_SHORT: &str = "dc:F:t:o:r:R:e:s:q:p:";
@@ -59,6 +60,8 @@ const BARCODE_LONG: &[LongFlag] = &[
     LongFlag::value("max"),
     LongFlag::value("password"),
     LongFlag::switch("list-formats"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
 ];
 
 const OCR_SHORT: &str = "o:F:l:d:r:p:T:O:";
@@ -68,6 +71,7 @@ const OCR_LONG: &[LongFlag] = &[
     LongFlag::value("lang"),
     LongFlag::value("language"),
     LongFlag::value("models"),
+    LongFlag::value("model-dir"),
     LongFlag::value("scope"),
     LongFlag::value("engine"),
     LongFlag::value("font"),
@@ -79,6 +83,8 @@ const OCR_LONG: &[LongFlag] = &[
     LongFlag::switch("no-orientation"),
     LongFlag::value("ctc-beam"),
     LongFlag::value("password"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
 ];
 
 /// Runs `rupdf barcode`.
@@ -400,6 +406,7 @@ fn run_barcode_decode(parsed: &ParsedArgs, json_mode: bool, io: &mut RunIo<'_>) 
         if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
             open_opts = open_opts.with_password(pw);
         }
+        open_opts = apply_parsed_resource_dirs(open_opts, parsed)?;
         let doc = Document::open_with(input, &open_opts)?;
         if doc.needs_password() {
             return Err(CliError::runtime(format!(
@@ -661,19 +668,16 @@ pub(crate) fn run_ocr(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         None
     };
 
-    let mut store = ModelStore::with_default_paths();
-    let explicit_dirs: Vec<&str> = parsed
-        .values('d')
-        .iter()
-        .chain(parsed.long_values("models").iter())
-        .map(String::as_str)
-        .collect();
-    if !explicit_dirs.is_empty() {
-        store = ModelStore::new();
-        for dir in explicit_dirs {
-            store.add_directory(dir);
+    let model_dirs = resolve_ocr_model_dirs(&parsed);
+    let store = if model_dirs.is_empty() {
+        ModelStore::with_default_paths()
+    } else {
+        let mut custom = ModelStore::new();
+        for dir in &model_dirs {
+            custom.add_directory(dir);
         }
-    }
+        custom
+    };
 
     let engine_choice = parsed
         .long_value("engine")
@@ -684,17 +688,30 @@ pub(crate) fn run_ocr(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             store.load_bundle(&ocr_opts.language, &Limits::default())?;
             (Box::new(NeuralOcrEngine::new(store)), "neural")
         }
-        "template" => (build_template_engine(custom_font.as_ref())?, "template"),
-        "auto" => {
-            if store
-                .load_bundle(&ocr_opts.language, &Limits::default())
-                .is_ok()
-            {
-                (Box::new(NeuralOcrEngine::new(store)), "neural")
-            } else {
+        "template" => {
+            if custom_font.is_none() {
+                writeln!(io.stderr, "warning: {OCR_TEMPLATE_FALLBACK_WARNING}")?;
+                ocr_opts.diagnostics.warn(OCR_TEMPLATE_FALLBACK_WARNING);
+            }
+            (build_template_engine(custom_font.as_ref())?, "template")
+        }
+        "auto" => match store.load_bundle(&ocr_opts.language, &Limits::default()) {
+            Ok(_) => (Box::new(NeuralOcrEngine::new(store)), "neural"),
+            Err(err) if !model_dirs.is_empty() => {
+                return Err(CliError::runtime(format!(
+                    "no matching OCR model bundle for '{}' found in {:?}: {err}",
+                    ocr_opts.language.canonical_string(),
+                    model_dirs
+                )));
+            }
+            Err(_) => {
+                if custom_font.is_none() {
+                    writeln!(io.stderr, "warning: {OCR_TEMPLATE_FALLBACK_WARNING}")?;
+                    ocr_opts.diagnostics.warn(OCR_TEMPLATE_FALLBACK_WARNING);
+                }
                 (build_template_engine(custom_font.as_ref())?, "template")
             }
-        }
+        },
         other => {
             return Err(CliError::usage(format!(
                 "invalid --engine {other:?}; expected auto, neural, or template"
@@ -706,6 +723,7 @@ pub(crate) fn run_ocr(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
         open_opts = open_opts.with_password(pw);
     }
+    open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
     let doc = Document::open_with(input, &open_opts)?;
     if doc.needs_password() {
         return Err(CliError::runtime(format!(
@@ -716,7 +734,7 @@ pub(crate) fn run_ocr(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let pages = parse_page_ranges(page_specs, page_count)?;
 
     let threads = parsed.parse_u32('T')?.map(|n| n as usize);
-    let ocr_result = if let Some(num_threads) = threads.filter(|&n| n > 0) {
+    let mut ocr_result = if let Some(num_threads) = threads.filter(|&n| n > 0) {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .build()
@@ -739,6 +757,11 @@ pub(crate) fn run_ocr(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             custom_font.as_ref(),
         )?
     };
+    for extra_warn in ocr_opts.diagnostics.take() {
+        if !ocr_result.warnings.contains(&extra_warn) {
+            ocr_result.warnings.push(extra_warn);
+        }
+    }
 
     let mut write_opts = OcrWriteOptions::default();
     write_opts.layer_font = custom_font;

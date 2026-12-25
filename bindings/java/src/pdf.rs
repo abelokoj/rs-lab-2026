@@ -13,6 +13,7 @@ use rupdf_barcode::{
     decode_page, decode_pixmap, encode,
 };
 use rupdf_core::{CancelToken, Matrix, Rect};
+use rupdf_font::FontLibrary;
 use rupdf_ocr::{OcrEngine, OcrOptions, TemplateOcrEngine};
 use rupdf_pdf::content::{Recolorer, Sanitizer, TargetColors, TextOutliner, rewrite_pages};
 use rupdf_pdf::interactive::{
@@ -1538,6 +1539,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_storyNew<'local>(
             let markup = read_string(env, &html, "html")?;
             let css = read_opt_string(env, &user_css)?;
             let mut opts = ReflowOpenOptions::default();
+            opts.fonts = Arc::new(FontLibrary::new().with_system_fonts());
             if em.is_finite() && em > 0.0 {
                 opts.layout.font_size = em;
             }

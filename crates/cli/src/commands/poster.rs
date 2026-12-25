@@ -1,4 +1,4 @@
-//! `rupdf poster` — split large PDF pages into printable tiled poster grids.
+//! `rupdf poster` -- split large PDF pages into printable tiled poster grids.
 
 use std::fs;
 use std::sync::Arc;
@@ -15,7 +15,11 @@ use crate::output_fmt::RunIo;
 use crate::pages::parse_page_ranges;
 
 const POSTER_SHORT: &str = "p:x:y:rm:";
-const POSTER_LONG: &[LongFlag] = &[LongFlag::switch("bottom-up")];
+const POSTER_LONG: &[LongFlag] = &[
+    LongFlag::switch("bottom-up"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
+];
 
 /// Runs the `poster` command.
 ///

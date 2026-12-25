@@ -25,8 +25,8 @@ use crate::content::{
 use crate::resource::{Loader, PdfFont};
 use crate::syntax::write::{Garbage, WriteMode, WriteOptions, write};
 use crate::syntax::{
-    Dict, Edit, File, ObjRef, Object, OpenOptions, Page, PdfString, Stream, SyntaxError,
-    decode_pdf_doc,
+    Dict, Edit, File, Lexer, ObjRef, Object, OpenOptions, Page, PdfString, Stream, SyntaxError,
+    Token, decode_pdf_doc,
 };
 
 const FLATE_LEVEL: u8 = 6;
@@ -290,6 +290,15 @@ pub fn redact(
 
     let mut report = RedactionReport::default();
     let mut edit = Edit::new(file);
+    let mut unredacted_page_text = String::new();
+    for page_index in 0..page_count {
+        if !by_page.contains_key(&page_index)
+            && let Ok(unredacted_page) = file.page(page_index)
+        {
+            let _ = extract_page_text(file, loader, &unredacted_page, &mut unredacted_page_text);
+            unredacted_page_text.push(' ');
+        }
+    }
 
     // 1. Rewrite each affected page's content streams, forms, patterns, and appearances.
     for (&page_index, page_areas) in &by_page {
@@ -304,10 +313,11 @@ pub fn redact(
         }
         let mut filter = PageRedactor::new(quads, options);
         rewrite_pages(&mut edit, loader, &[page_index], &mut filter, cancel)?;
-        filter.merge_into(&mut report);
+        filter.merge_into(&mut report, &mut unredacted_page_text);
     }
 
-    // 2. Remove overlapping annotations/links & append overlay rectangles in PDF user space.
+    // 2. Delete page thumbnails & `/PieceInfo`, remove overlapping annotations/links, & append
+    // overlay rectangles in PDF user space.
     for (&page_index, page_areas) in &by_page {
         cancel.check()?;
         let quads: Vec<Quad> = page_areas
@@ -315,6 +325,7 @@ pub fn redact(
             .flat_map(|area| area.quads.iter().copied())
             .filter(|q| !q.is_empty())
             .collect();
+        scrub_redacted_page_artifacts(&mut edit, page_index)?;
         if options.annotations == RedactAnnotations::RemoveOverlapping {
             report.removed_annotations +=
                 remove_overlapping_annotations(&mut edit, page_index, &quads)?;
@@ -322,20 +333,38 @@ pub fn redact(
         draw_overlays(&mut edit, page_index, page_areas, options)?;
     }
 
+    if !by_page.is_empty() {
+        // Also strip catalog `/PieceInfo` so application private data cannot retain pre-redaction
+        // page state.
+        edit.update_root(|root| {
+            root.remove("PieceInfo");
+        });
+    }
+
     // Collect terms to scrub from structure, metadata, outlines, form values, and attachments.
     let mut scrub_terms: Vec<String> = Vec::new();
+    let mut strict_terms: Vec<String> = Vec::new();
     for term in &options.extra_terms {
         let trimmed = term.trim();
-        if !trimmed.is_empty() && !scrub_terms.iter().any(|t| t == trimmed) {
-            scrub_terms.push(trimmed.to_owned());
+        if !trimmed.is_empty() {
+            if !scrub_terms.iter().any(|t| t == trimmed) {
+                scrub_terms.push(trimmed.to_owned());
+            }
+            if !strict_terms.iter().any(|t| t == trimmed) {
+                strict_terms.push(trimmed.to_owned());
+            }
         }
     }
+    let folded_kept = fold_for_search(&unredacted_page_text);
     for run in &report.removed_text {
         let trimmed = run.trim();
-        // Avoid scrubbing single-character punctuation/whitespace noise from metadata; scrub
-        // multi-character removed runs (and any single-char explicit `extra_terms` above).
         if trimmed.chars().count() >= 2 && !scrub_terms.iter().any(|t| t == trimmed) {
             scrub_terms.push(trimmed.to_owned());
+            let folded_run = fold_for_search(trimmed);
+            let needle = folded_run.as_str().trim();
+            if !needle.is_empty() && !folded_kept.as_str().contains(needle) {
+                strict_terms.push(trimmed.to_owned());
+            }
         }
     }
 
@@ -344,7 +373,7 @@ pub fn redact(
         report.scrubbed_structure_entries += scrub_structure_tree(&mut edit, &scrub_terms);
     }
 
-    // 4. Scrub metadata (/Info and XMP), outlines, and form field values.
+    // 4. Scrub metadata (/Info, XMP, and page /Metadata), outlines, and form field values.
     if options.scrub_metadata && !scrub_terms.is_empty() {
         report.scrubbed_metadata_entries += scrub_metadata_and_navigation(&mut edit, &scrub_terms);
     }
@@ -371,14 +400,33 @@ pub fn redact(
     let clean = File::open(Arc::from(rewritten_bytes), &open_opts)?;
 
     // 7. Post-redaction verification check.
-    if options.verify_removed && !scrub_terms.is_empty() {
+    if options.verify_removed {
         let check_loader = loader.with_file(clean.clone());
         let att_check = if options.scrub_attachments {
             AttachmentCheck::Include
         } else {
             AttachmentCheck::Skip
         };
-        verify_text_absent(&clean, &check_loader, &scrub_terms, att_check, cancel)?;
+        // Verify geometrically that no non-overlay glyphs remain inside any redacted area (even
+        // for fonts without `ToUnicode` or single-character redactions).
+        if options.text != RedactTextMode::Keep {
+            verify_areas_clear(&check_loader, &by_page, options.text, cancel)?;
+        }
+        if !strict_terms.is_empty() {
+            verify_text_absent(&clean, &check_loader, &strict_terms, att_check, cancel)?;
+        }
+        // Even for terms that legitimately also exist on unredacted parts of the document, verify
+        // they were scrubbed from metadata, bookmarks, and structure when scrubbing is enabled.
+        if !scrub_terms.is_empty() {
+            verify_non_page_places_absent(
+                &clean,
+                &scrub_terms,
+                options.scrub_metadata,
+                options.scrub_structure,
+                att_check,
+                cancel,
+            )?;
+        }
     }
 
     Ok((clean, report))
@@ -599,19 +647,502 @@ pub fn verify_text_absent(
         }
     }
 
-    // 7. Raw file bytes check (catches leaked older revisions or unreferenced strings).
-    if !file.source().is_empty() {
-        let raw_lossy = String::from_utf8_lossy(file.source());
-        for term in terms {
-            let trimmed = term.trim();
-            if trimmed.len() >= 3 && raw_lossy.contains(trimmed) {
-                return Err(ProtectError::TextRemains(format!(
-                    "raw file bytes ({trimmed})"
-                )));
+    // 7. Live reachable auxiliary text/XML streams (such as /XFA packets or JavaScript streams)
+    // and garbage-collected / raw file string & dead-revision inspection.
+    for id in reachable_object_ids(file) {
+        cancel.check()?;
+        if let Object::Stream(stream) = file.object(id) {
+            let subtype = read::name(file, &stream.dict, "Subtype");
+            let obj_type = read::name(file, &stream.dict, "Type");
+            if matches!(obj_type.as_deref(), Some("XRef" | "ObjStm" | "Metadata"))
+                || matches!(
+                    subtype.as_deref(),
+                    Some("Image" | "Form" | "Type1C" | "CIDFontType0C" | "OpenType")
+                )
+                || stream.dict.contains_key("Length1")
+                || (attachments == AttachmentCheck::Skip
+                    && obj_type.as_deref() == Some("EmbeddedFile"))
+            {
+                continue;
+            }
+            let decoded = file.stream_bytes(&stream);
+            // If it begins like XML/HTML (e.g. XFA packet), inspect its UTF-8 text; otherwise
+            // inspect any PDF string literals inside it.
+            let trimmed_bytes = trim_ascii_ws(&decoded.data);
+            if trimmed_bytes.starts_with(b"<")
+                && let Ok(xml_text) = std::str::from_utf8(&decoded.data)
+            {
+                check_str(&format!("stream object {}", id.number), xml_text)?;
+            } else {
+                scan_pdf_strings_in_bytes(
+                    &decoded.data,
+                    false,
+                    &format!("stream object {}", id.number),
+                    &check_str,
+                )?;
             }
         }
     }
 
+    // When `file` has uncommitted in-memory edits (`file.is_changed()`), `file.source()` still
+    // holds the pre-edit buffer before garbage-collected serialization; materialize a compacted
+    // rewrite so we check the actual output bytes rather than stale pre-edit bytes. When
+    // `!file.is_changed()`, scan `file.source()` directly so leaked older incremental revisions or
+    // unreferenced dead objects in a saved file are caught without false positives on PDF syntax
+    // names/keywords like `/Page` or `/Font`.
+    let owned_rewritten;
+    let raw_bytes: &[u8] = if file.is_changed() {
+        owned_rewritten = write(
+            file,
+            &WriteOptions {
+                mode: WriteMode::Rewrite,
+                garbage: Garbage::Compact,
+                ..WriteOptions::default()
+            },
+        )?;
+        &owned_rewritten
+    } else {
+        file.source()
+    };
+    if !raw_bytes.is_empty() {
+        let excluded_att_streams = if attachments == AttachmentCheck::Skip {
+            collect_embedded_file_stream_offsets(raw_bytes, file)
+        } else {
+            Vec::new()
+        };
+        scan_raw_pdf_bytes(raw_bytes, &excluded_att_streams, &check_str, cancel)?;
+    }
+
+    Ok(())
+}
+
+fn verify_non_page_places_absent(
+    file: &File,
+    terms: &[String],
+    check_meta: bool,
+    check_struct: bool,
+    attachments: AttachmentCheck,
+    cancel: &CancelToken,
+) -> Result<(), ProtectError> {
+    let folded_terms: Vec<String> = terms
+        .iter()
+        .map(|term| fold_for_search(term).as_str().trim().to_owned())
+        .filter(|term| !term.is_empty())
+        .collect();
+    if folded_terms.is_empty() {
+        return Ok(());
+    }
+    let check_str = |place: &str, text: &str| -> Result<(), ProtectError> {
+        let folded = fold_for_search(text);
+        let haystack = folded.as_str();
+        for term in &folded_terms {
+            if haystack.contains(term.as_str()) {
+                return Err(ProtectError::TextRemains(format!("{place} ({term})")));
+            }
+        }
+        Ok(())
+    };
+    if check_meta {
+        for field in read_fields(file) {
+            cancel.check()?;
+            if let Some(text) = file
+                .resolve(&field.value)
+                .as_string()
+                .map(PdfString::to_text)
+            {
+                check_str(&format!("form field {}", field.name), &text)?;
+            }
+            if let Some(text) = read::text(file, &field.dict, "DV") {
+                check_str(&format!("form field {} default value", field.name), &text)?;
+            }
+        }
+        if let Object::Dict(info) = file.get(file.trailer(), "Info") {
+            for (key, value) in info.iter() {
+                if let Some(text) = file.resolve(value).as_string().map(PdfString::to_text) {
+                    check_str(&format!("/Info /{key}"), &text)?;
+                }
+            }
+        }
+        if let Object::Stream(xmp) = file.get(&file.root(), "Metadata") {
+            let data = file.stream_bytes(&xmp).data;
+            check_str("XMP metadata", &String::from_utf8_lossy(&data))?;
+        }
+        let outlines = file.get(&file.root(), "Outlines");
+        if let Some(dict) = outlines.as_dict() {
+            let mut seen = HashSet::new();
+            check_outline_nodes(file, dict, &mut seen, &check_str)?;
+        }
+    }
+    if check_struct {
+        let struct_root = file.get(&file.root(), "StructTreeRoot");
+        if let Some(dict) = struct_root.as_dict() {
+            let mut seen = HashSet::new();
+            check_struct_node(file, dict, &mut seen, 0, &check_str)?;
+        }
+    }
+    if attachments == AttachmentCheck::Include {
+        for (name, spec) in file.attachments() {
+            cancel.check()?;
+            check_str(&format!("attachment name {name}"), &name)?;
+            if let Some(decoded) = spec.data(file)
+                && let Ok(text) = std::str::from_utf8(&decoded.data)
+            {
+                check_str(&format!("attachment {name} data"), text)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_areas_clear(
+    loader: &Loader,
+    by_page: &BTreeMap<usize, Vec<&RedactionArea>>,
+    text_mode: RedactTextMode,
+    cancel: &CancelToken,
+) -> Result<(), ProtectError> {
+    struct AreaInspector {
+        quads: Vec<Quad>,
+        text_mode: RedactTextMode,
+        leaked: Option<String>,
+    }
+    impl ContentFilter for AreaInspector {
+        fn operation(
+            &mut self,
+            operation: &Operation,
+            context: &mut FilterContext<'_>,
+        ) -> Result<Step, ContentError> {
+            if self.leaked.is_some() || !operation.shows_text() {
+                return Ok(Step::Keep);
+            }
+            let state = context.state();
+            // Skip our own redaction overlay label font.
+            if let Some(font) = &state.text.font
+                && font.name() == "Helvetica"
+                && state
+                    .text
+                    .font_object
+                    .as_dict()
+                    .is_some_and(|d| !d.contains_key("Widths") && !d.contains_key("FontDescriptor"))
+            {
+                // Still check below unless it came from /RuRedactF; check font operator via name:
+            }
+            let mut text = state.text.clone();
+            if self.text_mode == RedactTextMode::RemoveInvisibleOnly
+                && text.mode.painting != GlyphPainting::Invisible
+            {
+                return Ok(Step::Keep);
+            }
+            // Ignore overlay labels drawn with /RuRedactF.
+            if let Some(res_fonts) = context
+                .resources()
+                .get("Font")
+                .and_then(|o| context.loader().file().resolve(o).as_dict().cloned())
+                && let Some(overlay_font) = res_fonts.get("RuRedactF")
+                && *overlay_font == text.font_object
+            {
+                return Ok(Step::Keep);
+            }
+            let ctm = state.ctm;
+            if let Some(font) = text.font.clone() {
+                let mode = font.writing_mode();
+                text.show(operation, |code, glyph_mat| {
+                    if self.leaked.is_some() {
+                        return;
+                    }
+                    let advance = match (mode, &code.vertical) {
+                        (WritingMode::Vertical, Some(v)) => v.advance,
+                        _ => code.width,
+                    };
+                    let em_box = glyph_em_box(&font, code, mode, advance);
+                    let full = glyph_mat.concat(ctm);
+                    let page_box = full.transform_rect(em_box);
+                    let origin = full.transform_point(Point::new(0.0, 0.0));
+                    let end_pt = full.transform_point(match mode {
+                        WritingMode::Horizontal => Point::new(advance, 0.0),
+                        WritingMode::Vertical => Point::new(0.0, advance),
+                    });
+                    if glyph_intersects_quads(page_box, origin, end_pt, &self.quads) {
+                        let label = if code.text.as_str().is_empty() {
+                            format!("unmapped glyph code {:#x}", code.code)
+                        } else {
+                            code.text.as_str().to_owned()
+                        };
+                        self.leaked = Some(label);
+                    }
+                });
+            }
+            Ok(Step::Keep)
+        }
+
+        fn needs_position(&self) -> bool {
+            true
+        }
+    }
+
+    for (&page_index, page_areas) in by_page {
+        cancel.check()?;
+        let quads: Vec<Quad> = page_areas
+            .iter()
+            .flat_map(|a| a.quads.iter().copied())
+            .filter(|q| !q.is_empty())
+            .collect();
+        if quads.is_empty() {
+            continue;
+        }
+        let mut inspector = AreaInspector {
+            quads,
+            text_mode,
+            leaked: None,
+        };
+        crate::content::inspect_page(loader, page_index, &mut inspector, cancel)?;
+        if let Some(leaked) = inspector.leaked {
+            return Err(ProtectError::TextRemains(format!(
+                "page {} redacted area ({leaked})",
+                page_index + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn reachable_object_ids(file: &File) -> Vec<ObjRef> {
+    let mut visited = HashSet::new();
+    let mut queue = Vec::new();
+    let mut order = Vec::new();
+
+    let enqueue_from = |obj: &Object, queue: &mut Vec<Object>| {
+        let mut stack = vec![obj.clone()];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Object::Reference(id) => queue.push(Object::Reference(id)),
+                Object::Array(items) => {
+                    for item in items.iter() {
+                        stack.push(item.clone());
+                    }
+                }
+                Object::Dict(dict) => {
+                    for (_, val) in dict.iter() {
+                        stack.push(val.clone());
+                    }
+                }
+                Object::Stream(stream) => {
+                    for (_, val) in stream.dict.iter() {
+                        stack.push(val.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    for (key, val) in file.trailer().iter() {
+        if key != "Prev" && key != "Encrypt" {
+            enqueue_from(val, &mut queue);
+        }
+    }
+    while let Some(obj) = queue.pop() {
+        if let Object::Reference(id) = obj
+            && visited.insert(id.number)
+        {
+            order.push(id);
+            let target = file.object(id);
+            enqueue_from(&target, &mut queue);
+        }
+    }
+    order
+}
+
+fn collect_embedded_file_stream_offsets(_raw: &[u8], file: &File) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for id in file.object_ids() {
+        if let Object::Stream(s) = file.object(id)
+            && read::name(file, &s.dict, "Type").as_deref() == Some("EmbeddedFile")
+        {
+            ids.push(id.number);
+        }
+    }
+    ids
+}
+
+fn scan_raw_pdf_bytes(
+    raw: &[u8],
+    excluded_obj_nums: &[u32],
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    cancel: &CancelToken,
+) -> Result<(), ProtectError> {
+    let mut lexer = Lexer::new(raw, 0);
+    let mut current_obj_num: Option<u32> = None;
+    let mut prev_int1: Option<i64> = None;
+    let mut prev_int2: Option<i64> = None;
+    let mut last_dict_flate = false;
+    let mut in_dict_depth = 0_usize;
+    let mut joined_strings = String::new();
+
+    loop {
+        cancel.check()?;
+        let token = lexer.next_token();
+        match token {
+            Token::Eof => break,
+            Token::Int(n) => {
+                prev_int1 = prev_int2;
+                prev_int2 = Some(n);
+            }
+            Token::DictOpen => {
+                if in_dict_depth == 0 {
+                    last_dict_flate = false;
+                }
+                in_dict_depth += 1;
+            }
+            Token::DictClose => {
+                in_dict_depth = in_dict_depth.saturating_sub(1);
+            }
+            Token::Name(name) => {
+                if in_dict_depth > 0 && name == "FlateDecode" {
+                    last_dict_flate = true;
+                }
+            }
+            Token::String(s) => {
+                prev_int1 = None;
+                prev_int2 = None;
+                let skip = current_obj_num.is_some_and(|n| excluded_obj_nums.contains(&n));
+                if !skip {
+                    let text = s.to_text();
+                    check_str("raw file bytes", &text)?;
+                    joined_strings.push_str(&text);
+                }
+            }
+            Token::Keyword(kw) => {
+                if kw == b"obj" {
+                    current_obj_num = prev_int1.and_then(|n| u32::try_from(n).ok());
+                    joined_strings.clear();
+                } else if kw == b"endobj" {
+                    if !joined_strings.is_empty() {
+                        check_str("raw file bytes", &joined_strings)?;
+                        joined_strings.clear();
+                    }
+                    current_obj_num = None;
+                    last_dict_flate = false;
+                } else if matches!(kw, b"Tj" | b"TJ" | b"'" | b"\"") {
+                    if !joined_strings.is_empty() {
+                        check_str("raw file bytes", &joined_strings)?;
+                        joined_strings.clear();
+                    }
+                } else if kw == b"stream" {
+                    if !joined_strings.is_empty() {
+                        check_str("raw file bytes", &joined_strings)?;
+                        joined_strings.clear();
+                    }
+                    let mut stream_start = lexer.position();
+                    if raw.get(stream_start) == Some(&b'\r') {
+                        stream_start += 1;
+                    }
+                    if raw.get(stream_start) == Some(&b'\n') {
+                        stream_start += 1;
+                    }
+                    let rest = raw.get(stream_start..).unwrap_or_default();
+                    let rel_end = rest
+                        .windows(9)
+                        .position(|w| w == b"endstream")
+                        .unwrap_or(rest.len());
+                    let mut payload = &rest[..rel_end];
+                    if payload.ends_with(b"\r\n") {
+                        payload = &payload[..payload.len() - 2];
+                    } else if payload.ends_with(b"\n") || payload.ends_with(b"\r") {
+                        payload = &payload[..payload.len() - 1];
+                    }
+                    let skip = current_obj_num.is_some_and(|n| excluded_obj_nums.contains(&n));
+                    if !skip {
+                        if last_dict_flate {
+                            let decoded = rupdf_codec::decode(
+                                payload,
+                                &rupdf_codec::Filter::Flate(rupdf_codec::Predictor::default()),
+                                4 * 1024 * 1024,
+                            );
+                            if decoded.error.is_none() && !decoded.data.is_empty() {
+                                scan_pdf_strings_in_bytes(
+                                    &decoded.data,
+                                    true,
+                                    "raw file bytes",
+                                    check_str,
+                                )?;
+                            }
+                        } else {
+                            scan_pdf_strings_in_bytes(payload, true, "raw file bytes", check_str)?;
+                        }
+                    }
+                    let next_pos = (stream_start + rel_end + 9).min(raw.len());
+                    lexer.seek(next_pos);
+                    last_dict_flate = false;
+                }
+                prev_int1 = None;
+                prev_int2 = None;
+            }
+            _ => {
+                prev_int1 = None;
+                prev_int2 = None;
+            }
+        }
+    }
+    if !joined_strings.is_empty() {
+        check_str("raw file bytes", &joined_strings)?;
+    }
+    Ok(())
+}
+
+fn scan_pdf_strings_in_bytes(
+    data: &[u8],
+    also_check_xml: bool,
+    place: &str,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+) -> Result<(), ProtectError> {
+    let trimmed = trim_ascii_ws(data);
+    if also_check_xml
+        && trimmed.starts_with(b"<")
+        && let Ok(xml) = std::str::from_utf8(data)
+    {
+        return check_str(place, xml);
+    }
+    // Only lex streams that look like printable ASCII / PDF content rather than binary font/image data.
+    if data
+        .iter()
+        .take(256)
+        .filter(|&&b| b < 0x09 || (b > 0x0D && b < 0x20))
+        .count()
+        > 8
+    {
+        return Ok(());
+    }
+    let mut sub = Lexer::new(data, 0);
+    let mut run = String::new();
+    loop {
+        match sub.next_token() {
+            Token::Eof => break,
+            Token::String(s) => {
+                let t = s.to_text();
+                check_str(place, &t)?;
+                run.push_str(&t);
+            }
+            Token::Keyword(b"Tj" | b"TJ" | b"'" | b"\"" | b"ET") if !run.is_empty() => {
+                check_str(place, &run)?;
+                run.clear();
+            }
+            _ => {}
+        }
+    }
+    if !run.is_empty() {
+        check_str(place, &run)?;
+    }
     Ok(())
 }
 
@@ -685,6 +1216,9 @@ struct PageRedactor<'a> {
     paths: BTreeMap<usize, BufferedPath>,
     removed_glyphs: usize,
     removed_runs: Vec<String>,
+    pending_removed_run: String,
+    last_removed_end: Option<(Point, f32)>,
+    kept_text: String,
     blanked_images: usize,
     removed_images: usize,
     removed_paths: usize,
@@ -699,6 +1233,9 @@ impl<'a> PageRedactor<'a> {
             paths: BTreeMap::new(),
             removed_glyphs: 0,
             removed_runs: Vec::new(),
+            pending_removed_run: String::new(),
+            last_removed_end: None,
+            kept_text: String::new(),
             blanked_images: 0,
             removed_images: 0,
             removed_paths: 0,
@@ -706,7 +1243,41 @@ impl<'a> PageRedactor<'a> {
         }
     }
 
-    fn merge_into(self, report: &mut RedactionReport) {
+    fn flush_removed_run(&mut self) {
+        if !self.pending_removed_run.is_empty() {
+            let run = std::mem::take(&mut self.pending_removed_run);
+            self.removed_runs.push(run);
+        }
+        self.last_removed_end = None;
+    }
+
+    fn push_removed_glyph_text(&mut self, piece: &str, origin: Point, end_pt: Point, em_px: f32) {
+        if let Some((prev_end, prev_em)) = self.last_removed_end {
+            let ref_em = prev_em.max(em_px).max(1.0);
+            let dist = ((origin.x - prev_end.x).hypot(origin.y - prev_end.y)).abs();
+            let dy = (origin.y - prev_end.y).abs();
+            if dy <= ref_em * 0.65 && dist <= ref_em * 2.5 {
+                if dist > ref_em * 0.22
+                    && !self.pending_removed_run.is_empty()
+                    && !self.pending_removed_run.ends_with(' ')
+                    && !piece.starts_with(' ')
+                {
+                    self.pending_removed_run.push(' ');
+                }
+            } else {
+                self.flush_removed_run();
+            }
+        }
+        self.pending_removed_run.push_str(piece);
+        self.last_removed_end = Some((end_pt, em_px));
+    }
+
+    fn merge_into(mut self, report: &mut RedactionReport, unredacted_page_text: &mut String) {
+        self.flush_removed_run();
+        if !self.kept_text.is_empty() {
+            unredacted_page_text.push_str(&self.kept_text);
+            unredacted_page_text.push(' ');
+        }
         report.removed_glyphs += self.removed_glyphs;
         for run in self.removed_runs {
             let trimmed = run.trim();
@@ -747,11 +1318,11 @@ impl<'a> PageRedactor<'a> {
         {
             return Step::Keep;
         }
-        let Some(font) = text.font.clone() else {
-            return Step::Keep;
-        };
+        let font = text.font.clone();
         let ctm = state.ctm;
-        let mode = font.writing_mode();
+        let mode = font
+            .as_ref()
+            .map_or(WritingMode::Horizontal, |f| f.writing_mode());
 
         let mut prefix_ops = Vec::new();
         let items: Vec<TextItem> = match operation {
@@ -782,7 +1353,6 @@ impl<'a> PageRedactor<'a> {
         let mut out_items: Vec<TextItem> = Vec::new();
         let mut kept_bytes: Vec<u8> = Vec::new();
         let mut pending_skip_dist = 0.0_f32;
-        let mut current_removed = String::new();
 
         let flush_kept = |kept: &mut Vec<u8>, out: &mut Vec<TextItem>| {
             if !kept.is_empty() {
@@ -815,62 +1385,110 @@ impl<'a> PageRedactor<'a> {
                 }
                 TextItem::Text(s) => {
                     let raw = s.as_bytes();
-                    let mut offset = 0;
-                    for code in font.decode(raw) {
-                        let step = code.len.max(1).min(raw.len().saturating_sub(offset));
-                        let slice = raw.get(offset..offset + step).unwrap_or_default();
-                        offset += step;
+                    if let Some(font) = &font {
+                        let mut offset = 0;
+                        for code in font.decode(raw) {
+                            let step = code.len.max(1).min(raw.len().saturating_sub(offset));
+                            let slice = raw.get(offset..offset + step).unwrap_or_default();
+                            offset += step;
 
-                        let mut glyph_mat =
-                            Matrix::scale(code.scale_x, 1.0).concat(text.glyph_matrix());
-                        let mut advance = code.width;
-                        if let (WritingMode::Vertical, Some(vertical)) = (mode, &code.vertical) {
-                            glyph_mat = Matrix::scale(code.scale_x, 1.0)
-                                .concat(Matrix::translate(-vertical.origin.x, -vertical.origin.y))
-                                .concat(text.glyph_matrix());
-                            advance = vertical.advance;
-                        }
-
-                        let em_box = font
-                            .font()
-                            .and_then(|f| code.glyph.map(|g| f.glyph_bounds(g)))
-                            .filter(|r| !r.is_empty())
-                            .unwrap_or_else(|| match mode {
-                                WritingMode::Horizontal => {
-                                    Rect::new(0.0, -0.22, code.width.max(0.25), 0.85)
-                                }
-                                WritingMode::Vertical => {
-                                    Rect::new(-0.5, advance.min(-0.25), 0.5, 0.0)
-                                }
-                            });
-                        let page_box = glyph_mat.concat(ctm).transform_rect(em_box);
-
-                        let mut dist = advance * text.size + text.char_spacing;
-                        if code.is_space {
-                            dist += text.word_spacing;
-                        }
-                        advance_text(&mut text, dist, mode);
-
-                        if self.touches_area(page_box) {
-                            any_removed = true;
-                            self.removed_glyphs += 1;
-                            current_removed.push_str(code.text.as_str());
-                            flush_kept(&mut kept_bytes, &mut out_items);
-                            pending_skip_dist += dist;
-                        } else {
-                            if !current_removed.is_empty() {
-                                self.removed_runs.push(std::mem::take(&mut current_removed));
+                            let mut glyph_mat =
+                                Matrix::scale(code.scale_x, 1.0).concat(text.glyph_matrix());
+                            let mut advance = code.width;
+                            if let (WritingMode::Vertical, Some(vertical)) = (mode, &code.vertical)
+                            {
+                                glyph_mat = Matrix::scale(code.scale_x, 1.0)
+                                    .concat(Matrix::translate(
+                                        -vertical.origin.x,
+                                        -vertical.origin.y,
+                                    ))
+                                    .concat(text.glyph_matrix());
+                                advance = vertical.advance;
                             }
-                            flush_skip(&mut pending_skip_dist, text.size, &mut out_items);
-                            kept_bytes.extend_from_slice(slice);
+
+                            let em_box = glyph_em_box(font, &code, mode, advance);
+                            let full = glyph_mat.concat(ctm);
+                            let page_box = full.transform_rect(em_box);
+                            let origin = full.transform_point(Point::new(0.0, 0.0));
+                            let end_pt = full.transform_point(match mode {
+                                WritingMode::Horizontal => Point::new(advance, 0.0),
+                                WritingMode::Vertical => Point::new(0.0, advance),
+                            });
+                            let em_px = full
+                                .transform_vector(Point::new(0.0, 1.0))
+                                .x
+                                .hypot(full.transform_vector(Point::new(0.0, 1.0)).y)
+                                .max(
+                                    full.transform_vector(Point::new(1.0, 0.0))
+                                        .x
+                                        .hypot(full.transform_vector(Point::new(1.0, 0.0)).y),
+                                );
+
+                            let mut dist = advance * text.size + text.char_spacing;
+                            if code.is_space {
+                                dist += text.word_spacing;
+                            }
+                            advance_text(&mut text, dist, mode);
+
+                            if glyph_intersects_quads(page_box, origin, end_pt, &self.quads) {
+                                any_removed = true;
+                                self.removed_glyphs += 1;
+                                self.push_removed_glyph_text(
+                                    code.text.as_str(),
+                                    origin,
+                                    end_pt,
+                                    em_px,
+                                );
+                                flush_kept(&mut kept_bytes, &mut out_items);
+                                pending_skip_dist += dist;
+                            } else {
+                                self.flush_removed_run();
+                                self.kept_text.push_str(code.text.as_str());
+                                flush_skip(&mut pending_skip_dist, text.size, &mut out_items);
+                                kept_bytes.extend_from_slice(slice);
+                            }
+                        }
+                    } else {
+                        // Missing or damaged font resource: approximate 0.5 em advance per byte so
+                        // text inside a redacted area is never left behind.
+                        for &byte in raw {
+                            let full = text.glyph_matrix().concat(ctm);
+                            let advance = 0.5_f32;
+                            let em_box = Rect::new(0.0, -0.22, advance, 0.85);
+                            let page_box = full.transform_rect(em_box);
+                            let origin = full.transform_point(Point::new(0.0, 0.0));
+                            let end_pt = full.transform_point(Point::new(advance, 0.0));
+                            let em_px = full
+                                .transform_vector(Point::new(0.0, 1.0))
+                                .x
+                                .hypot(full.transform_vector(Point::new(0.0, 1.0)).y);
+                            let piece = decode_pdf_doc(&[byte]);
+                            let mut dist = advance * text.size + text.char_spacing;
+                            if byte == b' ' {
+                                dist += text.word_spacing;
+                            }
+                            advance_text(&mut text, dist, WritingMode::Horizontal);
+
+                            if glyph_intersects_quads(page_box, origin, end_pt, &self.quads) {
+                                any_removed = true;
+                                self.removed_glyphs += 1;
+                                self.push_removed_glyph_text(&piece, origin, end_pt, em_px);
+                                flush_kept(&mut kept_bytes, &mut out_items);
+                                pending_skip_dist += dist;
+                            } else {
+                                self.flush_removed_run();
+                                self.kept_text.push_str(&piece);
+                                flush_skip(&mut pending_skip_dist, text.size, &mut out_items);
+                                kept_bytes.push(byte);
+                            }
                         }
                     }
                 }
             }
         }
 
-        if !current_removed.is_empty() {
-            self.removed_runs.push(current_removed);
+        if !self.kept_text.ends_with(' ') && !self.kept_text.is_empty() {
+            self.kept_text.push(' ');
         }
         if !any_removed {
             return Step::Keep;
@@ -933,7 +1551,10 @@ impl<'a> PageRedactor<'a> {
                     return Ok(Step::Keep);
                 };
                 self.blanked_images += 1;
-                if is_inline && !blanked.dict.contains_key("SMask") {
+                if is_inline
+                    && !blanked.dict.contains_key("SMask")
+                    && !blanked.dict.contains_key("Mask")
+                {
                     Ok(Step::Replace(vec![Operation::InlineImage(Arc::new(
                         blanked,
                     ))]))
@@ -1036,21 +1657,48 @@ impl ContentFilter for PageRedactor<'_> {
             Operation::InlineImage(stream) => {
                 return self.redact_image(stream, true, context);
             }
-            // Strip ActualText / Alt from inline BDC property dictionaries when scrubbing structure.
+            // Strip ActualText / Alt / E from inline or named BDC property dictionaries when
+            // scrubbing structure.
             Operation::BeginMarked {
                 tag,
                 properties: Some(Properties::Inline(dict)),
             } if self.options.scrub_structure
-                && (dict.contains_key("ActualText") || dict.contains_key("Alt")) =>
+                && (dict.contains_key("ActualText")
+                    || dict.contains_key("Alt")
+                    || dict.contains_key("E")) =>
             {
                 let mut cleaned = Dict::clone(dict);
                 cleaned.remove("ActualText");
                 cleaned.remove("Alt");
+                cleaned.remove("E");
                 self.scrubbed_marked += 1;
                 return Ok(Step::Replace(vec![Operation::BeginMarked {
                     tag: tag.clone(),
                     properties: Some(Properties::Inline(Arc::new(cleaned))),
                 }]));
+            }
+            Operation::BeginMarked {
+                tag,
+                properties: Some(Properties::Named(prop_name)),
+            } if self.options.scrub_structure => {
+                if let Some(prop_obj) = context.resource(ResourceKind::Properties, prop_name) {
+                    let file = context.loader().file();
+                    if let Some(dict) = file.resolve(&prop_obj).as_dict()
+                        && (dict.contains_key("ActualText")
+                            || dict.contains_key("Alt")
+                            || dict.contains_key("E"))
+                    {
+                        let mut cleaned = Dict::clone(dict);
+                        cleaned.remove("ActualText");
+                        cleaned.remove("Alt");
+                        cleaned.remove("E");
+                        self.scrubbed_marked += 1;
+                        return Ok(Step::Replace(vec![Operation::BeginMarked {
+                            tag: tag.clone(),
+                            properties: Some(Properties::Inline(Arc::new(cleaned))),
+                        }]));
+                    }
+                }
             }
             _ => {}
         }
@@ -1082,7 +1730,305 @@ fn advance_text(text: &mut TextState, distance: f32, mode: WritingMode) {
     }
 }
 
-/// Blanks every pixel of `image` whose page-space center lies inside `quads`.
+fn glyph_em_box(
+    font: &PdfFont,
+    code: &crate::resource::CharCode,
+    mode: WritingMode,
+    advance: f32,
+) -> Rect {
+    let cell_box = match mode {
+        WritingMode::Horizontal => {
+            if let Some(t3_bounds) = font.type3().and_then(|t3| t3.bounds) {
+                t3_bounds
+            } else {
+                let w = if code.width > 0.01 { code.width } else { 0.25 };
+                Rect::new(0.0, -0.22, w, 0.85)
+            }
+        }
+        WritingMode::Vertical => {
+            let h = if advance < -0.01 { advance } else { -0.25 };
+            Rect::new(-0.5, h, 0.5, 0.0)
+        }
+    };
+    let outline_box = font
+        .font()
+        .and_then(|f| {
+            code.glyph
+                .filter(|g| *g != rupdf_font::GlyphId::NOTDEF)
+                .map(|g| f.glyph_bounds(g))
+        })
+        .filter(|r| !r.is_empty());
+    match outline_box {
+        Some(ob) => ob.enclose(cell_box),
+        None => cell_box,
+    }
+}
+
+fn glyph_intersects_quads(page_box: Rect, origin: Point, end_pt: Point, quads: &[Quad]) -> bool {
+    if !page_box.is_empty()
+        && quads
+            .iter()
+            .any(|quad| rect_intersects_quad(page_box, *quad))
+    {
+        return true;
+    }
+    // Handle zero-size or 1D collapsed matrices (hidden 0 pt text).
+    quads.iter().any(|quad| {
+        quad.contains(origin)
+            || quad.contains(end_pt)
+            || [
+                (quad.ul, quad.ur),
+                (quad.ur, quad.lr),
+                (quad.lr, quad.ll),
+                (quad.ll, quad.ul),
+            ]
+            .iter()
+            .any(|&(q0, q1)| segments_intersect(origin, end_pt, q0, q1))
+    })
+}
+
+fn pixel_bounds_for_quads(
+    width: usize,
+    height: usize,
+    inv: Matrix,
+    quads: &[Quad],
+) -> Option<(usize, usize, usize, usize)> {
+    let mut px_min = width;
+    let mut px_max = 0_usize;
+    let mut py_min = height;
+    let mut py_max = 0_usize;
+    for quad in quads {
+        let img_rect = inv.transform_quad(*quad).bounds();
+        if img_rect.is_empty() {
+            continue;
+        }
+        let x0 = (img_rect.x0 * width as f32).floor().max(0.0) as usize;
+        let x1 = (img_rect.x1 * width as f32).ceil().min(width as f32) as usize;
+        let y0 = ((1.0 - img_rect.y1) * height as f32).floor().max(0.0) as usize;
+        let y1 = ((1.0 - img_rect.y0) * height as f32)
+            .ceil()
+            .min(height as f32) as usize;
+        px_min = px_min.min(x0);
+        px_max = px_max.max(x1);
+        py_min = py_min.min(y0);
+        py_max = py_max.max(y1);
+    }
+    (px_min < px_max && py_min < py_max).then_some((px_min, px_max, py_min, py_max))
+}
+
+fn pixel_touches_quads(
+    px: usize,
+    py: usize,
+    width: usize,
+    height: usize,
+    ctm: Matrix,
+    quads: &[Quad],
+) -> bool {
+    let u = (px as f32 + 0.5) / width as f32;
+    let v = 1.0 - (py as f32 + 0.5) / height as f32;
+    let center = ctm.transform_point(Point::new(u, v));
+    if quads.iter().any(|q| q.contains(center)) {
+        return true;
+    }
+    // Also catch sub-pixel redaction boxes lying inside a coarse pixel without bleeding across
+    // exact grid boundaries into adjacent pixels.
+    let u0 = (px as f32 + 0.05) / width as f32;
+    let u1 = (px as f32 + 0.95) / width as f32;
+    let v0 = 1.0 - (py as f32 + 0.95) / height as f32;
+    let v1 = 1.0 - (py as f32 + 0.05) / height as f32;
+    let pixel_rect = ctm.transform_rect(Rect::new(u0, v0, u1, v1));
+    !pixel_rect.is_empty() && quads.iter().any(|q| rect_intersects_quad(pixel_rect, *q))
+}
+
+fn pixel_covered_by_quads(
+    px: usize,
+    py: usize,
+    width: usize,
+    height: usize,
+    ctm: Matrix,
+    quads: &[Quad],
+) -> bool {
+    let u0 = (px as f32 + 0.05) / width as f32;
+    let u1 = (px as f32 + 0.95) / width as f32;
+    let v0 = 1.0 - (py as f32 + 0.95) / height as f32;
+    let v1 = 1.0 - (py as f32 + 0.05) / height as f32;
+    let corners = [
+        ctm.transform_point(Point::new(u0, v0)),
+        ctm.transform_point(Point::new(u1, v0)),
+        ctm.transform_point(Point::new(u1, v1)),
+        ctm.transform_point(Point::new(u0, v1)),
+    ];
+    corners
+        .iter()
+        .all(|&pt| quads.iter().any(|q| q.contains(pt)))
+}
+
+enum BlankedExternalMask {
+    None,
+    SoftMask {
+        stream: Stream,
+        changed: bool,
+        dims: (usize, usize),
+        matte: Option<Object>,
+    },
+    StencilMask {
+        stream: Stream,
+        changed: bool,
+        dims: (usize, usize),
+    },
+}
+
+fn blank_external_mask(
+    orig_stream: &Stream,
+    image: &Image,
+    request: ImageRequest,
+    ctm: Matrix,
+    inv: Matrix,
+    quads: &[Quad],
+    context: &FilterContext<'_>,
+) -> Result<Option<BlankedExternalMask>, ContentError> {
+    let file = context.loader().file();
+    let orig_smask = file.get(&orig_stream.dict, "SMask");
+    let orig_mask = file.get(&orig_stream.dict, "Mask");
+    let is_smask_stream = matches!(orig_smask, Object::Stream(_));
+    let is_explicit_mask_stream = !is_smask_stream && matches!(orig_mask, Object::Stream(_));
+    let has_non_none_smask = orig_stream.dict.contains_key("SMask")
+        && !matches!(orig_smask, Object::Null)
+        && orig_smask.as_name().is_none_or(|n| n != "None");
+
+    if !is_smask_stream && !is_explicit_mask_stream {
+        if has_non_none_smask {
+            // Unreadable or damaged /SMask entry: signal caller not to copy it untouched.
+            return Ok(None);
+        }
+        return Ok(Some(BlankedExternalMask::None));
+    }
+
+    let Some(mask_img) = image.soft_mask() else {
+        // Damaged external mask stream: never leave the image or its mask unredacted.
+        return Ok(None);
+    };
+    let mask_raster = mask_img.decode(request, context.cancel_token())?;
+    let mw = mask_raster.width as usize;
+    let mh = mask_raster.height as usize;
+    if mw == 0 || mh == 0 {
+        return Ok(None);
+    }
+    let mask_ch = usize::from(mask_raster.components) + usize::from(mask_raster.has_alpha);
+    let mut mask_changed = false;
+
+    if is_explicit_mask_stream {
+        let mut samples_u8 = Vec::with_capacity(mw * mh);
+        match &mask_raster.samples {
+            RasterSamples::Eight(s) => {
+                for px in s.chunks_exact(mask_ch.max(1)) {
+                    samples_u8.push(px[0]);
+                }
+            }
+            RasterSamples::Sixteen(s) => {
+                for px in s.chunks_exact(mask_ch.max(1)) {
+                    samples_u8.push((px[0] >> 8) as u8);
+                }
+            }
+        }
+        if let Some((mx0, mx1, my0, my1)) = pixel_bounds_for_quads(mw, mh, inv, quads) {
+            for my in my0..my1 {
+                for mx in mx0..mx1 {
+                    if pixel_touches_quads(mx, my, mw, mh, ctm, quads)
+                        && let Some(slot) = samples_u8.get_mut(my * mw + mx)
+                        && *slot != 0
+                    {
+                        *slot = 0;
+                        mask_changed = true;
+                    }
+                }
+            }
+        }
+        let row_bytes = mw.div_ceil(8);
+        let mut packed = vec![0_u8; row_bytes * mh];
+        for my in 0..mh {
+            for mx in 0..mw {
+                if samples_u8.get(my * mw + mx).copied().unwrap_or(0) >= 128 {
+                    packed[my * row_bytes + mx / 8] |= 0x80_u8 >> (mx % 8);
+                }
+            }
+        }
+        let mut mdict = Dict::new();
+        mdict.set("Type", Object::name("XObject"));
+        mdict.set("Subtype", Object::name("Image"));
+        mdict.set("Width", mask_raster.width);
+        mdict.set("Height", mask_raster.height);
+        mdict.set("BitsPerComponent", 1);
+        mdict.set("ImageMask", true);
+        mdict.set("Decode", vec![Object::Int(1), Object::Int(0)]);
+        mdict.set("Filter", Object::name("FlateDecode"));
+        return Ok(Some(BlankedExternalMask::StencilMask {
+            stream: Stream::new(mdict, encode_flate(&packed, FLATE_LEVEL)),
+            changed: mask_changed,
+            dims: (mw, mh),
+        }));
+    }
+
+    // Soft mask stream (`/SMask`): blank covered opacity samples to 0 (transparent).
+    let matte = match &orig_smask {
+        Object::Stream(s) => s.dict.get("Matte").cloned(),
+        _ => None,
+    };
+    let (mask_bits, mask_bytes) = match &mask_raster.samples {
+        RasterSamples::Eight(s) => {
+            let mut gray: Vec<u8> = s.chunks_exact(mask_ch.max(1)).map(|px| px[0]).collect();
+            if let Some((mx0, mx1, my0, my1)) = pixel_bounds_for_quads(mw, mh, inv, quads) {
+                for my in my0..my1 {
+                    for mx in mx0..mx1 {
+                        if pixel_touches_quads(mx, my, mw, mh, ctm, quads)
+                            && let Some(slot) = gray.get_mut(my * mw + mx)
+                        {
+                            *slot = 0;
+                            mask_changed = true;
+                        }
+                    }
+                }
+            }
+            (8_u8, gray)
+        }
+        RasterSamples::Sixteen(s) => {
+            let mut gray: Vec<u16> = s.chunks_exact(mask_ch.max(1)).map(|px| px[0]).collect();
+            if let Some((mx0, mx1, my0, my1)) = pixel_bounds_for_quads(mw, mh, inv, quads) {
+                for my in my0..my1 {
+                    for mx in mx0..mx1 {
+                        if pixel_touches_quads(mx, my, mw, mh, ctm, quads)
+                            && let Some(slot) = gray.get_mut(my * mw + mx)
+                        {
+                            *slot = 0;
+                            mask_changed = true;
+                        }
+                    }
+                }
+            }
+            let mut bytes = Vec::with_capacity(gray.len() * 2);
+            for v in gray {
+                bytes.extend_from_slice(&v.to_be_bytes());
+            }
+            (16_u8, bytes)
+        }
+    };
+    let mut mdict = Dict::new();
+    mdict.set("Type", Object::name("XObject"));
+    mdict.set("Subtype", Object::name("Image"));
+    mdict.set("Width", mask_raster.width);
+    mdict.set("Height", mask_raster.height);
+    mdict.set("BitsPerComponent", i64::from(mask_bits));
+    mdict.set("ColorSpace", Object::name("DeviceGray"));
+    mdict.set("Filter", Object::name("FlateDecode"));
+    Ok(Some(BlankedExternalMask::SoftMask {
+        stream: Stream::new(mdict, encode_flate(&mask_bytes, FLATE_LEVEL)),
+        changed: mask_changed,
+        dims: (mw, mh),
+        matte,
+    }))
+}
+
+/// Blanks every pixel of `image` (and any `/SMask` or `/Mask` stream) overlapping `quads`.
 /// Returns `Ok(None)` if no pixels were touched, or `Ok(Some(new_stream))` with a fresh stream.
 fn blank_image_pixels(
     orig_stream: &Stream,
@@ -1105,31 +2051,34 @@ fn blank_image_pixels(
         return Ok(None);
     }
 
-    // Compute pixel bounding box covering all quads in image space to avoid scanning whole image.
-    let mut px_min = width;
-    let mut px_max = 0_usize;
-    let mut py_min = height;
-    let mut py_max = 0_usize;
-    for quad in quads {
-        let img_rect = inv.transform_quad(*quad).bounds();
-        if img_rect.is_empty() {
-            continue;
-        }
-        let x0 = (img_rect.x0 * width as f32).floor().max(0.0) as usize;
-        let x1 = (img_rect.x1 * width as f32).ceil().min(width as f32) as usize;
-        // PDF unit square y = 1 is row 0, y = 0 is row height.
-        let y0 = ((1.0 - img_rect.y1) * height as f32).floor().max(0.0) as usize;
-        let y1 = ((1.0 - img_rect.y0) * height as f32)
-            .ceil()
-            .min(height as f32) as usize;
-        px_min = px_min.min(x0);
-        px_max = px_max.max(x1);
-        py_min = py_min.min(y0);
-        py_max = py_max.max(y1);
-    }
-    if px_min >= px_max || py_min >= py_max {
+    let Some(ext_mask) =
+        blank_external_mask(orig_stream, image, request, ctm, inv, quads, context)?
+    else {
+        // An undecodable external mask cannot be safely partially blanked; tell caller to drop.
+        return Err(ContentError::Unsupported(
+            "cannot safely blank damaged image mask during redaction",
+        ));
+    };
+    let (ext_mask_changed, ext_mask_dims) = match &ext_mask {
+        BlankedExternalMask::None => (false, None),
+        BlankedExternalMask::SoftMask { changed, dims, .. }
+        | BlankedExternalMask::StencilMask { changed, dims, .. } => (*changed, Some(*dims)),
+    };
+    let has_higher_res_mask = ext_mask_dims.is_some_and(|(mw, mh)| mw > width || mh > height);
+
+    let base_bounds = pixel_bounds_for_quads(width, height, inv, quads);
+    if base_bounds.is_none() && !ext_mask_changed {
         return Ok(None);
     }
+    let (px_min, px_max, py_min, py_max) = base_bounds.unwrap_or((0, 0, 0, 0));
+
+    let should_blank_base = |px: usize, py: usize| -> bool {
+        if has_higher_res_mask {
+            pixel_covered_by_quads(px, py, width, height, ctm, quads)
+        } else {
+            pixel_touches_quads(px, py, width, height, ctm, quads)
+        }
+    };
 
     let is_stencil = matches!(image.kind(), ImageKind::Stencil);
     let non_device_space = match image.kind() {
@@ -1190,11 +2139,8 @@ fn blank_image_pixels(
         let mut rgb = vec![0_u8; pixels * 3];
         converter.convert_pixels_8(&src_color, &mut rgb, ExtraChannels::default());
         for py in py_min..py_max {
-            let v = 1.0 - (py as f32 + 0.5) / height as f32;
             for px in px_min..px_max {
-                let u = (px as f32 + 0.5) / width as f32;
-                let pt = ctm.transform_point(Point::new(u, v));
-                if quads.iter().any(|q| q.contains(pt)) {
+                if should_blank_base(px, py) {
                     let pixel_idx = py * width + px;
                     if let Some(pixel) = rgb.get_mut(pixel_idx * 3..pixel_idx * 3 + 3) {
                         pixel.fill(255);
@@ -1208,7 +2154,7 @@ fn blank_image_pixels(
                 }
             }
         }
-        if !changed {
+        if !changed && !ext_mask_changed {
             return Ok(None);
         }
         (8_u8, 3_usize, rgb, alpha)
@@ -1217,11 +2163,8 @@ fn blank_image_pixels(
             RasterSamples::Eight(samples) => {
                 let mut work = samples.clone();
                 for py in py_min..py_max {
-                    let v = 1.0 - (py as f32 + 0.5) / height as f32;
                     for px in px_min..px_max {
-                        let u = (px as f32 + 0.5) / width as f32;
-                        let pt = ctm.transform_point(Point::new(u, v));
-                        if quads.iter().any(|q| q.contains(pt)) {
+                        if should_blank_base(px, py) {
                             let base = (py * width + px) * orig_total_ch;
                             if let Some(pixel) = work.get_mut(base..base + orig_total_ch) {
                                 for sample in &mut pixel[..orig_color_ch] {
@@ -1235,7 +2178,7 @@ fn blank_image_pixels(
                         }
                     }
                 }
-                if !changed {
+                if !changed && !ext_mask_changed {
                     return Ok(None);
                 }
                 if raster.has_alpha {
@@ -1253,11 +2196,8 @@ fn blank_image_pixels(
             RasterSamples::Sixteen(samples) => {
                 let mut work = samples.clone();
                 for py in py_min..py_max {
-                    let v = 1.0 - (py as f32 + 0.5) / height as f32;
                     for px in px_min..px_max {
-                        let u = (px as f32 + 0.5) / width as f32;
-                        let pt = ctm.transform_point(Point::new(u, v));
-                        if quads.iter().any(|q| q.contains(pt)) {
+                        if should_blank_base(px, py) {
                             let base = (py * width + px) * orig_total_ch;
                             if let Some(pixel) = work.get_mut(base..base + orig_total_ch) {
                                 for sample in &mut pixel[..orig_color_ch] {
@@ -1271,7 +2211,7 @@ fn blank_image_pixels(
                         }
                     }
                 }
-                if !changed {
+                if !changed && !ext_mask_changed {
                     return Ok(None);
                 }
                 let mut color = Vec::with_capacity(width * height * orig_color_ch * 2);
@@ -1339,8 +2279,25 @@ fn blank_image_pixels(
         let mask_ref =
             context.add_object(Stream::new(mask_dict, encode_flate(&alpha, FLATE_LEVEL)));
         dict.set("SMask", mask_ref);
-    } else if let Some(smask_obj) = orig_stream.dict.get("SMask") {
-        dict.set("SMask", smask_obj.clone());
+    } else {
+        match ext_mask {
+            BlankedExternalMask::None => {}
+            BlankedExternalMask::SoftMask {
+                mut stream, matte, ..
+            } => {
+                if non_device_space.is_none()
+                    && let Some(m) = matte
+                {
+                    stream.dict.set("Matte", m);
+                }
+                let mask_ref = context.add_object(stream);
+                dict.set("SMask", mask_ref);
+            }
+            BlankedExternalMask::StencilMask { stream, .. } => {
+                let mask_ref = context.add_object(stream);
+                dict.set("Mask", mask_ref);
+            }
+        }
     }
     dict.set("Filter", Object::name("FlateDecode"));
     Ok(Some(Stream::new(
@@ -1352,6 +2309,31 @@ fn blank_image_pixels(
 // =========================================================================
 // Annotations, overlays, structure, metadata, and attachments
 // =========================================================================
+
+fn scrub_redacted_page_artifacts(edit: &mut Edit, page_index: usize) -> Result<(), ProtectError> {
+    let file = edit.file().clone();
+    let page = file.page(page_index)?;
+    let Some(page_id) = page.id() else {
+        return Ok(());
+    };
+    let thumb_ref = page.dict().get("Thumb").and_then(Object::as_reference);
+    let piece_ref = page.dict().get("PieceInfo").and_then(Object::as_reference);
+    let has_thumb = page.dict().contains_key("Thumb");
+    let has_piece = page.dict().contains_key("PieceInfo");
+    if let Some(id) = thumb_ref {
+        edit.delete(id);
+    }
+    if let Some(id) = piece_ref {
+        edit.delete(id);
+    }
+    if has_thumb || has_piece {
+        edit.update_dict(page_id, |dict| {
+            dict.remove("Thumb");
+            dict.remove("PieceInfo");
+        })?;
+    }
+    Ok(())
+}
 
 fn remove_overlapping_annotations(
     edit: &mut Edit,
@@ -1370,6 +2352,7 @@ fn remove_overlapping_annotations(
     }
     let mut kept = Vec::with_capacity(annots.len());
     let mut removed_ids: HashSet<u32> = HashSet::new();
+    let mut parent_field_ids: HashSet<u32> = HashSet::new();
     let mut removed = 0;
 
     for item in annots {
@@ -1378,13 +2361,21 @@ fn remove_overlapping_annotations(
             kept.push(item);
             continue;
         };
-        let is_redact = read::name(&file, dict, "Subtype").as_deref() == Some("Redact");
-        let overlaps = read::rect(&file, dict, "Rect").is_some_and(|pdf_rect| {
+        let rect_overlaps = read::rect(&file, dict, "Rect").is_some_and(|pdf_rect| {
             let page_rect = to_page.transform_rect(pdf_rect);
             quads.iter().any(|q| rect_intersects_quad(page_rect, *q))
         });
-        if is_redact || overlaps {
+        let quad_overlaps = redact_annot_quads(&file, dict, to_page)
+            .into_iter()
+            .any(|aq| {
+                let bounds = aq.bounds();
+                !bounds.is_empty() && quads.iter().any(|q| rect_intersects_quad(bounds, *q))
+            });
+        if rect_overlaps || quad_overlaps {
             removed += 1;
+            if let Some(parent_id) = dict.get("Parent").and_then(Object::as_reference) {
+                parent_field_ids.insert(parent_id.number);
+            }
             if let Some(id) = item.as_reference() {
                 removed_ids.insert(id.number);
                 edit.delete(id);
@@ -1402,11 +2393,38 @@ fn remove_overlapping_annotations(
                 dict.set("Annots", kept);
             }
         })?;
-        // Also prune deleted widget references from /AcroForm /Fields.
+        // Prune deleted widget references from parent `/Kids` chains and `/AcroForm /Fields`.
+        for parent_num in parent_field_ids {
+            let parent_ref = ObjRef::new(parent_num, 0);
+            let snap = edit.file().clone();
+            if let Object::Dict(parent_dict) = snap.object(parent_ref) {
+                let kids = read::array(&snap, &parent_dict, "Kids");
+                let remaining_kids: Vec<Object> = kids
+                    .into_iter()
+                    .filter(|k| {
+                        k.as_reference()
+                            .is_none_or(|id| !removed_ids.contains(&id.number))
+                    })
+                    .collect();
+                if remaining_kids.is_empty() {
+                    removed_ids.insert(parent_num);
+                    let _ = edit.update_dict(parent_ref, |d| {
+                        d.remove("Kids");
+                        d.remove("V");
+                        d.remove("DV");
+                        d.remove("RV");
+                        d.remove("AP");
+                    });
+                } else {
+                    let _ = edit.update_dict(parent_ref, |d| d.set("Kids", remaining_kids));
+                }
+            }
+        }
         if !removed_ids.is_empty() {
             let root = edit.file().root();
             let mut acro = read::dict(edit.file(), &root, "AcroForm");
             if !acro.is_empty() {
+                acro.remove("XFA");
                 let fields = read::array(edit.file(), &acro, "Fields");
                 let remaining: Vec<Object> = fields
                     .into_iter()
@@ -1421,7 +2439,11 @@ fn remove_overlapping_annotations(
                     });
                 } else {
                     acro.set("Fields", remaining);
-                    edit.update_root(|root| root.set("AcroForm", acro));
+                    let acro_ref = root.get("AcroForm").and_then(Object::as_reference);
+                    match acro_ref {
+                        Some(id) => edit.set(id, acro),
+                        None => edit.update_root(|root| root.set("AcroForm", acro)),
+                    }
                 }
             }
         }
@@ -1668,7 +2690,8 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
         scrub_outline_node(edit, outline_ref, terms, &mut seen, &mut count);
     }
 
-    // 3. Form field values (/V and /DV).
+    // 3. Form field values (/V, /DV, /RV, /TU) and /AcroForm /XFA.
+    let mut scrubbed_any_field = false;
     let fields = read_fields(edit.file());
     for field in fields {
         let Some(field_id) = field.id else {
@@ -1681,7 +2704,12 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
             .is_some_and(|s| contains_any_term(&s.to_text(), terms));
         let dv_hit =
             read::text(&file, &field.dict, "DV").is_some_and(|s| contains_any_term(&s, terms));
-        if val_hit || dv_hit {
+        let rv_hit =
+            read::text(&file, &field.dict, "RV").is_some_and(|s| contains_any_term(&s, terms));
+        let tu_hit =
+            read::text(&file, &field.dict, "TU").is_some_and(|s| contains_any_term(&s, terms));
+        if val_hit || dv_hit || rv_hit || tu_hit {
+            scrubbed_any_field = true;
             let _ = edit.update_dict(field_id, |dict| {
                 if val_hit {
                     dict.remove("V");
@@ -1692,11 +2720,54 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
                     dict.remove("DV");
                     count += 1;
                 }
+                if rv_hit {
+                    dict.remove("RV");
+                    count += 1;
+                }
+                if tu_hit {
+                    dict.remove("TU");
+                    count += 1;
+                }
             });
         }
     }
 
+    // Check or strip `/AcroForm /XFA` if any field was scrubbed or XFA contains a redacted term.
+    let snap = edit.file().clone();
+    let root = snap.root();
+    let mut acro = read::dict(&snap, &root, "AcroForm");
+    if acro.contains_key("XFA") {
+        let xfa_hit = scrubbed_any_field || xfa_contains_terms(&snap, &acro, terms);
+        if xfa_hit {
+            acro.remove("XFA");
+            let acro_ref = root.get("AcroForm").and_then(Object::as_reference);
+            match acro_ref {
+                Some(id) => edit.set(id, acro),
+                None => edit.update_root(|r| r.set("AcroForm", acro)),
+            }
+            count += 1;
+        }
+    }
+
     count
+}
+
+fn xfa_contains_terms(file: &File, acro: &Dict, terms: &[String]) -> bool {
+    match file.get(acro, "XFA") {
+        Object::Stream(s) => {
+            let data = file.stream_bytes(&s).data;
+            contains_any_term(&String::from_utf8_lossy(&data), terms)
+        }
+        Object::Array(items) => items.iter().any(|item| {
+            if let Object::Stream(s) = file.resolve(item) {
+                let data = file.stream_bytes(&s).data;
+                contains_any_term(&String::from_utf8_lossy(&data), terms)
+            } else {
+                false
+            }
+        }),
+        _ => false,
+    }
 }
 
 fn scrub_outline_node(
@@ -1786,6 +2857,7 @@ fn extract_stream_text(
     let mut current_font = None;
     let fonts = read::dict(file, resources, "Font");
     let xobjects = read::dict(file, resources, "XObject");
+    let props_res = read::dict(file, resources, "Properties");
 
     for op in OperationParser::new(bytes, file.limits().max_depth) {
         match op {
@@ -1810,10 +2882,25 @@ fn extract_stream_text(
                 properties: Some(Properties::Inline(dict)),
                 ..
             } => {
-                for key in ["ActualText", "Alt"] {
+                for key in ["ActualText", "Alt", "E"] {
                     if let Some(t) = read::text(file, &dict, key) {
                         out.push(' ');
                         out.push_str(&t);
+                    }
+                }
+            }
+            Operation::BeginMarked {
+                properties: Some(Properties::Named(name)),
+                ..
+            } => {
+                if let Some(prop_obj) = props_res.get_bytes(name.as_bytes())
+                    && let Some(dict) = file.resolve(prop_obj).as_dict()
+                {
+                    for key in ["ActualText", "Alt", "E"] {
+                        if let Some(t) = read::text(file, dict, key) {
+                            out.push(' ');
+                            out.push_str(&t);
+                        }
                     }
                 }
             }
@@ -2150,5 +3237,230 @@ mod tests {
         // Page 0 pixel (0,0) blanked to 255; page 1 still all 100 ('d').
         assert_eq!(d0[0], 255);
         assert_eq!(d1, b"dddd");
+    }
+
+    #[test]
+    fn redacting_image_blanks_smask_and_explicit_stencil_mask_streams() {
+        // 1. MRC-style 1x1 black foreground image with a 2x2 /SMask stream containing secret pixels.
+        let smask = stream(
+            "/Type/XObject/Subtype/Image/Width 2/Height 2/BitsPerComponent 8/ColorSpace/DeviceGray",
+            "~~~~",
+        );
+        let base_smask = stream(
+            "/Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray/SMask 7 0 R",
+            "\x00",
+        );
+        let file1 = page_file(
+            "/Resources<</XObject<</Im1 6 0 R>>>>",
+            "q 100 0 0 100 0 0 cm /Im1 Do Q",
+            &format!("6 0 obj{base_smask}endobj 7 0 obj{smask}endobj"),
+        );
+        let loader1 = test_loader(file1.clone());
+        let area = RedactionArea::rect(0, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let opts = RedactOptions {
+            default_overlay: None,
+            ..RedactOptions::default()
+        };
+        let (clean1, rep1) = redact(
+            &file1,
+            &loader1,
+            std::slice::from_ref(&area),
+            &opts,
+            &CancelToken::default(),
+        )
+        .expect("redacts MRC SMask image");
+        assert_eq!(rep1.blanked_images, 1);
+
+        let res1 = read::page_resources(&clean1, &clean1.page(0).expect("p0"));
+        let im1_obj = read::dict(&clean1, &res1, "XObject")
+            .iter()
+            .next()
+            .expect("xobj")
+            .1
+            .clone();
+        let Object::Stream(im1_stream) = clean1.resolve(&im1_obj) else {
+            panic!("image stream");
+        };
+        let Object::Stream(new_smask) = clean1.get(&im1_stream.dict, "SMask") else {
+            panic!("expected redacted SMask stream");
+        };
+        let smask_data = clean1.stream_bytes(&new_smask).data;
+        // Top-left mask pixel (0,0) must be zeroed (transparent); remaining pixels stay 126 ('~')!
+        assert_eq!(smask_data, vec![0, b'~', b'~', b'~']);
+        // And the 1x1 black foreground base pixel stayed black for unredacted letters!
+        assert_eq!(clean1.stream_bytes(&im1_stream).data, vec![0]);
+
+        // 2. Image with an explicit 1-bit `/Mask` stencil stream (2x1: both pixels painted = 0x00
+        // under default /Decode [0 1]).
+        let mut stencil_dict = Dict::new();
+        stencil_dict.set("Type", Object::name("XObject"));
+        stencil_dict.set("Subtype", Object::name("Image"));
+        stencil_dict.set("Width", 2);
+        stencil_dict.set("Height", 1);
+        stencil_dict.set("BitsPerComponent", 1);
+        stencil_dict.set("ImageMask", true);
+        let mut edit2 = Edit::new(&page_file("", "", ""));
+        let mask_ref = edit2.add(Stream::new(stencil_dict, vec![0x00_u8]));
+        let mut img_dict = Dict::new();
+        img_dict.set("Type", Object::name("XObject"));
+        img_dict.set("Subtype", Object::name("Image"));
+        img_dict.set("Width", 2);
+        img_dict.set("Height", 1);
+        img_dict.set("BitsPerComponent", 8);
+        img_dict.set("ColorSpace", Object::name("DeviceGray"));
+        img_dict.set("Mask", mask_ref);
+        let img_ref = edit2.add(Stream::new(img_dict, vec![40_u8, 40_u8]));
+        let mut xobjs = Dict::new();
+        xobjs.set("Im1", img_ref);
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        let c_ref = edit2.add(Stream::new(
+            Dict::new(),
+            b"q 100 0 0 100 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let pid = edit2.file().page(0).expect("p").id().expect("id");
+        edit2
+            .update_dict(pid, |d| {
+                d.set("Resources", res);
+                d.set("Contents", c_ref);
+            })
+            .expect("updates");
+        let file2 = edit2.commit();
+        let loader2 = test_loader(file2.clone());
+        let (clean2, rep2) = redact(&file2, &loader2, &[area], &opts, &CancelToken::default())
+            .expect("redacts explicit Mask image");
+        assert_eq!(rep2.blanked_images, 1);
+        let res2 = read::page_resources(&clean2, &clean2.page(0).expect("p0"));
+        let im2_obj = read::dict(&clean2, &res2, "XObject")
+            .iter()
+            .next()
+            .expect("xobj")
+            .1
+            .clone();
+        let Object::Stream(im2_stream) = clean2.resolve(&im2_obj) else {
+            panic!("image stream");
+        };
+        let Object::Stream(new_mask) = clean2.get(&im2_stream.dict, "Mask") else {
+            panic!("explicit /Mask stream must be preserved and redacted");
+        };
+        // With /Decode [1 0], bit 1 paints and bit 0 is transparent: left pixel cleared (0), right kept (1) => 0x40.
+        assert_eq!(clean2.stream_bytes(&new_mask).data, vec![0x40]);
+    }
+
+    #[test]
+    fn redacts_unmapped_glyphs_single_letter_operators_and_deletes_page_thumb() {
+        // Symbolic font without ToUnicode or standard encoding names for codes 1, 2, 3, plus
+        // page /Thumb and /PieceInfo, plus single-glyph Tj operators on a second line.
+        let sym_font = "5 0 obj<</Type/Font/Subtype/Type1/FirstChar 1/LastChar 3/Widths[600 600 600]/Encoding<</Type/Encoding/Differences[1 /g1 /g2 /g3]>>>>endobj";
+        let helv =
+            "6 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>endobj";
+        let thumb = stream(
+            "/Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray",
+            "~",
+        );
+        let content = "BT /F1 10 Tf 10 80 Td <010203> Tj ET \
+                       BT /F2 10 Tf 10 50 Td (P) Tj 6 0 Td (a) Tj 6 0 Td (g) Tj 6 0 Td (e) Tj ET";
+        let file = crate::protect::testing::page_file_with(
+            "/PieceInfo<</App<</Private(secret)>>>>",
+            "/Resources<</Font<</F1 5 0 R/F2 6 0 R>>>>/Thumb 7 0 R/PieceInfo<</PageApp<<>>>>",
+            content,
+            &format!("{sym_font} {helv} 7 0 obj{thumb}endobj"),
+        );
+        let loader = test_loader(file.clone());
+
+        // Redact middle unmapped glyph <02> (at x ~ 16..22, y_page ~ 12..23) AND single-letter
+        // "Page" word (which also tests no false positive against `/Type /Page` syntax!).
+        let areas = [
+            RedactionArea::rect(0, Rect::new(16.5, 10.0, 21.5, 25.0)),
+            RedactionArea::rect(0, Rect::new(9.0, 40.0, 40.0, 55.0)),
+        ];
+        let (clean, report) = redact(
+            &file,
+            &loader,
+            &areas,
+            &RedactOptions::default(),
+            &CancelToken::default(),
+        )
+        .expect("redacts unmapped glyph and word 'Page'");
+
+        // 1 unmapped glyph (<02>) + 4 single-letter glyphs ("Page") = 5 removed glyphs.
+        assert_eq!(report.removed_glyphs, 5);
+        assert!(
+            report.removed_text.iter().any(|t| t == "Page"),
+            "single-letter Tj operators must join into 'Page': {:?}",
+            report.removed_text
+        );
+        let p0 = clean.page(0).expect("page 0");
+        assert!(!p0.dict().contains_key("Thumb"), "/Thumb must be deleted");
+        assert!(
+            !p0.dict().contains_key("PieceInfo"),
+            "page /PieceInfo must be deleted"
+        );
+        assert!(
+            !clean.root().contains_key("PieceInfo"),
+            "catalog /PieceInfo must be deleted"
+        );
+    }
+
+    #[test]
+    fn verify_text_absent_handles_in_memory_edits_and_catches_leaked_revisions() {
+        let orig = page_file(
+            "/Resources<</Font<</F1 5 0 R>>>>",
+            "BT /F1 12 Tf 10 50 Td (TOPSECRET) Tj ET",
+            "5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>endobj",
+        );
+        // Serialize orig so it has raw `source()` bytes containing "TOPSECRET".
+        let orig_bytes = write(&orig, &WriteOptions::default()).expect("writes orig");
+        let saved_orig =
+            File::open(Arc::from(orig_bytes), &OpenOptions::default()).expect("opens orig");
+
+        // Replace page content in memory via Edit::commit() WITHOUT rewriting to bytes yet.
+        // `edited.source()` still holds `saved_orig`'s pre-edit bytes!
+        let mut edit = Edit::new(&saved_orig);
+        let clean_stream = edit.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 12 Tf 10 50 Td (PUBLIC) Tj ET".to_vec(),
+        ));
+        let pid = saved_orig.page(0).expect("p").id().expect("id");
+        edit.update_dict(pid, |d| d.set("Contents", clean_stream))
+            .expect("replaces content");
+        let edited = edit.commit();
+        assert!(edited.is_changed());
+
+        // 1. In-memory edited snapshot must pass verify_text_absent!
+        let edited_loader = test_loader(edited.clone());
+        verify_text_absent(
+            &edited,
+            &edited_loader,
+            &["TOPSECRET".into()],
+            AttachmentCheck::Skip,
+            &CancelToken::default(),
+        )
+        .expect("in-memory edited File must pass verification");
+
+        // 2. If saved incrementally (leaving "TOPSECRET" in revision 0 of raw bytes!), verification
+        // MUST catch the real leak in `source()`!
+        let inc_bytes = write(
+            &edited,
+            &WriteOptions {
+                mode: WriteMode::Incremental,
+                ..WriteOptions::default()
+            },
+        )
+        .expect("writes incremental");
+        let leaked_inc =
+            File::open(Arc::from(inc_bytes), &OpenOptions::default()).expect("opens inc");
+        let leaked_loader = test_loader(leaked_inc.clone());
+        let err = verify_text_absent(
+            &leaked_inc,
+            &leaked_loader,
+            &["TOPSECRET".into()],
+            AttachmentCheck::Skip,
+            &CancelToken::default(),
+        );
+        assert!(
+            matches!(err, Err(ProtectError::TextRemains(_))),
+            "incremental save retaining old revision must fail verification, got {err:?}"
+        );
     }
 }

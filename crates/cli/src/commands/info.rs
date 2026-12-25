@@ -1,4 +1,4 @@
-//! `rupdf info` — report document metadata, page boxes, fonts, images, shadings, patterns, and
+//! `rupdf info` -- report document metadata, page boxes, fonts, images, shadings, patterns, and
 //! `XObject`s.
 
 use std::collections::BTreeSet;
@@ -9,12 +9,13 @@ use rupdf_pdf::content::page_usage;
 use rupdf_pdf::syntax::{Dict, File, Object};
 use serde_json::{Value, json};
 
-use crate::args::{FlagSpec, ParsedArgs};
+use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::CliResult;
-use crate::output_fmt::RunIo;
+use crate::output_fmt::{RunIo, apply_parsed_resource_dirs};
 use crate::pages::parse_page_ranges;
 
 const INFO_SHORT: &str = "p:FIMPXS";
+const INFO_LONG: &[LongFlag] = &[LongFlag::value("font-dir"), LongFlag::value("cmap-dir")];
 
 /// Runs the `info` command.
 ///
@@ -24,7 +25,7 @@ const INFO_SHORT: &str = "p:FIMPXS";
 pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let spec = FlagSpec {
         short: INFO_SHORT,
-        long: &[],
+        long: INFO_LONG,
         stop_at_first_positional: false,
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
@@ -42,6 +43,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     if let Some(pw) = parsed.value('p') {
         open_opts = open_opts.with_password(pw);
     }
+    open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
     let doc = Document::open_with(input_path, &open_opts)?;
 
     let any_section = parsed.has('F')

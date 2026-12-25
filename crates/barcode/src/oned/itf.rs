@@ -202,3 +202,35 @@ pub(crate) fn decode_row(runs: &[Run]) -> Option<RowDecode> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DecodeOptions, decode_pixmap};
+
+    #[test]
+    fn iso_16390_itf14_reference_vector_and_check_digit() {
+        // Published GS1 / ISO/IEC 16390 ITF-14 vector: "1540014128876" -> check digit 3.
+        assert_eq!(
+            mod10_check_digit(&[1, 5, 4, 0, 0, 1, 4, 1, 2, 8, 8, 7, 6]),
+            3
+        );
+        let opts = EncodeOptions {
+            checksum: ChecksumMode::Include,
+            ..Default::default()
+        };
+        let sym = encode("1540014128876", &opts).expect("encode ITF-14");
+        assert_eq!(sym.payload_text(), "15400141288763");
+        // Start NNNN (4) + 7 pairs * 18 modules at 3:1 wide:narrow (126) + Stop WNN (5) = 135 modules.
+        assert_eq!(sym.modules().len(), 135);
+        assert_eq!(&sym.modules()[..4], &[1, 0, 1, 0]);
+        assert_eq!(&sym.modules()[130..], &[1, 1, 1, 0, 1]);
+
+        let dec_opts = DecodeOptions {
+            formats: vec![BarcodeFormat::Itf],
+            ..Default::default()
+        };
+        let found = decode_pixmap(&sym.to_pixmap(4).expect("pm"), &dec_opts).expect("decode ITF");
+        assert_eq!(found[0].text, "15400141288763");
+    }
+}

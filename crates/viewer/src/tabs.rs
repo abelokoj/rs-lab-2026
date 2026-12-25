@@ -1,17 +1,20 @@
 //! Multi-tab document workspace, interactive event state machine, modals, and link/form dispatch.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 
 use rupdf::{Document, OpenOptions, reflow_document};
-use rupdf_core::{CancelToken, Point, Quad};
+use rupdf_core::{CancelToken, Point, Quad, Rect};
 use rupdf_display::{Destination, Link, LinkTarget, MetadataKey};
 use rupdf_pdf::content::LayerState;
 use rupdf_pdf::interactive::{
-    ActionEffect, AnnotActionKind, FieldValue, TabDirection, TabOrder, WritePolicy,
+    ActionEffect, AnnotActionKind, AnnotationKind, FieldKind, FieldValue, Form, Interaction,
+    InteractiveError, ScriptEngine, TabDirection, TabOrder, WritePolicy,
 };
 use rupdf_pdf::syntax::write::WriteOptions;
 use rupdf_pdf::syntax::{File as PdfFile, Permissions};
@@ -25,12 +28,12 @@ use crate::cli::{
 };
 use crate::color_mode::DisplayColorSettings;
 use crate::error::ViewerError;
-use crate::http::{HttpConfig, HttpRangeSource, HttpTransport, UreqTransport};
+use crate::http::{HttpConfig, HttpProgress, HttpRangeSource, HttpTransport, UreqTransport};
 use crate::keymap::{KeyChord, KeyCode, KeyResolution, Keymap, PrefixState};
 use crate::panels::{
-    AnnotationsPanel, ColorPanel, FormsPanel, JsConsentState, JsConsolePanel, LayersPanel,
-    OutlinePanel, RedactionPanel, SearchPanel, SignaturesPanel, SnapshotHistory, ThumbnailPanel,
-    with_disabled_script_engine,
+    AnnotationSpec, AnnotationsPanel, ColorPanel, FormsPanel, JsConsentState, JsConsolePanel,
+    LayersPanel, OutlinePanel, RedactionPanel, SearchPanel, SignaturesPanel, SnapshotHistory,
+    ThumbnailPanel, page_rect_to_pdf_rect, pdf_rect_to_page_rect, with_disabled_script_engine,
 };
 use crate::tiles::{
     AsyncTileWorker, PreviewKey, RenderOutput, ThumbnailKey, TileCache,
@@ -135,6 +138,13 @@ pub enum ModalDialog {
         /// Target executable / document written in the PDF.
         target: String,
     },
+    /// Confirmation prompt before closing a single tab containing unsaved PDF edits.
+    ConfirmCloseTab {
+        /// Identifier of the dirty tab requested to close.
+        tab_id: TabId,
+        /// Display title of the dirty tab.
+        title: String,
+    },
     /// Confirmation prompt before quitting with unsaved PDF edits.
     ConfirmQuitUnsaved {
         /// Titles of tabs containing unsaved edits.
@@ -151,6 +161,64 @@ pub enum ModalDialog {
         /// Error message if unlocking failed.
         error: Option<String>,
     },
+}
+
+/// State of an in-flight non-blocking background HTTP document download.
+#[derive(Debug, Clone)]
+pub struct PendingHttpLoad {
+    /// Assigned tab identifier that will be used once the document opens.
+    pub tab_id: TabId,
+    /// Remote HTTP/HTTPS URL being fetched.
+    pub url: String,
+    /// Short display title derived from the URL.
+    pub title: String,
+    /// Shared progressive HTTP range source.
+    pub source: Arc<HttpRangeSource>,
+    /// Cooperative cancellation token for aborting this download immediately.
+    pub cancel: CancelToken,
+    /// Latest byte-download progress snapshot.
+    pub progress: HttpProgress,
+    /// Whether this tab should become active when loading completes.
+    focus_on_open: bool,
+}
+
+#[derive(Debug)]
+struct HttpOpenFinished {
+    tab_id: TabId,
+    url: String,
+    title: String,
+    source: Arc<HttpRangeSource>,
+    open_options: OpenOptions,
+    initial_page_1based: Option<usize>,
+    result: Result<Document, ViewerError>,
+}
+
+#[derive(Debug)]
+enum HttpWorkerEvent {
+    OpenProgress {
+        tab_id: TabId,
+        progress: HttpProgress,
+    },
+    OpenFinished(Box<HttpOpenFinished>),
+    RangeFinished {
+        tab_id: TabId,
+        result: Result<Document, ViewerError>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPostSave {
+    CloseTab(TabId),
+    Quit,
+}
+
+#[derive(Clone)]
+struct HttpWakeup(Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for HttpWakeup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HttpWakeup(..)")
+    }
 }
 
 /// Live text selection state on one document page.
@@ -237,6 +305,8 @@ pub struct DocumentTab {
     pub warnings: Vec<String>,
     /// Whether the user dismissed the current diagnostics banner.
     pub warnings_dismissed: bool,
+    /// Per-panel vertical list scroll offsets (in rows/items).
+    panel_scroll: [usize; 11],
     /// Lazily extracted structured text pages (cleared on edit/reload/reflow).
     cached_text: HashMap<usize, Arc<TextPage>>,
     /// Lazily cached page links (cleared on edit/reload/reflow).
@@ -320,7 +390,7 @@ impl DocumentTab {
             open_options,
             viewport,
             history: None,
-            cache: TileCache::default(),
+            cache: TileCache::default().with_tab_id(id.0),
             transitions: TransitionState::new(),
             outline: OutlinePanel::default(),
             thumbnails: ThumbnailPanel::default(),
@@ -345,6 +415,7 @@ impl DocumentTab {
             hover_tooltip: None,
             warnings: Vec::new(),
             warnings_dismissed: false,
+            panel_scroll: [0; 11],
             cached_text: HashMap::new(),
             cached_links: HashMap::new(),
         };
@@ -391,6 +462,73 @@ impl DocumentTab {
     #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.history.as_ref().is_some_and(SnapshotHistory::is_dirty)
+    }
+
+    const fn panel_slot(panel: PanelKind) -> usize {
+        match panel {
+            PanelKind::Outline => 0,
+            PanelKind::Thumbnails => 1,
+            PanelKind::Layers => 2,
+            PanelKind::Search => 3,
+            PanelKind::Annotations => 4,
+            PanelKind::Forms => 5,
+            PanelKind::Redaction => 6,
+            PanelKind::Signatures => 7,
+            PanelKind::History => 8,
+            PanelKind::JsConsole => 9,
+            PanelKind::Color => 10,
+        }
+    }
+
+    /// Returns the vertical item scroll offset for `panel`.
+    #[must_use]
+    pub const fn panel_scroll(&self, panel: PanelKind) -> usize {
+        self.panel_scroll[Self::panel_slot(panel)]
+    }
+
+    /// Sets the vertical item scroll offset for `panel`.
+    pub fn set_panel_scroll(&mut self, panel: PanelKind, offset: usize) {
+        self.panel_scroll[Self::panel_slot(panel)] = offset;
+    }
+
+    /// Scrolls `panel`'s item list vertically by `delta_rows` (clamping at `0`).
+    pub fn scroll_panel(&mut self, panel: PanelKind, delta_rows: isize) {
+        let slot = Self::panel_slot(panel);
+        let cur = self.panel_scroll[slot];
+        self.panel_scroll[slot] = if delta_rows >= 0 {
+            cur.saturating_add(delta_rows as usize)
+        } else {
+            cur.saturating_sub(delta_rows.unsigned_abs())
+        };
+    }
+
+    /// Runs an [`Interaction`] operation against the tab's live sandboxed `JavaScript` worker when
+    /// `JavaScript` is enabled, or against a zero-overhead disabled [`ScriptEngine`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if the document is not an unlocked PDF or interaction fails.
+    pub fn run_form_interaction<R: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&mut Interaction, &mut ScriptEngine) -> Result<R, InteractiveError>
+        + Send
+        + 'static,
+    ) -> Result<(R, PdfFile), ViewerError> {
+        let file = self.document.pdf_file().cloned().ok_or_else(|| {
+            ViewerError::InvalidState("document is not an unlocked PDF".to_owned())
+        })?;
+        if self.js_console.is_enabled() {
+            self.js_console.sync_file(&file);
+            if let Some(worker) = self.js_console.worker() {
+                let interaction = std::mem::take(&mut self.forms.interaction);
+                let worker_res = worker.interact(interaction, work);
+                let (restored, outcome, logs) = worker_res?;
+                self.forms.interaction = restored;
+                self.js_console.append_logs(logs);
+                return outcome;
+            }
+        }
+        with_disabled_script_engine(&file, |engine| work(&mut self.forms.interaction, engine))
     }
 
     /// Returns the active [`LayerState`] override if this document has PDF layers.
@@ -943,6 +1081,18 @@ pub struct ViewerApp {
     pub cancel: CancelToken,
     /// Optional asynchronous background tile worker (enabled by desktop platform runtime).
     tile_worker: Option<AsyncTileWorker>,
+    /// Sender for background HTTP open and progressive range events.
+    http_tx: Mutex<mpsc::Sender<HttpWorkerEvent>>,
+    /// Receiver polled non-blockingly in [`Self::tick`].
+    http_rx: Mutex<mpsc::Receiver<HttpWorkerEvent>>,
+    /// Optional platform event-loop wakeup callback invoked when background HTTP work updates.
+    http_wakeup: Option<HttpWakeup>,
+    /// Active non-blocking HTTP document open requests.
+    pending_http: Vec<PendingHttpLoad>,
+    /// Per-tab cancellation tokens for in-flight background HTTP byte-range fetches.
+    inflight_http_ranges: HashMap<TabId, CancelToken>,
+    /// Deferred close/quit action awaiting completion of an OS Save-As dialog.
+    pending_post_save: Option<PendingPostSave>,
 }
 
 impl ViewerApp {
@@ -979,6 +1129,7 @@ impl ViewerApp {
             FullscreenState::Windowed
         };
         let ui_scale = config.ui_scale.unwrap_or(1.0);
+        let (http_tx, http_rx) = mpsc::channel();
 
         Self {
             config,
@@ -998,6 +1149,12 @@ impl ViewerApp {
             status_seq: 1,
             cancel: CancelToken::new(),
             tile_worker: None,
+            http_tx: Mutex::new(http_tx),
+            http_rx: Mutex::new(http_rx),
+            http_wakeup: None,
+            pending_http: Vec::new(),
+            inflight_http_ranges: HashMap::new(),
+            pending_post_save: None,
         }
     }
 
@@ -1007,11 +1164,20 @@ impl ViewerApp {
         self.tile_worker = Some(worker);
     }
 
+    /// Attaches an event-loop wakeup callback invoked whenever a background HTTP worker emits
+    /// progress or finishes opening a document.
+    pub fn attach_http_notifier(&mut self, notify: Arc<dyn Fn() + Send + Sync>) {
+        self.http_wakeup = Some(HttpWakeup(notify));
+    }
+
     /// Opens all startup targets parsed in `self.config.targets`.
+    ///
+    /// Local files open synchronously; remote HTTP/HTTPS URLs start loading asynchronously on a
+    /// background worker thread so slow or unreachable servers never block window creation.
     ///
     /// # Errors
     ///
-    /// Returns the first error if opening a target fails.
+    /// Returns the first error if opening a local target or spawning an HTTP worker fails.
     pub fn open_startup_targets(&mut self) -> Result<(), ViewerError> {
         let targets: Vec<OpenTarget> = self.config.targets.clone();
         for item in targets {
@@ -1148,11 +1314,14 @@ impl ViewerApp {
         Ok(id)
     }
 
-    /// Opens a remote HTTP/HTTPS document using `ureq` progressive byte-range loading.
+    /// Starts opening a remote HTTP/HTTPS document on a background worker thread using `ureq`
+    /// progressive byte-range loading, returning the assigned [`TabId`] immediately without
+    /// blocking the UI thread. Poll [`Self::tick`] to receive progress updates and finalize the
+    /// opened tab.
     ///
     /// # Errors
     ///
-    /// Returns [`ViewerError`] on HTTP or document decoding failure.
+    /// Returns [`ViewerError`] if spawning the background HTTP thread fails.
     pub fn open_http(
         &mut self,
         url: impl Into<String>,
@@ -1160,15 +1329,40 @@ impl ViewerApp {
     ) -> Result<TabId, ViewerError> {
         let cfg = HttpConfig::default();
         let transport = Arc::new(UreqTransport::new(&cfg));
-        self.open_http_with_transport(url, initial_page_1based, cfg, transport)
+        let focus = self.tabs.is_empty();
+        self.spawn_http_open(url.into(), initial_page_1based, cfg, transport, focus)
     }
 
-    /// Opens a remote HTTP/HTTPS document using an explicit [`HttpTransport`] (supports offline
-    /// mock transports in tests).
+    /// Starts opening a remote HTTP/HTTPS document on a background worker thread using an explicit
+    /// [`HttpTransport`], returning the assigned [`TabId`] immediately without blocking.
     ///
     /// # Errors
     ///
-    /// Returns [`ViewerError`] on HTTP or document decoding failure.
+    /// Returns [`ViewerError`] if spawning the background HTTP thread fails.
+    pub fn open_http_async(
+        &mut self,
+        url: impl Into<String>,
+        initial_page_1based: Option<usize>,
+        http_config: HttpConfig,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<TabId, ViewerError> {
+        self.spawn_http_open(
+            url.into(),
+            initial_page_1based,
+            http_config,
+            transport,
+            true,
+        )
+    }
+
+    /// Opens a remote HTTP/HTTPS document using an explicit [`HttpTransport`] via the background
+    /// HTTP worker and waits for initial open completion (preserving synchronous semantics for
+    /// callers and integration tests that inspect the opened tab immediately without driving an
+    /// event-loop `tick`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] on HTTP, cancellation, or document decoding failure.
     pub fn open_http_with_transport(
         &mut self,
         url: impl Into<String>,
@@ -1176,50 +1370,261 @@ impl ViewerApp {
         http_config: HttpConfig,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<TabId, ViewerError> {
-        let url = url.into();
+        let tab_id = self.spawn_http_open(
+            url.into(),
+            initial_page_1based,
+            http_config,
+            transport,
+            true,
+        )?;
+        let mut deferred_events = Vec::new();
+        let outcome = loop {
+            if self.cancel.is_cancelled() {
+                let _ = self.cancel_http_load(tab_id);
+                break Err(ViewerError::Cancelled);
+            }
+            let recv_res = self
+                .http_rx
+                .lock()
+                .map_err(|_| ViewerError::InvalidState("HTTP channel lock poisoned".to_owned()))
+                .and_then(|rx| {
+                    rx.recv_timeout(std::time::Duration::from_millis(20))
+                        .map_err(|err| match err {
+                            mpsc::RecvTimeoutError::Timeout => {
+                                ViewerError::InvalidState("__timeout__".to_owned())
+                            }
+                            mpsc::RecvTimeoutError::Disconnected => {
+                                ViewerError::InvalidState("HTTP worker disconnected".to_owned())
+                            }
+                        })
+                });
+            let ev = match recv_res {
+                Ok(ev) => ev,
+                Err(ViewerError::InvalidState(msg)) if msg == "__timeout__" => continue,
+                Err(err) => break Err(err),
+            };
+            match ev {
+                HttpWorkerEvent::OpenProgress {
+                    tab_id: ev_id,
+                    progress,
+                } if ev_id == tab_id => {
+                    if let Some(pending) = self.pending_http.iter_mut().find(|p| p.tab_id == tab_id)
+                    {
+                        pending.progress = progress;
+                    }
+                }
+                HttpWorkerEvent::OpenFinished(done) if done.tab_id == tab_id => {
+                    if let Some(pos) = self.pending_http.iter().position(|p| p.tab_id == tab_id) {
+                        self.pending_http.remove(pos);
+                    }
+                    let HttpOpenFinished {
+                        tab_id,
+                        url,
+                        title,
+                        source,
+                        open_options,
+                        initial_page_1based,
+                        result,
+                    } = *done;
+                    break match result {
+                        Ok(document) => {
+                            self.push_tab_with_id(
+                                tab_id,
+                                title,
+                                DocumentSource::HttpUrl { url, source },
+                                document,
+                                open_options,
+                                initial_page_1based,
+                                true,
+                            );
+                            Ok(tab_id)
+                        }
+                        Err(err) => Err(err),
+                    };
+                }
+                other => deferred_events.push(other),
+            }
+        };
+        if !deferred_events.is_empty()
+            && let Ok(tx) = self.http_tx.lock()
+        {
+            for ev in deferred_events {
+                let _ = tx.send(ev);
+            }
+        }
+        outcome
+    }
+
+    fn spawn_http_open(
+        &mut self,
+        url: String,
+        initial_page_1based: Option<usize>,
+        http_config: HttpConfig,
+        transport: Arc<dyn HttpTransport>,
+        focus_on_open: bool,
+    ) -> Result<TabId, ViewerError> {
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+
         let source = Arc::new(HttpRangeSource::with_transport(
             url.clone(),
             http_config,
             transport,
         ));
-        source.initialize(&self.cancel)?;
-        let (bytes, available) = source.snapshot();
+        let load_cancel = CancelToken::new();
         let mut opts = self.build_open_options();
-        opts.available = available;
-
-        // If the first chunk alone triggers MissingData during open (e.g. non-linearized PDF with
-        // trailer at EOF), fetch the tail chunk or fall back cleanly so opening always succeeds.
-        let document = match Document::from_bytes(bytes, Some(url.as_str()), &opts) {
-            Ok(doc) => doc,
-            Err(rupdf::Error::MissingData(range)) => {
-                let start = usize::try_from(range.start).unwrap_or(0);
-                let end = usize::try_from(range.end).unwrap_or(usize::MAX);
-                source.ensure_range(start..end, &self.cancel)?;
-                let (bytes2, avail2) = source.snapshot();
-                opts.available = avail2;
-                match Document::from_bytes(bytes2, Some(url.as_str()), &opts) {
-                    Ok(doc) => doc,
-                    Err(rupdf::Error::MissingData(_)) => {
-                        source.download_remaining(&self.cancel)?;
-                        let (full_bytes, full_avail) = source.snapshot();
-                        opts.available = full_avail;
-                        Document::from_bytes(full_bytes, Some(url.as_str()), &opts)?
-                    }
-                    Err(err) => return Err(ViewerError::Document(err)),
-                }
-            }
-            Err(err) => return Err(ViewerError::Document(err)),
-        };
-
+        opts.cancel = load_cancel.clone();
         let title = DocumentTarget::HttpUrl(url.clone()).display_name();
-        let id = self.push_tab(
-            title,
-            DocumentSource::HttpUrl { url, source },
-            document,
-            opts,
-            initial_page_1based,
-        );
+
+        let tx = self
+            .http_tx
+            .lock()
+            .map_err(|_| ViewerError::InvalidState("HTTP channel lock poisoned".to_owned()))?
+            .clone();
+        let wakeup = self.http_wakeup.as_ref().map(|w| Arc::clone(&w.0));
+        let worker_source = Arc::clone(&source);
+        let worker_cancel = load_cancel.clone();
+        let worker_url = url.clone();
+        let worker_title = title.clone();
+
+        thread::Builder::new()
+            .name("rupdf-viewer-http".to_owned())
+            .spawn(move || {
+                let notify = || {
+                    if let Some(cb) = &wakeup {
+                        cb();
+                    }
+                };
+                let mut open_opts = opts;
+                let result = execute_background_http_open(
+                    id,
+                    &worker_url,
+                    &worker_source,
+                    &mut open_opts,
+                    &worker_cancel,
+                    &tx,
+                    &notify,
+                );
+                let _ = tx.send(HttpWorkerEvent::OpenFinished(Box::new(HttpOpenFinished {
+                    tab_id: id,
+                    url: worker_url,
+                    title: worker_title,
+                    source: worker_source,
+                    open_options: open_opts,
+                    initial_page_1based,
+                    result,
+                })));
+                notify();
+            })?;
+
+        self.pending_http.push(PendingHttpLoad {
+            tab_id: id,
+            url,
+            title: title.clone(),
+            source,
+            cancel: load_cancel,
+            progress: HttpProgress {
+                downloaded_bytes: 0,
+                total_bytes: None,
+                range_mode: false,
+                complete: false,
+            },
+            focus_on_open,
+        });
+        self.announce(format!("Loading {title}..."));
         Ok(id)
+    }
+
+    /// Returns all currently active background HTTP open tasks.
+    #[must_use]
+    pub fn pending_http_loads(&self) -> &[PendingHttpLoad] {
+        &self.pending_http
+    }
+
+    /// Returns `true` when any background HTTP open or range request is currently running.
+    #[must_use]
+    pub fn is_http_loading(&self) -> bool {
+        !self.pending_http.is_empty() || !self.inflight_http_ranges.is_empty()
+    }
+
+    /// Cooperatively cancels an in-flight HTTP open request identified by `tab_id`.
+    pub fn cancel_http_load(&mut self, tab_id: TabId) -> bool {
+        if let Some(pos) = self.pending_http.iter().position(|p| p.tab_id == tab_id) {
+            let removed = self.pending_http.remove(pos);
+            removed.cancel.cancel();
+            self.announce(format!("Cancelled loading {}", removed.title));
+            return true;
+        }
+        if let Some(tok) = self.inflight_http_ranges.remove(&tab_id) {
+            tok.cancel();
+            self.announce("Cancelled HTTP range download");
+            return true;
+        }
+        false
+    }
+
+    /// Cooperatively cancels all active background HTTP open and range requests.
+    pub fn cancel_all_http_loads(&mut self) -> usize {
+        let mut count = 0;
+        for item in self.pending_http.drain(..) {
+            item.cancel.cancel();
+            count += 1;
+        }
+        for (_, tok) in self.inflight_http_ranges.drain() {
+            tok.cancel();
+            count += 1;
+        }
+        if count > 0 {
+            self.announce("Cancelled HTTP download");
+        }
+        count
+    }
+
+    fn spawn_http_range_fetch(&mut self, tab_id: TabId, range: Range<u64>) {
+        if self.inflight_http_ranges.contains_key(&tab_id) {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let Some(http_src) = tab.source.http_source().cloned() else {
+            return;
+        };
+        let Ok(tx_guard) = self.http_tx.lock() else {
+            return;
+        };
+        let tx = tx_guard.clone();
+        drop(tx_guard);
+
+        let range_cancel = CancelToken::new();
+        let mut opts = tab.open_options.clone();
+        opts.cancel = range_cancel.clone();
+        let wakeup = self.http_wakeup.as_ref().map(|w| Arc::clone(&w.0));
+        let worker_cancel = range_cancel.clone();
+
+        let spawned = thread::Builder::new()
+            .name("rupdf-viewer-http-range".to_owned())
+            .spawn(move || {
+                let res = (|| -> Result<Document, ViewerError> {
+                    let start = usize::try_from(range.start).unwrap_or(0);
+                    let end = usize::try_from(range.end).unwrap_or(usize::MAX);
+                    http_src.ensure_range(start..end, &worker_cancel)?;
+                    let (bytes, available) = http_src.snapshot();
+                    opts.available = available;
+                    let url = http_src.url().to_owned();
+                    Ok(Document::from_bytes(bytes, Some(url.as_str()), &opts)?)
+                })();
+                let _ = tx.send(HttpWorkerEvent::RangeFinished {
+                    tab_id,
+                    result: res,
+                });
+                if let Some(cb) = &wakeup {
+                    cb();
+                }
+            });
+        if spawned.is_ok() {
+            self.inflight_http_ranges.insert(tab_id, range_cancel);
+        }
     }
 
     fn push_tab(
@@ -1232,6 +1637,31 @@ impl ViewerApp {
     ) -> TabId {
         let id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
+        self.push_tab_with_id(
+            id,
+            title,
+            source,
+            document,
+            open_options,
+            initial_page_1based,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper wiring pre-allocated TabId for async HTTP opens"
+    )]
+    fn push_tab_with_id(
+        &mut self,
+        id: TabId,
+        title: String,
+        source: DocumentSource,
+        document: Document,
+        open_options: OpenOptions,
+        initial_page_1based: Option<usize>,
+        focus_tab: bool,
+    ) -> TabId {
         let canvas = self.canvas_size();
         let needs_pw = document.needs_password();
         let tab = DocumentTab::from_document(
@@ -1245,8 +1675,13 @@ impl ViewerApp {
             initial_page_1based,
         );
         self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
-        if needs_pw {
+        if focus_tab || self.tabs.len() == 1 {
+            self.active_tab = self.tabs.len() - 1;
+            if let Some(worker) = &self.tile_worker {
+                worker.cancel_inflight();
+            }
+        }
+        if needs_pw && (focus_tab || self.tabs.len() == 1) {
             self.modal = Some(ModalDialog::PasswordPrompt {
                 input: String::new(),
                 error: None,
@@ -1315,18 +1750,53 @@ impl ViewerApp {
         true
     }
 
-    /// Closes tab `index`, returning `true` if a tab was removed.
+    /// Requests closing tab `index`.
+    ///
+    /// If the tab contains unsaved PDF edits (`is_dirty()`), opens [`ModalDialog::ConfirmCloseTab`]
+    /// so the user can Save, Discard, or Cancel instead of silently losing work, and returns
+    /// `false`. Returns `true` when the tab had no unsaved edits and was closed immediately.
     pub fn close_tab(&mut self, index: usize) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
+            return false;
+        };
+        if tab.is_dirty() {
+            let tab_id = tab.id;
+            let title = tab.title.clone();
+            self.modal = Some(ModalDialog::ConfirmCloseTab {
+                tab_id,
+                title: title.clone(),
+            });
+            self.announce(format!(
+                "Unsaved changes in {title}; save, discard, or cancel"
+            ));
+            return false;
+        }
+        self.force_close_tab(index)
+    }
+
+    /// Unconditionally closes tab `index`, discarding any unsaved changes and cancelling any
+    /// in-flight background HTTP range download for that tab.
+    pub fn force_close_tab(&mut self, index: usize) -> bool {
         if index >= self.tabs.len() {
             return false;
         }
         let removed = self.tabs.remove(index);
+        if let Some(tok) = self.inflight_http_ranges.remove(&removed.id) {
+            tok.cancel();
+        }
         if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
             self.active_tab = self.tabs.len() - 1;
         }
         self.announce(format!("Closed tab {}", removed.title));
         self.schedule_visible_tiles();
         true
+    }
+
+    fn force_close_tab_by_id(&mut self, tab_id: TabId) -> bool {
+        let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        self.force_close_tab(index)
     }
 
     /// Returns the window title reflecting the active tab, page number, and unsaved marker.
@@ -1391,6 +1861,7 @@ impl ViewerApp {
         if tab.document.needs_password() || tab.viewport.page_count() == 0 {
             return;
         }
+        let tab_id = tab.id.0;
         let doc_gen = tab.cache.generation();
         let fp = tab.color.settings.cache_fingerprint();
         let rot_q = tab.viewport.rotation().quadrants();
@@ -1400,6 +1871,7 @@ impl ViewerApp {
         let mut missing_previews = Vec::new();
         for placed in &placements {
             let pkey = PreviewKey {
+                tab_id,
                 doc_generation: doc_gen,
                 page: placed.page,
                 rotation_quadrants: rot_q,
@@ -1408,7 +1880,7 @@ impl ViewerApp {
             if tab.cache.peek_preview(pkey).is_none() {
                 missing_previews.push(pkey);
             }
-            for (tkey, area) in visible_tile_specs(placed, &tab.viewport, doc_gen, fp) {
+            for (tkey, area) in visible_tile_specs(placed, &tab.viewport, tab_id, doc_gen, fp) {
                 if tab.cache.peek_tile(tkey).is_none() {
                     missing_tiles.push((tkey, area));
                 }
@@ -1417,11 +1889,19 @@ impl ViewerApp {
 
         let mut missing_thumbs = Vec::new();
         if thumb_panel_open {
+            let anchor = tab
+                .panel_scroll(PanelKind::Thumbnails)
+                .min(tab.viewport.page_count().saturating_sub(1));
             let cur = tab.viewport.current_page();
-            let start = cur.saturating_sub(4);
-            let end = (cur + 8).min(tab.viewport.page_count());
-            for page in start..end {
+            let base = if tab.panel_scroll(PanelKind::Thumbnails) > 0 {
+                anchor
+            } else {
+                cur.saturating_sub(4)
+            };
+            let end = (base + 12).min(tab.viewport.page_count());
+            for page in base..end {
                 let key = ThumbnailKey {
+                    tab_id,
                     doc_generation: doc_gen,
                     page,
                     color_fingerprint: fp,
@@ -1434,6 +1914,7 @@ impl ViewerApp {
 
         if !missing_tiles.is_empty() || !missing_previews.is_empty() || !missing_thumbs.is_empty() {
             worker.submit(
+                tab_id,
                 tab.document.clone(),
                 tab.color.settings.clone(),
                 tab.layers.layer_state().cloned(),
@@ -1446,49 +1927,152 @@ impl ViewerApp {
         }
     }
 
-    /// Advances smooth scroll/zoom animation, presentation transitions, auto-advance timers, and
-    /// drains finished background tiles.
+    /// Advances smooth scroll/zoom animation, presentation transitions, auto-advance timers,
+    /// background HTTP loads, and drains finished background tiles strictly routed by `tab_id`.
     pub fn tick(&mut self, dt_secs: f32) -> Vec<PlatformCommand> {
         let mut cmds = Vec::new();
         let mut needs_redraw = false;
         let mut should_reschedule = false;
-        let mut missing_ranges: Vec<Range<u64>> = Vec::new();
+        let mut missing_ranges: Vec<(TabId, Range<u64>)> = Vec::new();
+        let mut title_or_a11y_changed = false;
 
-        if let Some(worker) = &self.tile_worker {
-            let completed = worker.drain_completed();
-            if !completed.is_empty() {
-                needs_redraw = true;
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    for output in completed {
-                        match output {
-                            RenderOutput::Tile { key, bitmap } => {
-                                tab.cache.insert_tile(key, bitmap);
+        // 1. Drain background HTTP open & progressive range worker events.
+        let mut http_events = Vec::new();
+        if let Ok(rx) = self.http_rx.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                http_events.push(ev);
+            }
+        }
+        for ev in http_events {
+            match ev {
+                HttpWorkerEvent::OpenProgress { tab_id, progress } => {
+                    if let Some(pending) = self.pending_http.iter_mut().find(|p| p.tab_id == tab_id)
+                    {
+                        pending.progress = progress;
+                        let title = pending.title.clone();
+                        let msg = match progress.total_bytes {
+                            Some(total) if total > 0 => {
+                                let pct = (progress.downloaded_bytes.saturating_mul(100)) / total;
+                                format!(
+                                    "Downloading {title}: {} / {total} bytes ({pct}%)",
+                                    progress.downloaded_bytes
+                                )
                             }
-                            RenderOutput::Preview { key, bitmap } => {
-                                tab.cache.insert_preview(key, bitmap);
+                            _ => {
+                                format!("Downloading {title}: {} bytes", progress.downloaded_bytes)
                             }
-                            RenderOutput::Thumbnail { key, bitmap } => {
-                                tab.cache.insert_thumbnail(key, bitmap);
-                            }
-                            RenderOutput::MissingData { range, .. } => {
-                                missing_ranges.push(range);
-                            }
+                        };
+                        self.announce(msg);
+                        needs_redraw = true;
+                    }
+                }
+                HttpWorkerEvent::OpenFinished(done) => {
+                    let HttpOpenFinished {
+                        tab_id,
+                        url,
+                        title,
+                        source,
+                        open_options,
+                        initial_page_1based,
+                        result,
+                    } = *done;
+                    let Some(pos) = self.pending_http.iter().position(|p| p.tab_id == tab_id)
+                    else {
+                        continue;
+                    };
+                    let pending = self.pending_http.remove(pos);
+                    if pending.cancel.is_cancelled() {
+                        needs_redraw = true;
+                        continue;
+                    }
+                    match result {
+                        Ok(document) => {
+                            self.push_tab_with_id(
+                                tab_id,
+                                title,
+                                DocumentSource::HttpUrl { url, source },
+                                document,
+                                open_options,
+                                initial_page_1based,
+                                pending.focus_on_open,
+                            );
+                            title_or_a11y_changed = true;
+                            needs_redraw = true;
+                        }
+                        Err(ViewerError::Cancelled) => {
+                            self.announce(format!("Cancelled loading {title}"));
+                            needs_redraw = true;
+                        }
+                        Err(err) => {
+                            self.announce(format!("HTTP open failed ({title}): {err}"));
+                            needs_redraw = true;
+                        }
+                    }
+                }
+                HttpWorkerEvent::RangeFinished { tab_id, result } => {
+                    self.inflight_http_ranges.remove(&tab_id);
+                    let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+                    if let Ok(updated_doc) = result
+                        && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    {
+                        let sizes = collect_page_sizes(&updated_doc);
+                        tab.document = updated_doc;
+                        tab.viewport.set_page_sizes(sizes);
+                        let _ = tab.cache.bump_generation();
+                        if active_id == Some(tab_id) {
+                            should_reschedule = true;
+                            needs_redraw = true;
                         }
                     }
                 }
             }
         }
 
-        for range in missing_ranges {
-            let cancel = self.cancel.clone();
-            if let Some(tab) = self.tabs.get_mut(self.active_tab)
-                && tab
-                    .fetch_missing_http_range(range, &cancel)
-                    .unwrap_or(false)
-            {
-                should_reschedule = true;
-                needs_redraw = true;
+        // 2. Drain background tile worker, routing each artifact exclusively to its owning tab_id.
+        if let Some(worker) = &self.tile_worker {
+            let completed = worker.drain_completed();
+            let active_id = self.tabs.get(self.active_tab).map(|t| t.id.0);
+            for output in completed {
+                match output {
+                    RenderOutput::Tile { key, bitmap } => {
+                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id.0 == key.tab_id)
+                            && key.doc_generation == tab.cache.generation()
+                        {
+                            tab.cache.insert_tile(key, bitmap);
+                            if active_id == Some(key.tab_id) {
+                                needs_redraw = true;
+                            }
+                        }
+                    }
+                    RenderOutput::Preview { key, bitmap } => {
+                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id.0 == key.tab_id)
+                            && key.doc_generation == tab.cache.generation()
+                        {
+                            tab.cache.insert_preview(key, bitmap);
+                            if active_id == Some(key.tab_id) {
+                                needs_redraw = true;
+                            }
+                        }
+                    }
+                    RenderOutput::Thumbnail { key, bitmap } => {
+                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id.0 == key.tab_id)
+                            && key.doc_generation == tab.cache.generation()
+                        {
+                            tab.cache.insert_thumbnail(key, bitmap);
+                            if active_id == Some(key.tab_id) {
+                                needs_redraw = true;
+                            }
+                        }
+                    }
+                    RenderOutput::MissingData { tab_id, range, .. } => {
+                        missing_ranges.push((TabId(tab_id), range));
+                    }
+                }
             }
+        }
+
+        for (target_tab_id, range) in missing_ranges {
+            self.spawn_http_range_fetch(target_tab_id, range);
         }
 
         let mut auto_advance = false;
@@ -1512,7 +2096,7 @@ impl ViewerApp {
                 needs_redraw = true;
             }
         }
-        if page_changed {
+        if page_changed || title_or_a11y_changed {
             cmds.push(PlatformCommand::SetWindowTitle(self.window_title()));
             cmds.push(PlatformCommand::RefreshAccessibility);
         }
@@ -1713,6 +2297,28 @@ impl ViewerApp {
             KeyCode::Char('i') if matches!(self.modal, Some(ModalDialog::DocInfo)) => {
                 self.dismiss_modal()
             }
+            KeyCode::Char('s' | 'S')
+                if matches!(
+                    self.modal,
+                    Some(
+                        ModalDialog::ConfirmCloseTab { .. }
+                            | ModalDialog::ConfirmQuitUnsaved { .. }
+                    )
+                ) =>
+            {
+                self.save_and_confirm_modal()
+            }
+            KeyCode::Char('d' | 'D')
+                if matches!(
+                    self.modal,
+                    Some(
+                        ModalDialog::ConfirmCloseTab { .. }
+                            | ModalDialog::ConfirmQuitUnsaved { .. }
+                    )
+                ) =>
+            {
+                self.confirm_modal()
+            }
             KeyCode::Backspace => {
                 if let Some(
                     ModalDialog::PasswordPrompt { input, error }
@@ -1809,7 +2415,19 @@ impl ViewerApp {
                     PlatformCommand::RequestRedraw,
                 ]
             }
-            ModalDialog::ConfirmQuitUnsaved { .. } => vec![PlatformCommand::Exit],
+            ModalDialog::ConfirmCloseTab { tab_id, .. } => {
+                self.pending_post_save = None;
+                self.force_close_tab_by_id(tab_id);
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            ModalDialog::ConfirmQuitUnsaved { .. } => {
+                self.pending_post_save = None;
+                vec![PlatformCommand::Exit]
+            }
             ModalDialog::JsConsentPrompt => self.enable_javascript_for_active_tab(),
             ModalDialog::Pkcs12PasswordPrompt { path, input, .. } => {
                 let bytes = match fs::read(&path) {
@@ -1826,9 +2444,10 @@ impl ViewerApp {
                 let cancel = self.cancel.clone();
                 let sign_res = self.active_tab_mut().and_then(|tab| {
                     let file = tab.document.pdf_file()?.clone();
+                    let target_field = tab.signatures.target_field.take();
                     match tab
                         .signatures
-                        .sign_with_pkcs12_bytes(&file, &bytes, &input, None)
+                        .sign_with_pkcs12_bytes(&file, &bytes, &input, target_field)
                     {
                         Ok(signed) => Some(tab.commit_pdf_snapshot("Sign PDF", signed, &cancel)),
                         Err(err) => Some(Err(err)),
@@ -1861,10 +2480,131 @@ impl ViewerApp {
     /// Dismisses any active [`ModalDialog`] without performing destructive or external actions.
     pub fn dismiss_modal(&mut self) -> Vec<PlatformCommand> {
         self.modal = None;
+        self.pending_post_save = None;
         vec![
             PlatformCommand::RefreshAccessibility,
             PlatformCommand::RequestRedraw,
         ]
+    }
+
+    /// Saves unsaved changes and completes the pending close-tab or quit confirmation modal.
+    ///
+    /// If a dirty tab has no local filesystem path yet (e.g. an in-memory or HTTP document),
+    /// focuses that tab, keeps it open safely, and emits [`PlatformCommand::PromptSaveAs`].
+    pub fn save_and_confirm_modal(&mut self) -> Vec<PlatformCommand> {
+        let Some(modal) = self.modal.take() else {
+            return Vec::new();
+        };
+        match modal {
+            ModalDialog::ConfirmCloseTab { tab_id, title } => {
+                let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                    return vec![PlatformCommand::RequestRedraw];
+                };
+                if self.tabs[idx].source.local_path().is_some() {
+                    match self.tabs[idx].save_in_place() {
+                        Ok(path) => {
+                            self.force_close_tab(idx);
+                            self.announce(format!("Saved {} and closed tab", path.display()));
+                            vec![
+                                PlatformCommand::SetWindowTitle(self.window_title()),
+                                PlatformCommand::RefreshAccessibility,
+                                PlatformCommand::RequestRedraw,
+                            ]
+                        }
+                        Err(err) => {
+                            self.modal = Some(ModalDialog::ConfirmCloseTab { tab_id, title });
+                            self.announce(format!("Save failed: {err}"));
+                            vec![PlatformCommand::RequestRedraw]
+                        }
+                    }
+                } else {
+                    self.select_tab(idx);
+                    self.pending_post_save = Some(PendingPostSave::CloseTab(tab_id));
+                    vec![
+                        PlatformCommand::SetWindowTitle(self.window_title()),
+                        PlatformCommand::PromptSaveAs {
+                            suggested_name: title,
+                        },
+                        PlatformCommand::RefreshAccessibility,
+                        PlatformCommand::RequestRedraw,
+                    ]
+                }
+            }
+            ModalDialog::ConfirmQuitUnsaved { dirty_tabs } => {
+                let dirty_indices: Vec<usize> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| t.is_dirty().then_some(i))
+                    .collect();
+                for idx in dirty_indices {
+                    if self.tabs[idx].source.local_path().is_some() {
+                        if let Err(err) = self.tabs[idx].save_in_place() {
+                            self.modal = Some(ModalDialog::ConfirmQuitUnsaved { dirty_tabs });
+                            self.announce(format!("Save failed: {err}"));
+                            return vec![PlatformCommand::RequestRedraw];
+                        }
+                    } else {
+                        let suggested = self.tabs[idx].title.clone();
+                        self.select_tab(idx);
+                        self.pending_post_save = Some(PendingPostSave::Quit);
+                        return vec![
+                            PlatformCommand::SetWindowTitle(self.window_title()),
+                            PlatformCommand::PromptSaveAs {
+                                suggested_name: suggested,
+                            },
+                            PlatformCommand::RefreshAccessibility,
+                            PlatformCommand::RequestRedraw,
+                        ];
+                    }
+                }
+                vec![PlatformCommand::Exit]
+            }
+            other => {
+                self.modal = Some(other);
+                self.confirm_modal()
+            }
+        }
+    }
+
+    /// Saves the active tab to `path` and completes any deferred post-save close or quit action.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if no tab is open or saving fails.
+    pub fn save_active_tab_as(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<Vec<PlatformCommand>, ViewerError> {
+        let path_ref = path.as_ref();
+        let active_id = {
+            let tab = self
+                .active_tab_mut()
+                .ok_or_else(|| ViewerError::InvalidState("no active tab to save".to_owned()))?;
+            tab.save_as(path_ref)?;
+            tab.id
+        };
+        self.announce(format!("Saved {}", path_ref.display()));
+        let mut cmds = Vec::new();
+        match self.pending_post_save.take() {
+            Some(PendingPostSave::CloseTab(tab_id)) if tab_id == active_id => {
+                self.force_close_tab_by_id(tab_id);
+            }
+            Some(PendingPostSave::Quit) => {
+                if self.tabs.iter().all(|t| !t.is_dirty()) {
+                    cmds.push(PlatformCommand::Exit);
+                    return Ok(cmds);
+                }
+                cmds.extend(self.handle_action(Action::Quit, None));
+            }
+            other => {
+                self.pending_post_save = other;
+            }
+        }
+        cmds.push(PlatformCommand::SetWindowTitle(self.window_title()));
+        cmds.push(PlatformCommand::RefreshAccessibility);
+        cmds.push(PlatformCommand::RequestRedraw);
+        Ok(cmds)
     }
 
     /// Executes a resolved viewer [`Action`] with an optional numeric prefix (e.g. `12g`, `150z`).
@@ -1949,6 +2689,15 @@ impl ViewerApp {
                 let mut exited_presentation = false;
                 if self.modal.is_some() {
                     self.modal = None;
+                    self.pending_post_save = None;
+                } else if self.is_http_loading()
+                    && !self.active_tab().is_some_and(|t| {
+                        t.search.input_focused
+                            || t.selection.is_some()
+                            || t.forms.interaction.text_session().is_some()
+                    })
+                {
+                    let _ = self.cancel_all_http_loads();
                 } else if let Some(tab) = self.active_tab_mut() {
                     if tab.search.input_focused {
                         tab.search.input_focused = false;
@@ -2685,20 +3434,21 @@ impl ViewerApp {
                     }
                     if button == PointerButton::Left
                         && let Some((page, page_pt)) = tab.viewport.viewport_to_page(vp_pt)
-                        && let Some(file) = tab.document.pdf_file().cloned()
+                        && let Some(before_file) = tab.document.pdf_file().cloned()
+                        && let Ok((out, committed)) =
+                            tab.run_form_interaction(move |interaction, engine| {
+                                interaction.pointer_up(engine, page, page_pt)
+                            })
                     {
-                        let interaction = &mut tab.forms.interaction;
-                        if let Ok((out, committed)) = with_disabled_script_engine(&file, |engine| {
-                            interaction.pointer_up(engine, page, page_pt)
-                        }) {
-                            widget_effects = out.effects;
-                            if out.changed {
-                                let _ =
-                                    tab.commit_pdf_snapshot("Edit form field", committed, &cancel);
-                            }
+                        widget_effects = out.effects;
+                        if out.changed || pdf_files_differ(&before_file, &committed) {
+                            let _ = tab.commit_pdf_snapshot("Edit form field", committed, &cancel);
                         }
                     }
                 }
+                self.schedule_visible_tiles();
+                cmds.push(PlatformCommand::SetWindowTitle(self.window_title()));
+                cmds.push(PlatformCommand::RefreshAccessibility);
                 if let Some(text) = quick_copy {
                     self.announce(format!("Copied {} chars", text.chars().count()));
                     cmds.push(PlatformCommand::CopyClipboard(text));
@@ -2716,6 +3466,24 @@ impl ViewerApp {
                 shift,
                 ctrl,
             } => {
+                if !ctrl
+                    && !shift
+                    && let Some(panel) = self.active_panel
+                    && pos.x >= 0.0
+                    && pos.x < origin.x
+                {
+                    let delta = if dy > 0.0 {
+                        -3
+                    } else if dy < 0.0 {
+                        3
+                    } else {
+                        0
+                    };
+                    if delta != 0 {
+                        return self.scroll_active_panel(delta);
+                    }
+                    let _ = panel;
+                }
                 let vp_pt = Point::new(pos.x - origin.x, pos.y - origin.y);
                 if let Some(tab) = self.active_tab_mut() {
                     if ctrl {
@@ -2762,24 +3530,23 @@ impl ViewerApp {
                 link_to_follow = Some(link.target.clone());
             }
 
-            // 2. Check AcroForm widgets on single-click.
+            // 2. Check AcroForm widgets on single-click, honoring live JS enablement.
             let mut widget_handled = false;
             if link_to_follow.is_none()
                 && click_count == 1
                 && let Some(file) = tab.document.pdf_file().cloned()
                 && let Ok(Some(hit)) = rupdf_pdf::interactive::hit_test(&file, page, page_pt)
-                && hit.field_kind.is_some()
+                && (hit.field_kind.is_some() || hit.kind == Some(AnnotationKind::Widget))
+                && let Ok((out, committed)) =
+                    tab.run_form_interaction(move |interaction, engine| {
+                        interaction.pointer_down(engine, page, page_pt)
+                    })
             {
-                let interaction = &mut tab.forms.interaction;
-                if let Ok((out, committed)) = with_disabled_script_engine(&file, |engine| {
-                    interaction.pointer_down(engine, page, page_pt)
-                }) {
-                    effects = out.effects;
-                    if out.changed {
-                        let _ = tab.commit_pdf_snapshot("Form interaction", committed, &cancel);
-                    }
-                    widget_handled = true;
+                effects = out.effects;
+                if out.changed || pdf_files_differ(&file, &committed) {
+                    let _ = tab.commit_pdf_snapshot("Form interaction", committed, &cancel);
                 }
+                widget_handled = true;
             }
 
             // 3. Otherwise start text selection (1=char, 2=word, 3=line, 4+=block).
@@ -2856,8 +3623,37 @@ impl ViewerApp {
                 });
                 cmds.push(PlatformCommand::RefreshAccessibility);
             }
-            LinkTarget::Attachment { name, .. } => {
-                self.announce(format!("Embedded attachment link: {name}"));
+            LinkTarget::Attachment { name, destination } => {
+                let extracted = self.active_tab().and_then(|tab| {
+                    let file = tab.document.pdf_file()?;
+                    file.attachments().into_iter().find_map(|(key, spec)| {
+                        if key == *name || spec.name == *name {
+                            let decoded = spec.data(file)?;
+                            let display = if spec.name.is_empty() { key } else { spec.name };
+                            Some((display, Arc::<[u8]>::from(decoded.data)))
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some((display_name, bytes)) = extracted {
+                    match self.open_bytes(display_name.clone(), bytes, None) {
+                        Ok(_) => {
+                            cmds.push(PlatformCommand::SetWindowTitle(self.window_title()));
+                            cmds.push(PlatformCommand::RefreshAccessibility);
+                            if let Some(dest) = destination {
+                                cmds.extend(self.activate_link_target(dest));
+                            }
+                        }
+                        Err(err) => {
+                            self.announce(format!(
+                                "Cannot open embedded attachment '{display_name}': {err}"
+                            ));
+                        }
+                    }
+                } else {
+                    self.announce(format!("Embedded attachment not found: {name}"));
+                }
             }
             LinkTarget::Command(cmd) => match cmd.as_str() {
                 "NextPage" => cmds.extend(self.handle_action(Action::NextPage, None)),
@@ -2947,19 +3743,24 @@ impl ViewerApp {
         let cancel = self.cancel.clone();
         let mut cmds = Vec::new();
         let mut effects = Vec::new();
+        let mut changed = false;
         if let Some(tab) = self.tabs.get_mut(self.active_tab)
-            && let Some(file) = tab.document.pdf_file().cloned()
+            && let Some(before_file) = tab.document.pdf_file().cloned()
         {
             let page = tab.viewport.current_page();
-            let interaction = &mut tab.forms.interaction;
-            if let Ok((out, committed)) = with_disabled_script_engine(&file, |engine| {
+            if let Ok((out, committed)) = tab.run_form_interaction(move |interaction, engine| {
                 interaction.tab(engine, page, direction, TabOrder::PageDefault)
             }) {
                 effects = out.effects;
-                if out.changed {
+                if out.changed || pdf_files_differ(&before_file, &committed) {
                     let _ = tab.commit_pdf_snapshot("Form edit", committed, &cancel);
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.schedule_visible_tiles();
+            cmds.push(PlatformCommand::SetWindowTitle(self.window_title()));
         }
         for eff in effects {
             cmds.extend(self.apply_action_effect(eff));
@@ -3134,6 +3935,763 @@ impl ViewerApp {
         }
         cmds
     }
+
+    // --- Interactive Panel Editing & Scrolling Actions (VIE-02 / VIE-06) ---
+
+    /// Scrolls the currently open sidebar panel vertically by `delta_rows`.
+    pub fn scroll_active_panel(&mut self, delta_rows: isize) -> Vec<PlatformCommand> {
+        if let (Some(panel), Some(tab)) = (self.active_panel, self.active_tab_mut()) {
+            tab.scroll_panel(panel, delta_rows);
+        }
+        if self.active_panel == Some(PanelKind::Thumbnails) {
+            self.schedule_visible_tiles();
+        }
+        vec![PlatformCommand::RequestRedraw]
+    }
+
+    /// Cycles the active annotation creation tool in [`AnnotationsPanel`].
+    pub fn cycle_annotation_tool(&mut self) -> Vec<PlatformCommand> {
+        const TOOLS: &[AnnotationKind] = &[
+            AnnotationKind::Text,
+            AnnotationKind::Highlight,
+            AnnotationKind::Underline,
+            AnnotationKind::StrikeOut,
+            AnnotationKind::Square,
+            AnnotationKind::Circle,
+            AnnotationKind::Stamp,
+            AnnotationKind::FreeText,
+            AnnotationKind::Ink,
+            AnnotationKind::Redact,
+        ];
+        if let Some(tab) = self.active_tab_mut() {
+            let cur = tab
+                .annotations
+                .active_tool
+                .unwrap_or(tab.annotations.draft.kind);
+            let pos = TOOLS.iter().position(|&k| k == cur).unwrap_or(0);
+            let next = TOOLS[(pos + 1) % TOOLS.len()];
+            tab.annotations.active_tool = Some(next);
+            tab.annotations.draft.kind = next;
+            self.announce(format!("Annotation tool: {next:?}"));
+        }
+        vec![
+            PlatformCommand::RefreshAccessibility,
+            PlatformCommand::RequestRedraw,
+        ]
+    }
+
+    /// Creates a new annotation on the active page using `kind_override` (or the panel's selected
+    /// tool), adopting any active text selection quads/contents when available.
+    pub fn create_annotation_on_current_page(
+        &mut self,
+        kind_override: Option<AnnotationKind>,
+    ) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let page = tab.viewport.current_page();
+            if let Some(file) = tab.document.pdf_file().cloned() {
+                let mut spec = tab.annotations.draft.clone();
+                spec.kind = kind_override
+                    .or(tab.annotations.active_tool)
+                    .unwrap_or(spec.kind);
+                if let Some(sel) = &tab.selection
+                    && sel.page == page
+                    && !sel.quads.is_empty()
+                {
+                    let pdf_quads: Vec<Quad> = sel
+                        .quads
+                        .iter()
+                        .map(|q| {
+                            let pr = page_rect_to_pdf_rect(&file, page, q.bounds());
+                            Quad::from_rect(pr)
+                        })
+                        .collect();
+                    if let Some(first) = pdf_quads.first() {
+                        let mut bounds = first.bounds();
+                        for q in &pdf_quads[1..] {
+                            bounds = bounds.union(q.bounds());
+                        }
+                        spec.pdf_rect = bounds;
+                    }
+                    spec.quads = pdf_quads;
+                    if spec.contents.is_empty() && !sel.text.is_empty() {
+                        spec.contents.clone_from(&sel.text);
+                    }
+                } else {
+                    let count = tab.annotations.page_annotations.len();
+                    let shift = (count % 8) as f32 * 18.0;
+                    spec.pdf_rect = Rect::new(
+                        72.0 + shift,
+                        (660.0 - shift).max(72.0),
+                        168.0 + shift,
+                        (700.0 - shift).max(100.0),
+                    );
+                    if spec.contents.is_empty() {
+                        spec.contents = format!("{:?} {}", spec.kind, count + 1);
+                    }
+                }
+                let kind_label = format!("Add {:?} annotation", spec.kind);
+                Some(
+                    AnnotationsPanel::create_annotation(&file, page, &spec).and_then(
+                        |(updated, _)| {
+                            tab.commit_pdf_snapshot(kind_label.clone(), updated, &cancel)?;
+                            Ok(kind_label)
+                        },
+                    ),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        match res {
+            Some(Ok(msg)) => {
+                self.announce(msg);
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Some(Err(err)) => {
+                self.announce(format!("Annotation error: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Selects annotation `list_index` in [`AnnotationsPanel`] and scrolls it into view.
+    pub fn select_annotation(&mut self, list_index: usize) -> Vec<PlatformCommand> {
+        if let Some(tab) = self.active_tab_mut()
+            && let Some(annot) = tab.annotations.page_annotations.get(list_index).cloned()
+        {
+            tab.annotations.selected = Some(list_index);
+            if let Some(file) = tab.document.pdf_file() {
+                let page_rect = pdf_rect_to_page_rect(file, annot.page, annot.pdf_rect);
+                tab.viewport
+                    .scroll_to_page_point(annot.page, Point::new(page_rect.x0, page_rect.y0));
+            }
+            self.announce(format!("Selected {} annotation", annot.subtype_name));
+            self.schedule_visible_tiles();
+        }
+        vec![
+            PlatformCommand::RefreshAccessibility,
+            PlatformCommand::RequestRedraw,
+        ]
+    }
+
+    /// Cycles the opacity of the annotation at `/Annots` index `annot_index` on the active page.
+    pub fn cycle_annotation_opacity(&mut self, annot_index: usize) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let page = tab.viewport.current_page();
+            if let Some(file) = tab.document.pdf_file().cloned()
+                && let Some(summary) = tab
+                    .annotations
+                    .page_annotations
+                    .iter()
+                    .find(|a| a.index == annot_index)
+                    .cloned()
+            {
+                let next_opacity = if summary.opacity > 0.85 {
+                    0.6
+                } else if summary.opacity > 0.45 {
+                    0.35
+                } else {
+                    1.0
+                };
+                let spec = AnnotationSpec {
+                    kind: summary.kind.unwrap_or(AnnotationKind::Text),
+                    pdf_rect: summary.pdf_rect,
+                    contents: summary.contents,
+                    author: summary.author,
+                    opacity: next_opacity,
+                    ..tab.annotations.draft.clone()
+                };
+                Some(
+                    AnnotationsPanel::update_annotation(&file, page, annot_index, &spec).and_then(
+                        |updated| {
+                            tab.commit_pdf_snapshot("Update annotation", updated, &cancel)?;
+                            Ok(next_opacity)
+                        },
+                    ),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(Ok(op)) = res {
+            self.announce(format!("Updated annotation opacity to {:.0}%", op * 100.0));
+            self.schedule_visible_tiles();
+            return vec![
+                PlatformCommand::SetWindowTitle(self.window_title()),
+                PlatformCommand::RefreshAccessibility,
+                PlatformCommand::RequestRedraw,
+            ];
+        }
+        vec![PlatformCommand::RequestRedraw]
+    }
+
+    /// Deletes the annotation at `/Annots` index `annot_index` on the active page.
+    pub fn delete_page_annotation(&mut self, annot_index: usize) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let page = tab.viewport.current_page();
+            tab.document.pdf_file().cloned().map(|file| {
+                AnnotationsPanel::remove_annotation(&file, page, annot_index).and_then(|updated| {
+                    tab.commit_pdf_snapshot("Delete annotation", updated, &cancel)
+                })
+            })
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(())) => {
+                self.announce("Deleted annotation");
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Some(Err(err)) => {
+                self.announce(format!("Delete annotation failed: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Moves PDF page `from` to `to` and commits a new undoable snapshot.
+    pub fn move_pdf_page(&mut self, from: usize, to: usize) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.document.pdf_file().cloned().map(|file| {
+                ThumbnailPanel::reorder_pdf_page(&file, from, to).and_then(|updated| {
+                    tab.commit_pdf_snapshot(
+                        format!("Move page {} to {}", from + 1, to + 1),
+                        updated,
+                        &cancel,
+                    )?;
+                    tab.viewport.jump_to_page_immediate(to);
+                    tab.on_page_changed(&cancel);
+                    Ok(())
+                })
+            })
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(())) => {
+                self.announce(format!("Moved page {} to {}", from + 1, to + 1));
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Some(Err(err)) => {
+                self.announce(format!("Reorder page failed: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Deletes PDF `page` (when the document has at least 2 pages) and commits an undoable snapshot.
+    pub fn delete_pdf_page(&mut self, page: usize) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.document.pdf_file().cloned().map(|file| {
+                ThumbnailPanel::delete_pdf_page(&file, page).and_then(|updated| {
+                    tab.commit_pdf_snapshot(format!("Delete page {}", page + 1), updated, &cancel)?;
+                    let clamped = page.min(tab.viewport.page_count().saturating_sub(1));
+                    tab.viewport.jump_to_page_immediate(clamped);
+                    tab.on_page_changed(&cancel);
+                    Ok(())
+                })
+            })
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(())) => {
+                self.announce(format!("Deleted page {}", page + 1));
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Some(Err(err)) => {
+                self.announce(format!("Delete page failed: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Selects and interacts with `field_list_idx` in [`FormsPanel`] (toggles checkboxes, cycles
+    /// combo/list choices, focuses text widgets for inline editing, or jumps to signature panel).
+    pub fn activate_form_field_in_panel(&mut self, field_list_idx: usize) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let mut cmds = Vec::new();
+        let mut effects = Vec::new();
+        let mut open_sig_panel = false;
+
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && let Some(summary) = tab.forms.fields.get(field_list_idx).cloned()
+        {
+            tab.forms.selected = Some(field_list_idx);
+            if let Some(page) = summary.first_page
+                && page != tab.viewport.current_page()
+            {
+                tab.viewport.jump_to_page_immediate(page);
+                tab.on_page_changed(&cancel);
+            }
+
+            if summary.kind == Some(FieldKind::Signature) {
+                tab.signatures.target_field = Some(summary.full_name.clone());
+                open_sig_panel = true;
+            } else if !summary.read_only
+                && let Some(field_id) = summary.id
+                && let Some(file) = tab.document.pdf_file().cloned()
+            {
+                match summary.kind {
+                    Some(FieldKind::CheckBox) => {
+                        let (checked, on_value) = Form::new(&file).find_by_id(field_id).map_or(
+                            (false, "Yes".to_owned()),
+                            |f| {
+                                let on = f
+                                    .export_values()
+                                    .into_iter()
+                                    .find(|v| !v.is_empty() && v != "Off")
+                                    .unwrap_or_else(|| "Yes".to_owned());
+                                (f.is_checked(), on)
+                            },
+                        );
+                        let next_val = if checked {
+                            FieldValue::Button("Off".to_owned())
+                        } else {
+                            FieldValue::Button(on_value)
+                        };
+                        if tab.js_console.is_enabled()
+                            && let Some(Ok((outcome, logs, committed))) =
+                                tab.js_console.worker().map(|w| {
+                                    w.commit_field_value(
+                                        field_id,
+                                        next_val.clone(),
+                                        WritePolicy::EnforceReadOnly,
+                                    )
+                                })
+                        {
+                            tab.js_console.append_logs(logs);
+                            effects = outcome.effects;
+                            if outcome.accepted {
+                                let _ =
+                                    tab.commit_pdf_snapshot("Toggle checkbox", committed, &cancel);
+                            }
+                        } else if let Ok(updated) =
+                            FormsPanel::set_field_value_no_js(&file, field_id, &next_val)
+                        {
+                            let _ = tab.commit_pdf_snapshot("Toggle checkbox", updated, &cancel);
+                        }
+                    }
+                    Some(FieldKind::ComboBox | FieldKind::ListBox)
+                        if !summary.options.is_empty() =>
+                    {
+                        let current_opt = match &summary.value {
+                            FieldValue::Text(s) => Some(s.as_str()),
+                            FieldValue::Choices(c) => c.first().map(String::as_str),
+                            _ => None,
+                        };
+                        let next_idx = current_opt
+                            .and_then(|cur| summary.options.iter().position(|o| o == cur))
+                            .map_or(0, |i| (i + 1) % summary.options.len());
+                        let chosen = summary.options[next_idx].clone();
+                        let next_val = if summary.kind == Some(FieldKind::ListBox) {
+                            FieldValue::Choices(vec![chosen])
+                        } else {
+                            FieldValue::Text(chosen)
+                        };
+                        if tab.js_console.is_enabled()
+                            && let Some(Ok((outcome, logs, committed))) =
+                                tab.js_console.worker().map(|w| {
+                                    w.commit_field_value(
+                                        field_id,
+                                        next_val.clone(),
+                                        WritePolicy::EnforceReadOnly,
+                                    )
+                                })
+                        {
+                            tab.js_console.append_logs(logs);
+                            effects = outcome.effects;
+                            if outcome.accepted {
+                                let _ = tab.commit_pdf_snapshot(
+                                    "Select form choice",
+                                    committed,
+                                    &cancel,
+                                );
+                            }
+                        } else if let Ok(updated) =
+                            FormsPanel::set_field_value_no_js(&file, field_id, &next_val)
+                        {
+                            let _ = tab.commit_pdf_snapshot("Select form choice", updated, &cancel);
+                        }
+                    }
+                    Some(FieldKind::Text) => {
+                        let widget_target = Form::new(&file).find_by_id(field_id).and_then(|f| {
+                            let w = f.widgets().first()?;
+                            Some((w.page()?, w.id()?))
+                        });
+                        if let Some((w_page, w_id)) = widget_target
+                            && let Ok((out, committed)) =
+                                tab.run_form_interaction(move |interaction, engine| {
+                                    interaction.focus(engine, w_page, w_id)
+                                })
+                        {
+                            effects = out.effects;
+                            if out.changed {
+                                let _ =
+                                    tab.commit_pdf_snapshot("Focus text field", committed, &cancel);
+                            }
+                        }
+                    }
+                    Some(FieldKind::PushButton | FieldKind::RadioGroup) => {
+                        let widget_center = Form::new(&file).find_by_id(field_id).and_then(|f| {
+                            let w = f.widgets().first()?;
+                            let page = w.page()?;
+                            let pr = pdf_rect_to_page_rect(&file, page, w.rect());
+                            Some((
+                                page,
+                                Point::new((pr.x0 + pr.x1) * 0.5, (pr.y0 + pr.y1) * 0.5),
+                            ))
+                        });
+                        if let Some((w_page, center)) = widget_center
+                            && let Ok(((down_out, up_out), committed)) =
+                                tab.run_form_interaction(move |interaction, engine| {
+                                    let d = interaction.pointer_down(engine, w_page, center)?;
+                                    let u = interaction.pointer_up(engine, w_page, center)?;
+                                    Ok((d, u))
+                                })
+                        {
+                            effects.extend(down_out.effects);
+                            effects.extend(up_out.effects);
+                            if down_out.changed || up_out.changed {
+                                let _ = tab.commit_pdf_snapshot(
+                                    "Activate form button",
+                                    committed,
+                                    &cancel,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.announce(format!("Selected field {}", summary.full_name));
+        }
+
+        if open_sig_panel {
+            self.active_panel = Some(PanelKind::Signatures);
+            self.sync_viewport_sizes();
+        }
+        for eff in effects {
+            cmds.extend(self.apply_action_effect(eff));
+        }
+        self.schedule_visible_tiles();
+        cmds.push(PlatformCommand::SetWindowTitle(self.window_title()));
+        cmds.push(PlatformCommand::RefreshAccessibility);
+        cmds.push(PlatformCommand::RequestRedraw);
+        cmds
+    }
+
+    /// Clears the value of `field_list_idx` in [`FormsPanel`].
+    pub fn clear_form_field_in_panel(&mut self, field_list_idx: usize) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && let Some(summary) = tab.forms.fields.get(field_list_idx).cloned()
+            && !summary.read_only
+            && let Some(field_id) = summary.id
+            && let Some(file) = tab.document.pdf_file().cloned()
+        {
+            let empty = match summary.kind {
+                Some(FieldKind::CheckBox | FieldKind::RadioGroup) => {
+                    FieldValue::Button("Off".to_owned())
+                }
+                _ => FieldValue::None,
+            };
+            if let Ok(updated) = FormsPanel::set_field_value_no_js(&file, field_id, &empty)
+                && tab
+                    .commit_pdf_snapshot(
+                        format!("Clear field {}", summary.full_name),
+                        updated,
+                        &cancel,
+                    )
+                    .is_ok()
+            {
+                self.announce(format!("Cleared field {}", summary.full_name));
+                self.schedule_visible_tiles();
+                return vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ];
+            }
+        }
+        vec![PlatformCommand::RequestRedraw]
+    }
+
+    /// Resets all `AcroForm` fields in the active PDF back to their default values (`/DV`).
+    pub fn reset_all_form_fields(&mut self) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.document.pdf_file().cloned().map(|file| {
+                FormsPanel::reset_all_fields(&file).and_then(|updated| {
+                    tab.commit_pdf_snapshot("Reset form fields", updated, &cancel)
+                })
+            })
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(())) => {
+                self.announce("Reset all form fields");
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Some(Err(err)) => {
+                self.announce(format!("Form reset failed: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Queues a pending redaction area from the current text selection (or a default area on the
+    /// active page if no text is selected).
+    pub fn mark_redaction_from_selection_or_page(&mut self) -> Vec<PlatformCommand> {
+        if let Some(tab) = self.active_tab_mut() {
+            let page = tab.viewport.current_page();
+            if let Some(sel) = tab.selection.take()
+                && !sel.quads.is_empty()
+            {
+                tab.redaction.mark_quads(sel.page, sel.quads);
+            } else {
+                let idx = tab.redaction.pending_areas.len() as f32;
+                let y = 72.0 + (idx % 10.0) * 32.0;
+                tab.redaction
+                    .mark_rect(page, Rect::new(72.0, y, 320.0, y + 24.0));
+            }
+            let total = tab.redaction.pending_areas.len();
+            self.announce(format!("Queued redaction area ({total} pending)"));
+        }
+        vec![
+            PlatformCommand::RefreshAccessibility,
+            PlatformCommand::RequestRedraw,
+        ]
+    }
+
+    /// Permanently applies all pending redaction areas and `/Redact` annotations in the active tab.
+    pub fn apply_pending_redactions(&mut self) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if let (Some(file), Some(pdf_doc)) = (
+                tab.document.pdf_file().cloned(),
+                tab.document.as_pdf().cloned(),
+            ) {
+                Some(
+                    tab.redaction
+                        .apply_redactions(&file, pdf_doc.loader(), &cancel)
+                        .and_then(|(updated, report)| {
+                            tab.commit_pdf_snapshot("Apply redactions", updated, &cancel)?;
+                            Ok(report)
+                        }),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(report)) => {
+                self.announce(format!(
+                    "Applied redactions ({} glyphs, {} images removed)",
+                    report.removed_glyphs,
+                    report.blanked_images + report.removed_images
+                ));
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Some(Err(err)) => {
+                self.announce(format!("Redaction failed: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Clears all queued (unapplied) redaction areas in the active tab.
+    pub fn clear_pending_redactions(&mut self) -> Vec<PlatformCommand> {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.redaction.clear_pending();
+            self.announce("Cleared pending redaction areas");
+        }
+        vec![
+            PlatformCommand::RefreshAccessibility,
+            PlatformCommand::RequestRedraw,
+        ]
+    }
+
+    /// Requests an OS PKCS#12 file picker to sign the active PDF (optionally targeting
+    /// `field_name`).
+    pub fn prompt_sign_pdf(&mut self, field_name: Option<String>) -> Vec<PlatformCommand> {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.signatures.target_field = field_name;
+        }
+        vec![
+            PlatformCommand::PromptPkcs12File,
+            PlatformCommand::RequestRedraw,
+        ]
+    }
+
+    /// Clears the cryptographic signature from `field_name` in the active PDF.
+    pub fn clear_signature_by_name(&mut self, field_name: &str) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.document.pdf_file().cloned().map(|file| {
+                tab.signatures
+                    .clear_signature_field(&file, field_name)
+                    .and_then(|updated| {
+                        tab.commit_pdf_snapshot(
+                            format!("Clear signature {field_name}"),
+                            updated,
+                            &cancel,
+                        )
+                    })
+            })
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(())) => {
+                self.announce(format!("Cleared signature '{field_name}'"));
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Some(Err(err)) => {
+                self.announce(format!("Clear signature failed: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Toggles sandboxed `JavaScript` for the active tab (prompting for explicit consent before
+    /// enabling).
+    pub fn toggle_javascript_for_active_tab(&mut self) -> Vec<PlatformCommand> {
+        let Some(tab) = self.active_tab_mut() else {
+            return Vec::new();
+        };
+        if tab.js_console.is_enabled() {
+            tab.js_console.disable();
+            self.announce("JavaScript disabled for active document");
+            vec![
+                PlatformCommand::RefreshAccessibility,
+                PlatformCommand::RequestRedraw,
+            ]
+        } else if tab.js_console.consent == JsConsentState::DisabledByCli {
+            self.announce("JavaScript cannot be enabled because -J was passed");
+            vec![PlatformCommand::RequestRedraw]
+        } else {
+            self.modal = Some(ModalDialog::JsConsentPrompt);
+            vec![
+                PlatformCommand::RefreshAccessibility,
+                PlatformCommand::RequestRedraw,
+            ]
+        }
+    }
+}
+
+impl Drop for ViewerApp {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        for item in &self.pending_http {
+            item.cancel.cancel();
+        }
+        for tok in self.inflight_http_ranges.values() {
+            tok.cancel();
+        }
+    }
+}
+
+fn execute_background_http_open(
+    tab_id: TabId,
+    url: &str,
+    source: &Arc<HttpRangeSource>,
+    opts: &mut OpenOptions,
+    cancel: &CancelToken,
+    tx: &mpsc::Sender<HttpWorkerEvent>,
+    notify: &dyn Fn(),
+) -> Result<Document, ViewerError> {
+    source.initialize_with_progress(cancel, |progress| {
+        let _ = tx.send(HttpWorkerEvent::OpenProgress { tab_id, progress });
+        notify();
+    })?;
+    cancel.check()?;
+    let (bytes, available) = source.snapshot();
+    opts.available = available;
+
+    // If the initial chunk triggers MissingData (e.g. non-linearized PDF with trailer at EOF),
+    // fetch the missing tail range or stream the remainder while respecting cancellation.
+    match Document::from_bytes(bytes, Some(url), opts) {
+        Ok(doc) => Ok(doc),
+        Err(rupdf::Error::MissingData(range)) => {
+            let start = usize::try_from(range.start).unwrap_or(0);
+            let end = usize::try_from(range.end).unwrap_or(usize::MAX);
+            let progress = source.ensure_range(start..end, cancel)?;
+            let _ = tx.send(HttpWorkerEvent::OpenProgress { tab_id, progress });
+            notify();
+            let (bytes2, avail2) = source.snapshot();
+            opts.available = avail2;
+            match Document::from_bytes(bytes2, Some(url), opts) {
+                Ok(doc) => Ok(doc),
+                Err(rupdf::Error::MissingData(_)) => {
+                    source.download_remaining_with_progress(cancel, |progress| {
+                        let _ = tx.send(HttpWorkerEvent::OpenProgress { tab_id, progress });
+                        notify();
+                    })?;
+                    let (full_bytes, full_avail) = source.snapshot();
+                    opts.available = full_avail;
+                    Ok(Document::from_bytes(full_bytes, Some(url), opts)?)
+                }
+                Err(err) => Err(ViewerError::from(err)),
+            }
+        }
+        Err(err) => Err(ViewerError::from(err)),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3156,6 +4714,15 @@ fn collect_page_sizes(document: &Document) -> Vec<(f32, f32)> {
 
 fn quad_contains_point(quad: Quad, point: Point) -> bool {
     quad.bounds().contains(point)
+}
+
+fn pdf_files_differ(a: &PdfFile, b: &PdfFile) -> bool {
+    if a.next_number() != b.next_number() || a.trailer() != b.trailer() {
+        return true;
+    }
+    let ids_a = a.object_ids();
+    let ids_b = b.object_ids();
+    ids_a != ids_b || ids_a.into_iter().any(|id| a.object(id) != b.object(id))
 }
 
 fn link_tooltip(link: &Link) -> String {
@@ -3248,5 +4815,477 @@ mod tests {
             c,
             PlatformCommand::OpenExternalUri(u) if u == "https://example.org"
         )));
+    }
+
+    fn make_colored_pdf_bytes(rgb: [f32; 3]) -> Arc<[u8]> {
+        let mut edit = Edit::new(&PdfFile::empty());
+        let stream_data = format!(
+            "{:.2} {:.2} {:.2} rg 0 0 400 600 re f",
+            rgb[0], rgb[1], rgb[2]
+        );
+        let content_id = edit.add(rupdf_pdf::syntax::Stream::new(
+            Dict::new(),
+            stream_data.into_bytes(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(400),
+                Object::Int(600),
+            ],
+        );
+        page.set("Contents", content_id);
+        edit.insert_page(0, page).expect("insert colored page");
+        let bytes = rupdf_pdf::syntax::write::write(&edit.commit(), &WriteOptions::default())
+            .expect("serialize colored pdf");
+        Arc::from(bytes)
+    }
+
+    #[test]
+    fn vie_01_tiles_rendered_for_tab_a_never_enter_tab_b_after_switching_tabs() {
+        use std::time::Duration;
+
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.resize(800, 600);
+
+        let id_a = app
+            .open_bytes("red_a.pdf", make_colored_pdf_bytes([1.0, 0.0, 0.0]), None)
+            .expect("open tab A");
+        let id_b = app
+            .open_bytes("blue_b.pdf", make_colored_pdf_bytes([0.0, 0.0, 1.0]), None)
+            .expect("open tab B");
+        assert_ne!(id_a, id_b);
+
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let worker = AsyncTileWorker::spawn(Some(Arc::new(move || {
+            let _ = ready_tx.send(());
+        })))
+        .expect("spawn tile worker");
+        app.attach_tile_worker(worker);
+
+        // Focus Tab A so its red tiles render in the background queue.
+        app.select_tab(0);
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("tab A render batch finished");
+
+        // Switch active_tab to Tab B BEFORE tick() drains the completed outputs from Tab A!
+        app.select_tab(1);
+        assert_eq!(app.active_tab_index(), 1);
+        let _ = app.tick(0.016);
+
+        // Tab A must have received its own tiles, and Tab B must NOT hold any Tab A tile!
+        assert!(
+            app.tabs()[0].cache.tile_count() >= 1,
+            "Tab A should receive tiles matching its own tab_id"
+        );
+        let fp_b = app.tabs()[1].color.settings.cache_fingerprint();
+        let gen_b = app.tabs()[1].cache.generation();
+        let placed_b = app.tabs()[1].viewport.visible_placements();
+        for placed in &placed_b {
+            for (key_b, _) in
+                visible_tile_specs(placed, &app.tabs()[1].viewport, id_b.0, gen_b, fp_b)
+            {
+                if let Some(bmp) = app.tabs()[1].cache.peek_tile(key_b) {
+                    // Any tile present in Tab B must come from Tab B's blue page, never Tab A's red page.
+                    assert!(
+                        bmp.pixels[2] > bmp.pixels[0],
+                        "Tab B tile corrupted by Tab A pixels: {:?}",
+                        &bmp.pixels[..4]
+                    );
+                }
+                let mut foreign_key = key_b;
+                foreign_key.tab_id = id_a.0;
+                assert!(
+                    app.tabs()[1].cache.peek_tile(foreign_key).is_none(),
+                    "Tab B cache must never store keys tagged with Tab A's tab_id"
+                );
+            }
+        }
+
+        // Also verify outputs for an already-closed tab are discarded cleanly on tick().
+        let _id_c = app
+            .open_bytes("green_c.pdf", make_colored_pdf_bytes([0.0, 1.0, 0.0]), None)
+            .expect("open tab C");
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("tab C render batch finished");
+        assert!(app.force_close_tab(2));
+        let count_a_before = app.tabs()[0].cache.tile_count();
+        let _ = app.tick(0.016);
+        assert_eq!(app.tabs()[0].cache.tile_count(), count_a_before);
+    }
+
+    #[test]
+    fn vie_03_closing_dirty_tab_or_window_prompts_instead_of_discarding() {
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        let _id = app
+            .open_bytes("editable.pdf", make_pdf_bytes(2), None)
+            .expect("open pdf");
+        assert!(!app.tabs()[0].is_dirty());
+
+        // Add an annotation so the tab has unsaved edits.
+        app.create_annotation_on_current_page(Some(AnnotationKind::Text));
+        assert!(app.tabs()[0].is_dirty());
+
+        // Attempting to close via close_tab or Action::CloseTab must NOT drop the tab!
+        assert!(!app.close_tab(0));
+        assert_eq!(app.tabs().len(), 1);
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::ConfirmCloseTab { .. })
+        ));
+
+        // Cancelling keeps the tab and its edits intact.
+        app.dismiss_modal();
+        assert!(app.modal.is_none());
+        assert_eq!(app.tabs().len(), 1);
+        assert!(app.tabs()[0].is_dirty());
+
+        // Action::Quit with a dirty tab opens ConfirmQuitUnsaved instead of emitting Exit.
+        let quit_cmds = app.handle_action(Action::Quit, None);
+        assert!(!quit_cmds.iter().any(|c| matches!(c, PlatformCommand::Exit)));
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::ConfirmQuitUnsaved { .. })
+        ));
+        app.dismiss_modal();
+
+        // Save option on an in-memory dirty tab prompts SaveAs and closes once saved to disk.
+        let _ = app.handle_action(Action::CloseTab, None);
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::ConfirmCloseTab { .. })
+        ));
+        let save_cmds = app.save_and_confirm_modal();
+        assert!(
+            save_cmds
+                .iter()
+                .any(|c| matches!(c, PlatformCommand::PromptSaveAs { .. }))
+        );
+        assert_eq!(app.tabs().len(), 1);
+
+        let tmp_path =
+            std::env::temp_dir().join(format!("rupdf_vie03_saved_{}.pdf", std::process::id()));
+        let post_save_cmds = app.save_active_tab_as(&tmp_path).expect("save active tab");
+        let _ = fs::remove_file(&tmp_path);
+        assert!(!post_save_cmds.is_empty());
+        assert_eq!(
+            app.tabs().len(),
+            0,
+            "tab should close automatically after completing deferred Save As"
+        );
+
+        // Re-open, edit, request close, and explicitly confirm Discard.
+        app.open_bytes("discard_me.pdf", make_pdf_bytes(1), None)
+            .expect("open second");
+        app.create_annotation_on_current_page(Some(AnnotationKind::Square));
+        assert!(!app.close_tab(0));
+        app.confirm_modal();
+        assert_eq!(app.tabs().len(), 0);
+    }
+
+    #[test]
+    fn vie_05_open_http_runs_asynchronously_reports_progress_and_cancels() {
+        use std::sync::Condvar;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct GateTransport {
+            payload: Vec<u8>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            saw_cancel: AtomicBool,
+        }
+
+        impl HttpTransport for GateTransport {
+            fn head(
+                &self,
+                _url: &str,
+                cancel: &CancelToken,
+            ) -> Result<crate::http::ProbeInfo, ViewerError> {
+                let (lock, cvar) = &*self.gate;
+                let mut released = lock.lock().expect("gate lock");
+                while !*released {
+                    if cancel.is_cancelled() {
+                        self.saw_cancel.store(true, Ordering::SeqCst);
+                        return Err(ViewerError::Cancelled);
+                    }
+                    let (next, _) = cvar
+                        .wait_timeout(released, Duration::from_millis(10))
+                        .expect("gate wait");
+                    released = next;
+                }
+                cancel.check()?;
+                Ok(crate::http::ProbeInfo {
+                    supports_ranges: false,
+                    content_length: Some(self.payload.len()),
+                    content_type: Some("application/pdf".to_owned()),
+                })
+            }
+
+            fn fetch_range(
+                &self,
+                _url: &str,
+                _range: Range<usize>,
+                _max_bytes: usize,
+                cancel: &CancelToken,
+            ) -> Result<crate::http::RangeResponse, ViewerError> {
+                cancel.check()?;
+                Err(ViewerError::Http("ranges disabled".to_owned()))
+            }
+
+            fn download_stream(
+                &self,
+                _url: &str,
+                _max_bytes: usize,
+                cancel: &CancelToken,
+                on_progress: &mut dyn FnMut(usize, Option<usize>),
+            ) -> Result<Vec<u8>, ViewerError> {
+                cancel.check()?;
+                let mid = self.payload.len() / 2;
+                on_progress(mid, Some(self.payload.len()));
+                cancel.check()?;
+                on_progress(self.payload.len(), Some(self.payload.len()));
+                Ok(self.payload.clone())
+            }
+        }
+
+        let pdf_bytes = make_pdf_bytes(2).to_vec();
+
+        // 1. Verify open_http_with_transport returns immediately while transport is blocked, and
+        //    cooperative cancellation prevents opening a cancelled download.
+        let gate_cancel = Arc::new((Mutex::new(false), Condvar::new()));
+        let transport_cancel = Arc::new(GateTransport {
+            payload: pdf_bytes.clone(),
+            gate: Arc::clone(&gate_cancel),
+            saw_cancel: AtomicBool::new(false),
+        });
+
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        let start = Instant::now();
+        let cancel_tab_id = app
+            .open_http_async(
+                "http://example.invalid/slow.pdf",
+                None,
+                HttpConfig::default(),
+                transport_cancel.clone(),
+            )
+            .expect("spawn async http");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "open_http_async must not block the UI thread"
+        );
+        assert!(app.is_http_loading());
+        assert_eq!(app.pending_http_loads().len(), 1);
+        assert_eq!(app.tabs().len(), 0);
+
+        // Cancel before releasing the network gate.
+        assert!(app.cancel_http_load(cancel_tab_id));
+        assert!(!app.is_http_loading());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !transport_cancel.saw_cancel.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(transport_cancel.saw_cancel.load(Ordering::SeqCst));
+        let _ = app.tick(0.016);
+        assert_eq!(app.tabs().len(), 0);
+
+        // Also verify open_http() itself returns non-blockingly and cancels cleanly.
+        let live_id = app
+            .open_http("http://127.0.0.1:9/unreachable.pdf", None)
+            .expect("open_http returns immediately off UI thread");
+        assert!(app.cancel_http_load(live_id));
+        let _ = app.tick(0.016);
+        assert_eq!(app.tabs().len(), 0);
+
+        // 2. Verify releasing the gate delivers progress + materializes the tab in tick().
+        let gate_ok = Arc::new((Mutex::new(false), Condvar::new()));
+        let transport_ok = Arc::new(GateTransport {
+            payload: pdf_bytes,
+            gate: Arc::clone(&gate_ok),
+            saw_cancel: AtomicBool::new(false),
+        });
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        app.attach_http_notifier(Arc::new(move || {
+            let _ = done_tx.send(());
+        }));
+        let ok_tab_id = app
+            .open_http_async(
+                "http://example.invalid/ready.pdf",
+                Some(2),
+                HttpConfig::default(),
+                transport_ok,
+            )
+            .expect("spawn second async http");
+        assert!(app.is_http_loading());
+
+        {
+            let (lock, cvar) = &*gate_ok;
+            *lock.lock().expect("lock") = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.tabs().is_empty() && Instant::now() < deadline {
+            let _ = done_rx.recv_timeout(Duration::from_millis(25));
+            let _ = app.tick(0.016);
+        }
+        assert!(!app.is_http_loading());
+        assert_eq!(app.tabs().len(), 1);
+        assert_eq!(app.tabs()[0].id, ok_tab_id);
+        assert_eq!(app.tabs()[0].viewport.current_page(), 1);
+    }
+
+    #[test]
+    fn vie_06_widget_button_click_executes_javascript_when_enabled() {
+        use rupdf_pdf::interactive::{Appearances, FormEdit};
+        use rupdf_pdf::resource::LoaderOptions;
+
+        let mut edit = Edit::new(&PdfFile::empty());
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(400),
+                Object::Int(600),
+            ],
+        );
+        edit.insert_page(0, page).expect("insert page");
+
+        let mut looks = Appearances::new(LoaderOptions::default());
+        let status_id = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "status",
+                FieldKind::Text,
+                Rect::new(40.0, 500.0, 240.0, 530.0),
+                &mut looks,
+            )
+            .expect("create status field");
+        FormEdit::new(&mut edit)
+            .set_value(
+                status_id,
+                &FieldValue::Text("idle".to_owned()),
+                WritePolicy::EnforceReadOnly,
+                &mut looks,
+            )
+            .expect("set initial status");
+        let btn_id = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "run_btn",
+                FieldKind::PushButton,
+                Rect::new(40.0, 380.0, 180.0, 430.0),
+                &mut looks,
+            )
+            .expect("create push button");
+        looks.finish(&mut edit).expect("finish appearances");
+
+        let mut js_action = Dict::new();
+        js_action.set("Type", Object::name("Action"));
+        js_action.set("S", Object::name("JavaScript"));
+        js_action.set(
+            "JS",
+            Object::String(rupdf_pdf::syntax::PdfString::from_text(
+                "this.getField('status').value = 'clicked';",
+            )),
+        );
+        let action_ref = edit.add(js_action);
+        edit.update_dict(btn_id, |d| {
+            d.set("A", action_ref);
+        })
+        .expect("attach JS action to button");
+        let kid_ids: Vec<rupdf_pdf::syntax::ObjRef> = Form::new(edit.file())
+            .find_by_id(btn_id)
+            .map(|f| f.widgets().iter().filter_map(|w| w.id()).collect())
+            .unwrap_or_default();
+        for kid in kid_ids {
+            let _ = edit.update_dict(kid, |d| {
+                d.set("A", action_ref);
+            });
+        }
+
+        let pdf_bytes = Arc::<[u8]>::from(
+            rupdf_pdf::syntax::write::write(&edit.commit(), &WriteOptions::default())
+                .expect("write js form pdf"),
+        );
+
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.resize(800, 700);
+        app.open_bytes("js_button.pdf", pdf_bytes, None)
+            .expect("open js form");
+
+        // Locate the button widget's window coordinates from its stored PDF rect.
+        let click_pos = {
+            let origin = app.canvas_origin();
+            let tab = app.active_tab().expect("active tab");
+            let file = tab.document.pdf_file().expect("pdf file");
+            let widget_pdf_rect = Form::new(file)
+                .find("run_btn")
+                .expect("run_btn field")
+                .widgets()
+                .first()
+                .expect("run_btn widget")
+                .rect();
+            let btn_page_rect = pdf_rect_to_page_rect(file, 0, widget_pdf_rect);
+            let page_center = Point::new(
+                (btn_page_rect.x0 + btn_page_rect.x1) * 0.5,
+                (btn_page_rect.y0 + btn_page_rect.y1) * 0.5,
+            );
+            let placed = tab.viewport.placements()[0];
+            let (sx, sy) = tab.viewport.scroll();
+            let canvas_pt = placed.page_to_canvas(page_center);
+            Point::new(origin.x + canvas_pt.x - sx, origin.y + canvas_pt.y - sy)
+        };
+
+        // 1. While JS is disabled by default, clicking the button must NOT run its script.
+        app.handle_canvas_pointer(PointerEvent::Down {
+            button: PointerButton::Left,
+            pos: click_pos,
+            click_count: 1,
+        });
+        app.handle_canvas_pointer(PointerEvent::Up {
+            button: PointerButton::Left,
+            pos: click_pos,
+        });
+        let val_before = Form::new(
+            app.active_tab()
+                .expect("tab")
+                .document
+                .pdf_file()
+                .expect("pdf"),
+        )
+        .find("status")
+        .expect("status field")
+        .value();
+        assert_eq!(val_before, FieldValue::Text("idle".to_owned()));
+
+        // 2. Enable JS for the tab and click the button again -> script MUST run!
+        app.enable_javascript_for_active_tab();
+        assert!(app.active_tab().expect("tab").js_console.is_enabled());
+        app.handle_canvas_pointer(PointerEvent::Down {
+            button: PointerButton::Left,
+            pos: click_pos,
+            click_count: 1,
+        });
+        app.handle_canvas_pointer(PointerEvent::Up {
+            button: PointerButton::Left,
+            pos: click_pos,
+        });
+        let val_after = Form::new(
+            app.active_tab()
+                .expect("tab")
+                .document
+                .pdf_file()
+                .expect("pdf"),
+        )
+        .find("status")
+        .expect("status field")
+        .value();
+        assert_eq!(val_after, FieldValue::Text("clicked".to_owned()));
     }
 }

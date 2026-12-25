@@ -6,6 +6,7 @@ use std::sync::Arc;
 use rupdf::{Sink, create_pdf_writer};
 use rupdf_core::{Matrix, Rect};
 use rupdf_display::DisplayList;
+use rupdf_font::FontLibrary;
 use rupdf_pdf::writer::PdfWriteOptions;
 use rupdf_reflow::OpenOptions as ReflowOpenOptions;
 use rupdf_reflow::html::{Fit, HtmlSource, Placement, Story};
@@ -54,6 +55,7 @@ pub unsafe extern "C" fn rupdf_story_new(
         ffi_try_ptr(out_err, || {
             let html = cstr_to_str(html, "html")?;
             let mut opts = ReflowOpenOptions::default();
+            opts.fonts = Arc::new(FontLibrary::new().with_system_fonts());
             if font_size.is_finite() && font_size > 0.0 {
                 opts.layout.font_size = font_size;
             }
