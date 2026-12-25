@@ -1,0 +1,28 @@
+[package]
+name = "rupdf-reflow"
+description = "Multi-format pagination and reflow engine foundation for EPUB, HTML, SVG, and XPS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# Opens comics in 7z archives.
+sevenz = ["rupdf-core/sevenz"]
+
+[dependencies]
+comrak = { version = "0.39", default-features = false }
+html5ever = "0.40"
+hypher = "0.1.8"
+rayon = "1.12"
+rupdf-codec.workspace = true
+rupdf-color.workspace = true
+rupdf-core.workspace = true
+rupdf-display.workspace = true
+rupdf-font.workspace = true
+taffy = "0.17"
+
+[lints]
+workspace = true

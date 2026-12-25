@@ -1,0 +1,18 @@
+[package]
+name = "rupdf-display"
+description = "Format-agnostic Device protocol and recorded DisplayList commands for RuPDF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+rupdf-codec.workspace = true
+rupdf-color.workspace = true
+rupdf-core.workspace = true
+rupdf-font.workspace = true
+
+[lints]
+workspace = true

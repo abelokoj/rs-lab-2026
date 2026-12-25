@@ -1,0 +1,2 @@
+# Linux runs these, also from a checkout made on Windows.
+scripts/* text eol=lf

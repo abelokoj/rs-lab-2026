@@ -1,0 +1,49 @@
+[package]
+name = "rupdf-viewer"
+description = "Cross-platform pure-Rust document viewer with tabs, smooth zoom, editing panels, page transitions, progressive HTTP loading, and AccessKit screen-reader support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "rupdf_viewer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rupdf-viewer"
+path = "src/main.rs"
+
+[features]
+# Default workspace builds stay 100% zero-C and `deny.toml`-compliant (HTTP-only).
+# Opt into `--features https` for WebPKI HTTPS via `ureq/rustls` (transitively pulls
+# `ring`, which invokes a `cc` build script and carries an ISC license).
+default = []
+https = ["ureq/rustls"]
+
+[dependencies]
+accesskit = "0.24"
+accesskit_winit = "0.32"
+arboard = { version = "3.7", default-features = false }
+pollster = "0.4"
+rayon = "1.12"
+rfd = "0.15"
+rupdf.workspace = true
+rupdf-color.workspace = true
+rupdf-core.workspace = true
+rupdf-display.workspace = true
+rupdf-font.workspace = true
+rupdf-js.workspace = true
+rupdf-pdf.workspace = true
+rupdf-render.workspace = true
+rupdf-stext.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3.5", default-features = false, features = ["gzip"] }
+wgpu = "30.0"
+winit = "0.30.5"
+
+[lints]
+workspace = true

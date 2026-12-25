@@ -1,0 +1,20 @@
+[package]
+name = "rupdf-font"
+description = "Font loading, encodings, shaping, and subsetting for RuPDF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+rupdf-core.workspace = true
+read-fonts = { version = "0.47", features = ["agl"] }
+skrifa = "0.50"
+harfrust = "0.16.2"
+wuff = "0.2.10"
+fontique = { version = "0.7", features = ["fontconfig-dlopen"] }
+
+[lints]
+workspace = true

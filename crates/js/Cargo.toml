@@ -1,0 +1,18 @@
+[package]
+name = "rupdf-js"
+description = "JavaScript engine setup and limits for RuPDF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+rupdf-core.workspace = true
+# Pinned exactly: `src/builtins.rs` lists the engine's built-in names, so read docs/design/javascript.md
+# before any upgrade.
+boa_engine = { version = "=0.22.0", default-features = false, features = ["annex-b"] }
+
+[lints]
+workspace = true

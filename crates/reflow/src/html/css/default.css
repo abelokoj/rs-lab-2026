@@ -1,0 +1,103 @@
+/* The style of elements when a document says nothing, after the rendering section of the HTML
+   standard. Sizes are for pages: the margin that browsers give to the body is a page margin here. */
+
+@page { margin: 2.5em }
+
+html, body, div, address, article, aside, blockquote, center, dialog, dd, details, dir, dl, dt,
+fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend,
+listing, main, menu, nav, ol, optgroup, option, p, plaintext, pre, search, section, summary, ul,
+xmp, frameset, frame { display: block }
+
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style,
+template, title, dialog:not([open]), [hidden] { display: none }
+
+p, blockquote, figure, listing, plaintext, pre, xmp { margin-block: 1em }
+blockquote, figure { margin-inline: 3em }
+center { text-align: center }
+address, cite, dfn, em, i, var { font-style: italic }
+b, strong { font-weight: bolder }
+code, kbd, listing, plaintext, pre, samp, tt, xmp { font-family: monospace }
+code, kbd, listing, plaintext, pre, samp, tt, xmp { font-size: 0.9em }
+pre code, pre kbd, pre samp, pre tt { font-size: inherit }
+listing, plaintext, pre, xmp { white-space: pre-wrap; hyphens: none; text-align: start }
+big { font-size: larger }
+small { font-size: smaller }
+sub { vertical-align: sub }
+sup { vertical-align: super }
+sub, sup { font-size: smaller; line-height: normal }
+ins, u { text-decoration-line: underline }
+del, s, strike { text-decoration-line: line-through }
+mark { background-color: yellow; color: black }
+nobr { white-space: nowrap }
+abbr[title], acronym[title] { text-decoration: dotted underline }
+a:link { color: #0000ee; text-decoration-line: underline }
+q::before { content: open-quote }
+q::after { content: close-quote }
+
+h1, h2, h3, h4, h5, h6 { font-weight: bold; break-after: avoid; break-inside: avoid; hyphens: manual }
+h1 { font-size: 2em; margin-block: 0.67em }
+h2 { font-size: 1.5em; margin-block: 0.83em }
+h3 { font-size: 1.17em; margin-block: 1em }
+h4 { font-size: 1em; margin-block: 1.33em }
+h5 { font-size: 0.83em; margin-block: 1.67em }
+h6 { font-size: 0.67em; margin-block: 2.33em }
+
+dir, dl, menu, ol, ul { margin-block: 1em }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-block: 0 }
+dd { margin-inline-start: 40px }
+dir, menu, ol, ul { padding-inline-start: 40px }
+ol { list-style-type: decimal }
+dir, menu, ul { list-style-type: disc }
+:is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square }
+li { display: list-item }
+summary { display: list-item; list-style: inside disclosure-open }
+dt { break-after: avoid }
+
+hr { color: gray; border: 1px inset; margin: 0.5em auto; overflow: hidden }
+img, svg, video, canvas, object, embed, iframe, math { break-inside: avoid }
+figure { break-inside: avoid }
+figcaption { text-align: start }
+
+table { display: table; border-collapse: separate; border-spacing: 2px; text-indent: 0;
+  box-sizing: border-box }
+caption { display: table-caption; text-align: center }
+colgroup { display: table-column-group }
+col { display: table-column }
+thead { display: table-header-group; vertical-align: middle }
+tbody { display: table-row-group; vertical-align: middle }
+tfoot { display: table-footer-group; vertical-align: middle }
+tr { display: table-row; vertical-align: inherit }
+td, th { display: table-cell; vertical-align: inherit; padding: 1px; text-align: inherit }
+th { font-weight: bold; text-align: center }
+
+ruby { display: ruby }
+rt { display: ruby-text; font-size: 50%; line-height: normal; text-align: center }
+rb { display: ruby-base }
+
+fieldset { margin-inline: 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0 }
+legend { padding-inline: 2px }
+input, select, button, textarea, meter, progress { display: inline-block; font-size: 0.85em;
+  text-indent: 0; text-align: start; line-height: normal; border: 1px solid #767676;
+  padding: 1px 2px; white-space: pre; box-sizing: border-box }
+input { min-width: 11em }
+input:is([type=checkbox i], [type=radio i]) { min-width: 0; border: none; padding: 0;
+  margin: 0 0.3em 0 0 }
+input:is([type=button i], [type=submit i], [type=reset i]), button { min-width: 0;
+  text-align: center; background-color: #efefef; padding: 1px 6px; border-radius: 3px }
+input[type=hidden i] { display: none }
+input[type=image i] { min-width: 0; border: none; padding: 0 }
+textarea { min-width: 16em; min-height: 2.6em; white-space: pre-wrap }
+meter, progress { width: 5em; height: 1em; background-color: #efefef; vertical-align: -0.2em }
+
+[dir=rtl i] { direction: rtl; unicode-bidi: isolate }
+[dir=ltr i] { direction: ltr; unicode-bidi: isolate }
+[dir=auto i], bdi, output { unicode-bidi: isolate }
+[dir=auto i], bdi:not([dir]) { unicode-bidi: plaintext }
+bdo { unicode-bidi: isolate-override }
+
+math { display: inline; font-style: normal; font-weight: normal; line-height: normal;
+  text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none;
+  hyphens: none; white-space: nowrap; direction: ltr }
+math[display=block i] { display: block; text-align: center; margin-block: 1em }
+annotation, annotation-xml { display: none }

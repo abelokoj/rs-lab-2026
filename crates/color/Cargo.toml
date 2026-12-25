@@ -1,0 +1,16 @@
+[package]
+name = "rupdf-color"
+description = "ICC color management, color spaces, and separations for RuPDF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+rupdf-core.workspace = true
+rupdf-codec.workspace = true
+
+[lints]
+workspace = true

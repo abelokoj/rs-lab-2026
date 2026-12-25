@@ -1,0 +1,665 @@
+id	phase	rule	command
+probe-real	1	text	probe {parity}/probe/real.txt
+probe-print	1	text	probe {parity}/probe/print.txt
+probe-geometry	1	text	probe {parity}/probe/geometry.txt
+probe-crypto	1	text	probe {parity}/probe/crypto.txt
+probe-order	1	text	probe {parity}/probe/order.txt
+info-acroform-fields	2	text	info {files}/acroform-fields.pdf
+pages-acroform-fields	2	text	pages {files}/acroform-fields.pdf
+show-trailer-acroform-fields	2	text	show {files}/acroform-fields.pdf trailer
+clean-plain-acroform-fields	2	pdf	clean {files}/acroform-fields.pdf {out}
+clean-garbage-acroform-fields	2	pdf	clean -gggg {files}/acroform-fields.pdf {out}
+clean-expand-acroform-fields	2	pdf	clean -d {files}/acroform-fields.pdf {out}
+clean-compress-acroform-fields	2	pdf	clean -z {files}/acroform-fields.pdf {out}
+info-base14-outline-annot	2	text	info {files}/base14-outline-annot.pdf
+pages-base14-outline-annot	2	text	pages {files}/base14-outline-annot.pdf
+show-trailer-base14-outline-annot	2	text	show {files}/base14-outline-annot.pdf trailer
+clean-plain-base14-outline-annot	2	pdf	clean {files}/base14-outline-annot.pdf {out}
+clean-garbage-base14-outline-annot	2	pdf	clean -gggg {files}/base14-outline-annot.pdf {out}
+clean-expand-base14-outline-annot	2	pdf	clean -d {files}/base14-outline-annot.pdf {out}
+clean-compress-base14-outline-annot	2	pdf	clean -z {files}/base14-outline-annot.pdf {out}
+info-heavy-vector	2	text	info {files}/heavy-vector.pdf
+pages-heavy-vector	2	text	pages {files}/heavy-vector.pdf
+show-trailer-heavy-vector	2	text	show {files}/heavy-vector.pdf trailer
+clean-plain-heavy-vector	2	pdf	clean {files}/heavy-vector.pdf {out}
+clean-garbage-heavy-vector	2	pdf	clean -gggg {files}/heavy-vector.pdf {out}
+clean-expand-heavy-vector	2	pdf	clean -d {files}/heavy-vector.pdf {out}
+clean-compress-heavy-vector	2	pdf	clean -z {files}/heavy-vector.pdf {out}
+info-rtl-arabic-biditest	2	text	info {files}/rtl-arabic-biditest.pdf
+pages-rtl-arabic-biditest	2	text	pages {files}/rtl-arabic-biditest.pdf
+show-trailer-rtl-arabic-biditest	2	text	show {files}/rtl-arabic-biditest.pdf trailer
+clean-plain-rtl-arabic-biditest	2	pdf	clean {files}/rtl-arabic-biditest.pdf {out}
+clean-garbage-rtl-arabic-biditest	2	pdf	clean -gggg {files}/rtl-arabic-biditest.pdf {out}
+clean-expand-rtl-arabic-biditest	2	pdf	clean -d {files}/rtl-arabic-biditest.pdf {out}
+clean-compress-rtl-arabic-biditest	2	pdf	clean -z {files}/rtl-arabic-biditest.pdf {out}
+info-ten-page-paper	2	text	info {files}/ten-page-paper.pdf
+pages-ten-page-paper	2	text	pages {files}/ten-page-paper.pdf
+show-trailer-ten-page-paper	2	text	show {files}/ten-page-paper.pdf trailer
+clean-plain-ten-page-paper	2	pdf	clean {files}/ten-page-paper.pdf {out}
+clean-garbage-ten-page-paper	2	pdf	clean -gggg {files}/ten-page-paper.pdf {out}
+clean-expand-ten-page-paper	2	pdf	clean -d {files}/ten-page-paper.pdf {out}
+clean-compress-ten-page-paper	2	pdf	clean -z {files}/ten-page-paper.pdf {out}
+info-zlib-manual	2	text	info {files}/zlib-manual.pdf
+pages-zlib-manual	2	text	pages {files}/zlib-manual.pdf
+show-trailer-zlib-manual	2	text	show {files}/zlib-manual.pdf trailer
+clean-plain-zlib-manual	2	pdf	clean {files}/zlib-manual.pdf {out}
+clean-garbage-zlib-manual	2	pdf	clean -gggg {files}/zlib-manual.pdf {out}
+clean-expand-zlib-manual	2	pdf	clean -d {files}/zlib-manual.pdf {out}
+clean-compress-zlib-manual	2	pdf	clean -z {files}/zlib-manual.pdf {out}
+info-non-ascii-name	2	text	info {files}/тест_файл.pdf
+merge-two	2	pdf	merge -o {out} {files}/zlib-manual.pdf {files}/ten-page-paper.pdf
+encrypted-rc4-40-user	2	text	info -p user {files}/encrypted/rc4-40.pdf
+encrypted-rc4-40-owner	2	pdf	clean -D -p owner {files}/encrypted/rc4-40.pdf {out}
+encrypted-rc4-40-wrong	2	outcome	clean -D -p wrong {files}/encrypted/rc4-40.pdf {out}
+encrypted-rc4-128-user	2	text	info -p user {files}/encrypted/rc4-128.pdf
+encrypted-rc4-128-owner	2	pdf	clean -D -p owner {files}/encrypted/rc4-128.pdf {out}
+encrypted-rc4-128-wrong	2	outcome	clean -D -p wrong {files}/encrypted/rc4-128.pdf {out}
+encrypted-aes-128-user	2	text	info -p user {files}/encrypted/aes-128.pdf
+encrypted-aes-128-owner	2	pdf	clean -D -p owner {files}/encrypted/aes-128.pdf {out}
+encrypted-aes-128-wrong	2	outcome	clean -D -p wrong {files}/encrypted/aes-128.pdf {out}
+encrypted-aes-256-user	2	text	info -p user {files}/encrypted/aes-256.pdf
+encrypted-aes-256-owner	2	pdf	clean -D -p owner {files}/encrypted/aes-256.pdf {out}
+encrypted-aes-256-wrong	2	outcome	clean -D -p wrong {files}/encrypted/aes-256.pdf {out}
+encrypted-aes-256-unicode-user	2	text	info -p пароль {files}/encrypted/aes-256-unicode.pdf
+encrypted-aes-256-unicode-owner	2	pdf	clean -D -p owner {files}/encrypted/aes-256-unicode.pdf {out}
+encrypted-aes-256-unicode-wrong	2	outcome	clean -D -p wrong {files}/encrypted/aes-256-unicode.pdf {out}
+damaged-000-pages	2	text	pages {files}/damaged/000.pdf
+damaged-001-pages	2	text	pages {files}/damaged/001.pdf
+damaged-002-pages	2	text	pages {files}/damaged/002.pdf
+damaged-003-pages	2	text	pages {files}/damaged/003.pdf
+damaged-004-pages	2	text	pages {files}/damaged/004.pdf
+damaged-005-pages	2	text	pages {files}/damaged/005.pdf
+damaged-006-pages	2	text	pages {files}/damaged/006.pdf
+damaged-007-pages	2	text	pages {files}/damaged/007.pdf
+damaged-008-pages	2	text	pages {files}/damaged/008.pdf
+damaged-009-pages	2	text	pages {files}/damaged/009.pdf
+damaged-010-pages	2	text	pages {files}/damaged/010.pdf
+damaged-011-pages	2	text	pages {files}/damaged/011.pdf
+damaged-012-pages	2	text	pages {files}/damaged/012.pdf
+damaged-013-pages	2	text	pages {files}/damaged/013.pdf
+damaged-014-pages	2	text	pages {files}/damaged/014.pdf
+damaged-015-pages	2	text	pages {files}/damaged/015.pdf
+damaged-016-pages	2	text	pages {files}/damaged/016.pdf
+damaged-017-pages	2	text	pages {files}/damaged/017.pdf
+damaged-018-pages	2	text	pages {files}/damaged/018.pdf
+damaged-019-pages	2	text	pages {files}/damaged/019.pdf
+damaged-020-pages	2	text	pages {files}/damaged/020.pdf
+damaged-021-pages	2	text	pages {files}/damaged/021.pdf
+damaged-022-pages	2	text	pages {files}/damaged/022.pdf
+damaged-023-pages	2	text	pages {files}/damaged/023.pdf
+damaged-024-pages	2	text	pages {files}/damaged/024.pdf
+damaged-025-pages	2	text	pages {files}/damaged/025.pdf
+damaged-026-pages	2	text	pages {files}/damaged/026.pdf
+damaged-027-pages	2	text	pages {files}/damaged/027.pdf
+damaged-028-pages	2	text	pages {files}/damaged/028.pdf
+damaged-029-pages	2	text	pages {files}/damaged/029.pdf
+damaged-030-pages	2	text	pages {files}/damaged/030.pdf
+damaged-031-pages	2	text	pages {files}/damaged/031.pdf
+damaged-032-pages	2	text	pages {files}/damaged/032.pdf
+damaged-033-pages	2	text	pages {files}/damaged/033.pdf
+damaged-034-pages	2	text	pages {files}/damaged/034.pdf
+damaged-035-pages	2	text	pages {files}/damaged/035.pdf
+damaged-036-pages	2	text	pages {files}/damaged/036.pdf
+damaged-037-pages	2	text	pages {files}/damaged/037.pdf
+damaged-038-pages	2	text	pages {files}/damaged/038.pdf
+damaged-039-pages	2	text	pages {files}/damaged/039.pdf
+damaged-040-pages	2	text	pages {files}/damaged/040.pdf
+damaged-041-pages	2	text	pages {files}/damaged/041.pdf
+damaged-042-pages	2	text	pages {files}/damaged/042.pdf
+damaged-043-pages	2	text	pages {files}/damaged/043.pdf
+damaged-044-pages	2	text	pages {files}/damaged/044.pdf
+damaged-045-pages	2	text	pages {files}/damaged/045.pdf
+damaged-046-pages	2	text	pages {files}/damaged/046.pdf
+damaged-047-pages	2	text	pages {files}/damaged/047.pdf
+damaged-048-pages	2	text	pages {files}/damaged/048.pdf
+damaged-049-pages	2	text	pages {files}/damaged/049.pdf
+damaged-050-pages	2	text	pages {files}/damaged/050.pdf
+damaged-051-pages	2	text	pages {files}/damaged/051.pdf
+damaged-052-pages	2	text	pages {files}/damaged/052.pdf
+damaged-053-pages	2	text	pages {files}/damaged/053.pdf
+damaged-054-pages	2	text	pages {files}/damaged/054.pdf
+damaged-055-pages	2	text	pages {files}/damaged/055.pdf
+damaged-056-pages	2	text	pages {files}/damaged/056.pdf
+damaged-057-pages	2	text	pages {files}/damaged/057.pdf
+damaged-058-pages	2	text	pages {files}/damaged/058.pdf
+damaged-059-pages	2	text	pages {files}/damaged/059.pdf
+damaged-060-pages	2	text	pages {files}/damaged/060.pdf
+damaged-061-pages	2	text	pages {files}/damaged/061.pdf
+damaged-062-pages	2	text	pages {files}/damaged/062.pdf
+damaged-063-pages	2	text	pages {files}/damaged/063.pdf
+damaged-064-pages	2	text	pages {files}/damaged/064.pdf
+damaged-065-pages	2	text	pages {files}/damaged/065.pdf
+damaged-066-pages	2	text	pages {files}/damaged/066.pdf
+damaged-067-pages	2	text	pages {files}/damaged/067.pdf
+damaged-068-pages	2	text	pages {files}/damaged/068.pdf
+damaged-069-pages	2	text	pages {files}/damaged/069.pdf
+damaged-070-pages	2	text	pages {files}/damaged/070.pdf
+damaged-071-pages	2	text	pages {files}/damaged/071.pdf
+damaged-072-pages	2	text	pages {files}/damaged/072.pdf
+damaged-073-pages	2	text	pages {files}/damaged/073.pdf
+damaged-074-pages	2	text	pages {files}/damaged/074.pdf
+damaged-075-pages	2	text	pages {files}/damaged/075.pdf
+damaged-076-pages	2	text	pages {files}/damaged/076.pdf
+damaged-077-pages	2	text	pages {files}/damaged/077.pdf
+damaged-078-pages	2	text	pages {files}/damaged/078.pdf
+damaged-079-pages	2	text	pages {files}/damaged/079.pdf
+damaged-080-pages	2	text	pages {files}/damaged/080.pdf
+damaged-081-pages	2	text	pages {files}/damaged/081.pdf
+damaged-082-pages	2	text	pages {files}/damaged/082.pdf
+damaged-083-pages	2	text	pages {files}/damaged/083.pdf
+damaged-084-pages	2	text	pages {files}/damaged/084.pdf
+damaged-085-pages	2	text	pages {files}/damaged/085.pdf
+damaged-086-pages	2	text	pages {files}/damaged/086.pdf
+damaged-087-pages	2	text	pages {files}/damaged/087.pdf
+damaged-088-pages	2	text	pages {files}/damaged/088.pdf
+damaged-089-pages	2	text	pages {files}/damaged/089.pdf
+damaged-090-pages	2	text	pages {files}/damaged/090.pdf
+damaged-091-pages	2	text	pages {files}/damaged/091.pdf
+damaged-092-pages	2	text	pages {files}/damaged/092.pdf
+damaged-093-pages	2	text	pages {files}/damaged/093.pdf
+damaged-094-pages	2	text	pages {files}/damaged/094.pdf
+damaged-095-pages	2	text	pages {files}/damaged/095.pdf
+damaged-096-pages	2	text	pages {files}/damaged/096.pdf
+damaged-097-pages	2	text	pages {files}/damaged/097.pdf
+damaged-098-pages	2	text	pages {files}/damaged/098.pdf
+damaged-099-pages	2	text	pages {files}/damaged/099.pdf
+damaged-100-pages	2	text	pages {files}/damaged/100.pdf
+damaged-101-pages	2	text	pages {files}/damaged/101.pdf
+damaged-102-pages	2	text	pages {files}/damaged/102.pdf
+damaged-103-pages	2	text	pages {files}/damaged/103.pdf
+damaged-104-pages	2	text	pages {files}/damaged/104.pdf
+damaged-105-pages	2	text	pages {files}/damaged/105.pdf
+damaged-106-pages	2	text	pages {files}/damaged/106.pdf
+damaged-107-pages	2	text	pages {files}/damaged/107.pdf
+damaged-108-pages	2	text	pages {files}/damaged/108.pdf
+damaged-109-pages	2	text	pages {files}/damaged/109.pdf
+damaged-110-pages	2	text	pages {files}/damaged/110.pdf
+damaged-111-pages	2	text	pages {files}/damaged/111.pdf
+damaged-112-pages	2	text	pages {files}/damaged/112.pdf
+damaged-113-pages	2	text	pages {files}/damaged/113.pdf
+damaged-114-pages	2	text	pages {files}/damaged/114.pdf
+damaged-115-pages	2	text	pages {files}/damaged/115.pdf
+damaged-116-pages	2	text	pages {files}/damaged/116.pdf
+damaged-117-pages	2	text	pages {files}/damaged/117.pdf
+damaged-118-pages	2	text	pages {files}/damaged/118.pdf
+damaged-119-pages	2	text	pages {files}/damaged/119.pdf
+damaged-120-pages	2	text	pages {files}/damaged/120.pdf
+damaged-121-pages	2	text	pages {files}/damaged/121.pdf
+damaged-122-pages	2	text	pages {files}/damaged/122.pdf
+damaged-123-pages	2	text	pages {files}/damaged/123.pdf
+damaged-124-pages	2	text	pages {files}/damaged/124.pdf
+damaged-125-pages	2	text	pages {files}/damaged/125.pdf
+damaged-126-pages	2	text	pages {files}/damaged/126.pdf
+damaged-127-pages	2	text	pages {files}/damaged/127.pdf
+damaged-128-pages	2	text	pages {files}/damaged/128.pdf
+damaged-129-pages	2	text	pages {files}/damaged/129.pdf
+damaged-130-pages	2	text	pages {files}/damaged/130.pdf
+damaged-131-pages	2	text	pages {files}/damaged/131.pdf
+damaged-132-pages	2	text	pages {files}/damaged/132.pdf
+damaged-133-pages	2	text	pages {files}/damaged/133.pdf
+damaged-134-pages	2	text	pages {files}/damaged/134.pdf
+damaged-135-pages	2	text	pages {files}/damaged/135.pdf
+damaged-136-pages	2	text	pages {files}/damaged/136.pdf
+damaged-137-pages	2	text	pages {files}/damaged/137.pdf
+damaged-138-pages	2	text	pages {files}/damaged/138.pdf
+damaged-139-pages	2	text	pages {files}/damaged/139.pdf
+damaged-140-pages	2	text	pages {files}/damaged/140.pdf
+damaged-141-pages	2	text	pages {files}/damaged/141.pdf
+damaged-142-pages	2	text	pages {files}/damaged/142.pdf
+damaged-143-pages	2	text	pages {files}/damaged/143.pdf
+damaged-144-pages	2	text	pages {files}/damaged/144.pdf
+damaged-145-pages	2	text	pages {files}/damaged/145.pdf
+damaged-146-pages	2	text	pages {files}/damaged/146.pdf
+damaged-147-pages	2	text	pages {files}/damaged/147.pdf
+damaged-148-pages	2	text	pages {files}/damaged/148.pdf
+damaged-149-pages	2	text	pages {files}/damaged/149.pdf
+damaged-150-pages	2	text	pages {files}/damaged/150.pdf
+damaged-151-pages	2	text	pages {files}/damaged/151.pdf
+damaged-152-pages	2	text	pages {files}/damaged/152.pdf
+damaged-153-pages	2	text	pages {files}/damaged/153.pdf
+damaged-154-pages	2	text	pages {files}/damaged/154.pdf
+damaged-155-pages	2	text	pages {files}/damaged/155.pdf
+damaged-156-pages	2	text	pages {files}/damaged/156.pdf
+damaged-157-pages	2	text	pages {files}/damaged/157.pdf
+damaged-158-pages	2	text	pages {files}/damaged/158.pdf
+damaged-159-pages	2	text	pages {files}/damaged/159.pdf
+damaged-160-pages	2	text	pages {files}/damaged/160.pdf
+damaged-161-pages	2	text	pages {files}/damaged/161.pdf
+damaged-162-pages	2	text	pages {files}/damaged/162.pdf
+damaged-163-pages	2	text	pages {files}/damaged/163.pdf
+damaged-164-pages	2	text	pages {files}/damaged/164.pdf
+damaged-165-pages	2	text	pages {files}/damaged/165.pdf
+damaged-166-pages	2	text	pages {files}/damaged/166.pdf
+damaged-167-pages	2	text	pages {files}/damaged/167.pdf
+damaged-168-pages	2	text	pages {files}/damaged/168.pdf
+damaged-169-pages	2	text	pages {files}/damaged/169.pdf
+damaged-170-pages	2	text	pages {files}/damaged/170.pdf
+damaged-171-pages	2	text	pages {files}/damaged/171.pdf
+damaged-172-pages	2	text	pages {files}/damaged/172.pdf
+damaged-173-pages	2	text	pages {files}/damaged/173.pdf
+damaged-174-pages	2	text	pages {files}/damaged/174.pdf
+damaged-175-pages	2	text	pages {files}/damaged/175.pdf
+damaged-176-pages	2	text	pages {files}/damaged/176.pdf
+damaged-177-pages	2	text	pages {files}/damaged/177.pdf
+damaged-178-pages	2	text	pages {files}/damaged/178.pdf
+damaged-179-pages	2	text	pages {files}/damaged/179.pdf
+damaged-180-pages	2	text	pages {files}/damaged/180.pdf
+damaged-181-pages	2	text	pages {files}/damaged/181.pdf
+damaged-182-pages	2	text	pages {files}/damaged/182.pdf
+damaged-183-pages	2	text	pages {files}/damaged/183.pdf
+damaged-184-pages	2	text	pages {files}/damaged/184.pdf
+damaged-185-pages	2	text	pages {files}/damaged/185.pdf
+damaged-186-pages	2	text	pages {files}/damaged/186.pdf
+damaged-187-pages	2	text	pages {files}/damaged/187.pdf
+damaged-188-pages	2	text	pages {files}/damaged/188.pdf
+damaged-189-pages	2	text	pages {files}/damaged/189.pdf
+damaged-190-pages	2	text	pages {files}/damaged/190.pdf
+damaged-191-pages	2	text	pages {files}/damaged/191.pdf
+damaged-192-pages	2	text	pages {files}/damaged/192.pdf
+damaged-193-pages	2	text	pages {files}/damaged/193.pdf
+damaged-194-pages	2	text	pages {files}/damaged/194.pdf
+damaged-195-pages	2	text	pages {files}/damaged/195.pdf
+damaged-196-pages	2	text	pages {files}/damaged/196.pdf
+damaged-197-pages	2	text	pages {files}/damaged/197.pdf
+damaged-198-pages	2	text	pages {files}/damaged/198.pdf
+damaged-199-pages	2	text	pages {files}/damaged/199.pdf
+probe-shapes	4	raster	probe draw {parity}/probe/shapes.txt {out}
+draw-72-gray-acroform-fields	5	raster	draw -q -r 72 -c gray -F pam -o {out} {files}/acroform-fields.pdf 1
+draw-72-rgb-acroform-fields	5	raster	draw -q -r 72 -c rgb -F pam -o {out} {files}/acroform-fields.pdf 1
+draw-72-cmyk-acroform-fields	5	raster	draw -q -r 72 -c cmyk -F pam -o {out} {files}/acroform-fields.pdf 1
+draw-150-gray-acroform-fields	5	raster	draw -q -r 150 -c gray -F pam -o {out} {files}/acroform-fields.pdf 1
+draw-150-rgb-acroform-fields	5	raster	draw -q -r 150 -c rgb -F pam -o {out} {files}/acroform-fields.pdf 1
+draw-150-cmyk-acroform-fields	5	raster	draw -q -r 150 -c cmyk -F pam -o {out} {files}/acroform-fields.pdf 1
+draw-300-gray-acroform-fields	5	raster	draw -q -r 300 -c gray -F pam -o {out} {files}/acroform-fields.pdf 1
+draw-300-rgb-acroform-fields	5	raster	draw -q -r 300 -c rgb -F pam -o {out} {files}/acroform-fields.pdf 1
+draw-300-cmyk-acroform-fields	5	raster	draw -q -r 300 -c cmyk -F pam -o {out} {files}/acroform-fields.pdf 1
+draw-no-aa-acroform-fields	5	raster	draw -q -r 72 -A 0 -F pam -o {out} {files}/acroform-fields.pdf 1
+trace-acroform-fields	5	text	trace {files}/acroform-fields.pdf
+draw-72-gray-base14-outline-annot	5	raster	draw -q -r 72 -c gray -F pam -o {out} {files}/base14-outline-annot.pdf 1
+draw-72-rgb-base14-outline-annot	5	raster	draw -q -r 72 -c rgb -F pam -o {out} {files}/base14-outline-annot.pdf 1
+draw-72-cmyk-base14-outline-annot	5	raster	draw -q -r 72 -c cmyk -F pam -o {out} {files}/base14-outline-annot.pdf 1
+draw-150-gray-base14-outline-annot	5	raster	draw -q -r 150 -c gray -F pam -o {out} {files}/base14-outline-annot.pdf 1
+draw-150-rgb-base14-outline-annot	5	raster	draw -q -r 150 -c rgb -F pam -o {out} {files}/base14-outline-annot.pdf 1
+draw-150-cmyk-base14-outline-annot	5	raster	draw -q -r 150 -c cmyk -F pam -o {out} {files}/base14-outline-annot.pdf 1
+draw-300-gray-base14-outline-annot	5	raster	draw -q -r 300 -c gray -F pam -o {out} {files}/base14-outline-annot.pdf 1
+draw-300-rgb-base14-outline-annot	5	raster	draw -q -r 300 -c rgb -F pam -o {out} {files}/base14-outline-annot.pdf 1
+draw-300-cmyk-base14-outline-annot	5	raster	draw -q -r 300 -c cmyk -F pam -o {out} {files}/base14-outline-annot.pdf 1
+draw-no-aa-base14-outline-annot	5	raster	draw -q -r 72 -A 0 -F pam -o {out} {files}/base14-outline-annot.pdf 1
+trace-base14-outline-annot	5	text	trace {files}/base14-outline-annot.pdf
+draw-72-gray-heavy-vector	5	raster	draw -q -r 72 -c gray -F pam -o {out} {files}/heavy-vector.pdf 1
+draw-72-rgb-heavy-vector	5	raster	draw -q -r 72 -c rgb -F pam -o {out} {files}/heavy-vector.pdf 1
+draw-72-cmyk-heavy-vector	5	raster	draw -q -r 72 -c cmyk -F pam -o {out} {files}/heavy-vector.pdf 1
+draw-150-gray-heavy-vector	5	raster	draw -q -r 150 -c gray -F pam -o {out} {files}/heavy-vector.pdf 1
+draw-150-rgb-heavy-vector	5	raster	draw -q -r 150 -c rgb -F pam -o {out} {files}/heavy-vector.pdf 1
+draw-150-cmyk-heavy-vector	5	raster	draw -q -r 150 -c cmyk -F pam -o {out} {files}/heavy-vector.pdf 1
+draw-300-gray-heavy-vector	5	raster	draw -q -r 300 -c gray -F pam -o {out} {files}/heavy-vector.pdf 1
+draw-300-rgb-heavy-vector	5	raster	draw -q -r 300 -c rgb -F pam -o {out} {files}/heavy-vector.pdf 1
+draw-300-cmyk-heavy-vector	5	raster	draw -q -r 300 -c cmyk -F pam -o {out} {files}/heavy-vector.pdf 1
+draw-no-aa-heavy-vector	5	raster	draw -q -r 72 -A 0 -F pam -o {out} {files}/heavy-vector.pdf 1
+trace-heavy-vector	5	text	trace {files}/heavy-vector.pdf
+draw-72-gray-rtl-arabic-biditest	5	raster	draw -q -r 72 -c gray -F pam -o {out} {files}/rtl-arabic-biditest.pdf 1
+draw-72-rgb-rtl-arabic-biditest	5	raster	draw -q -r 72 -c rgb -F pam -o {out} {files}/rtl-arabic-biditest.pdf 1
+draw-72-cmyk-rtl-arabic-biditest	5	raster	draw -q -r 72 -c cmyk -F pam -o {out} {files}/rtl-arabic-biditest.pdf 1
+draw-150-gray-rtl-arabic-biditest	5	raster	draw -q -r 150 -c gray -F pam -o {out} {files}/rtl-arabic-biditest.pdf 1
+draw-150-rgb-rtl-arabic-biditest	5	raster	draw -q -r 150 -c rgb -F pam -o {out} {files}/rtl-arabic-biditest.pdf 1
+draw-150-cmyk-rtl-arabic-biditest	5	raster	draw -q -r 150 -c cmyk -F pam -o {out} {files}/rtl-arabic-biditest.pdf 1
+draw-300-gray-rtl-arabic-biditest	5	raster	draw -q -r 300 -c gray -F pam -o {out} {files}/rtl-arabic-biditest.pdf 1
+draw-300-rgb-rtl-arabic-biditest	5	raster	draw -q -r 300 -c rgb -F pam -o {out} {files}/rtl-arabic-biditest.pdf 1
+draw-300-cmyk-rtl-arabic-biditest	5	raster	draw -q -r 300 -c cmyk -F pam -o {out} {files}/rtl-arabic-biditest.pdf 1
+draw-no-aa-rtl-arabic-biditest	5	raster	draw -q -r 72 -A 0 -F pam -o {out} {files}/rtl-arabic-biditest.pdf 1
+trace-rtl-arabic-biditest	5	text	trace {files}/rtl-arabic-biditest.pdf
+draw-72-gray-ten-page-paper	5	raster	draw -q -r 72 -c gray -F pam -o {out} {files}/ten-page-paper.pdf 1
+draw-72-rgb-ten-page-paper	5	raster	draw -q -r 72 -c rgb -F pam -o {out} {files}/ten-page-paper.pdf 1
+draw-72-cmyk-ten-page-paper	5	raster	draw -q -r 72 -c cmyk -F pam -o {out} {files}/ten-page-paper.pdf 1
+draw-150-gray-ten-page-paper	5	raster	draw -q -r 150 -c gray -F pam -o {out} {files}/ten-page-paper.pdf 1
+draw-150-rgb-ten-page-paper	5	raster	draw -q -r 150 -c rgb -F pam -o {out} {files}/ten-page-paper.pdf 1
+draw-150-cmyk-ten-page-paper	5	raster	draw -q -r 150 -c cmyk -F pam -o {out} {files}/ten-page-paper.pdf 1
+draw-300-gray-ten-page-paper	5	raster	draw -q -r 300 -c gray -F pam -o {out} {files}/ten-page-paper.pdf 1
+draw-300-rgb-ten-page-paper	5	raster	draw -q -r 300 -c rgb -F pam -o {out} {files}/ten-page-paper.pdf 1
+draw-300-cmyk-ten-page-paper	5	raster	draw -q -r 300 -c cmyk -F pam -o {out} {files}/ten-page-paper.pdf 1
+draw-no-aa-ten-page-paper	5	raster	draw -q -r 72 -A 0 -F pam -o {out} {files}/ten-page-paper.pdf 1
+trace-ten-page-paper	5	text	trace {files}/ten-page-paper.pdf
+draw-72-gray-zlib-manual	5	raster	draw -q -r 72 -c gray -F pam -o {out} {files}/zlib-manual.pdf 1
+draw-72-rgb-zlib-manual	5	raster	draw -q -r 72 -c rgb -F pam -o {out} {files}/zlib-manual.pdf 1
+draw-72-cmyk-zlib-manual	5	raster	draw -q -r 72 -c cmyk -F pam -o {out} {files}/zlib-manual.pdf 1
+draw-150-gray-zlib-manual	5	raster	draw -q -r 150 -c gray -F pam -o {out} {files}/zlib-manual.pdf 1
+draw-150-rgb-zlib-manual	5	raster	draw -q -r 150 -c rgb -F pam -o {out} {files}/zlib-manual.pdf 1
+draw-150-cmyk-zlib-manual	5	raster	draw -q -r 150 -c cmyk -F pam -o {out} {files}/zlib-manual.pdf 1
+draw-300-gray-zlib-manual	5	raster	draw -q -r 300 -c gray -F pam -o {out} {files}/zlib-manual.pdf 1
+draw-300-rgb-zlib-manual	5	raster	draw -q -r 300 -c rgb -F pam -o {out} {files}/zlib-manual.pdf 1
+draw-300-cmyk-zlib-manual	5	raster	draw -q -r 300 -c cmyk -F pam -o {out} {files}/zlib-manual.pdf 1
+draw-no-aa-zlib-manual	5	raster	draw -q -r 72 -A 0 -F pam -o {out} {files}/zlib-manual.pdf 1
+trace-zlib-manual	5	text	trace {files}/zlib-manual.pdf
+draw-all-pages-ten-page-paper	5	raster	draw -q -r 72 -F pam -o {out} {files}/ten-page-paper.pdf
+draw-annotations	5	raster	draw -q -r 100 -F pam -o {out} {files}/made/annotations.pdf
+draw-overprint-0-annotations	5	raster	draw -q -r 72 -c cmyk -O 0 -F pam -o {out} {files}/made/annotations.pdf
+draw-overprint-1-annotations	5	raster	draw -q -r 72 -c cmyk -O 1 -F pam -o {out} {files}/made/annotations.pdf
+draw-overprint-2-annotations	5	raster	draw -q -r 72 -c cmyk -O 2 -F pam -o {out} {files}/made/annotations.pdf
+damaged-000-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/000.pdf
+damaged-001-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/001.pdf
+damaged-002-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/002.pdf
+damaged-003-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/003.pdf
+damaged-004-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/004.pdf
+damaged-005-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/005.pdf
+damaged-006-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/006.pdf
+damaged-007-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/007.pdf
+damaged-008-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/008.pdf
+damaged-009-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/009.pdf
+damaged-010-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/010.pdf
+damaged-011-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/011.pdf
+damaged-012-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/012.pdf
+damaged-013-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/013.pdf
+damaged-014-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/014.pdf
+damaged-015-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/015.pdf
+damaged-016-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/016.pdf
+damaged-017-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/017.pdf
+damaged-018-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/018.pdf
+damaged-019-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/019.pdf
+damaged-020-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/020.pdf
+damaged-021-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/021.pdf
+damaged-022-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/022.pdf
+damaged-023-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/023.pdf
+damaged-024-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/024.pdf
+damaged-025-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/025.pdf
+damaged-026-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/026.pdf
+damaged-027-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/027.pdf
+damaged-028-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/028.pdf
+damaged-029-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/029.pdf
+damaged-030-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/030.pdf
+damaged-031-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/031.pdf
+damaged-032-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/032.pdf
+damaged-033-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/033.pdf
+damaged-034-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/034.pdf
+damaged-035-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/035.pdf
+damaged-036-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/036.pdf
+damaged-037-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/037.pdf
+damaged-038-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/038.pdf
+damaged-039-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/039.pdf
+damaged-040-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/040.pdf
+damaged-041-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/041.pdf
+damaged-042-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/042.pdf
+damaged-043-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/043.pdf
+damaged-044-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/044.pdf
+damaged-045-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/045.pdf
+damaged-046-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/046.pdf
+damaged-047-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/047.pdf
+damaged-048-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/048.pdf
+damaged-049-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/049.pdf
+damaged-050-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/050.pdf
+damaged-051-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/051.pdf
+damaged-052-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/052.pdf
+damaged-053-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/053.pdf
+damaged-054-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/054.pdf
+damaged-055-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/055.pdf
+damaged-056-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/056.pdf
+damaged-057-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/057.pdf
+damaged-058-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/058.pdf
+damaged-059-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/059.pdf
+damaged-060-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/060.pdf
+damaged-061-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/061.pdf
+damaged-062-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/062.pdf
+damaged-063-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/063.pdf
+damaged-064-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/064.pdf
+damaged-065-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/065.pdf
+damaged-066-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/066.pdf
+damaged-067-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/067.pdf
+damaged-068-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/068.pdf
+damaged-069-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/069.pdf
+damaged-070-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/070.pdf
+damaged-071-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/071.pdf
+damaged-072-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/072.pdf
+damaged-073-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/073.pdf
+damaged-074-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/074.pdf
+damaged-075-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/075.pdf
+damaged-076-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/076.pdf
+damaged-077-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/077.pdf
+damaged-078-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/078.pdf
+damaged-079-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/079.pdf
+damaged-080-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/080.pdf
+damaged-081-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/081.pdf
+damaged-082-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/082.pdf
+damaged-083-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/083.pdf
+damaged-084-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/084.pdf
+damaged-085-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/085.pdf
+damaged-086-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/086.pdf
+damaged-087-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/087.pdf
+damaged-088-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/088.pdf
+damaged-089-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/089.pdf
+damaged-090-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/090.pdf
+damaged-091-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/091.pdf
+damaged-092-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/092.pdf
+damaged-093-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/093.pdf
+damaged-094-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/094.pdf
+damaged-095-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/095.pdf
+damaged-096-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/096.pdf
+damaged-097-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/097.pdf
+damaged-098-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/098.pdf
+damaged-099-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/099.pdf
+damaged-100-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/100.pdf
+damaged-101-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/101.pdf
+damaged-102-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/102.pdf
+damaged-103-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/103.pdf
+damaged-104-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/104.pdf
+damaged-105-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/105.pdf
+damaged-106-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/106.pdf
+damaged-107-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/107.pdf
+damaged-108-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/108.pdf
+damaged-109-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/109.pdf
+damaged-110-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/110.pdf
+damaged-111-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/111.pdf
+damaged-112-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/112.pdf
+damaged-113-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/113.pdf
+damaged-114-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/114.pdf
+damaged-115-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/115.pdf
+damaged-116-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/116.pdf
+damaged-117-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/117.pdf
+damaged-118-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/118.pdf
+damaged-119-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/119.pdf
+damaged-120-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/120.pdf
+damaged-121-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/121.pdf
+damaged-122-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/122.pdf
+damaged-123-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/123.pdf
+damaged-124-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/124.pdf
+damaged-125-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/125.pdf
+damaged-126-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/126.pdf
+damaged-127-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/127.pdf
+damaged-128-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/128.pdf
+damaged-129-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/129.pdf
+damaged-130-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/130.pdf
+damaged-131-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/131.pdf
+damaged-132-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/132.pdf
+damaged-133-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/133.pdf
+damaged-134-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/134.pdf
+damaged-135-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/135.pdf
+damaged-136-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/136.pdf
+damaged-137-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/137.pdf
+damaged-138-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/138.pdf
+damaged-139-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/139.pdf
+damaged-140-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/140.pdf
+damaged-141-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/141.pdf
+damaged-142-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/142.pdf
+damaged-143-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/143.pdf
+damaged-144-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/144.pdf
+damaged-145-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/145.pdf
+damaged-146-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/146.pdf
+damaged-147-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/147.pdf
+damaged-148-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/148.pdf
+damaged-149-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/149.pdf
+damaged-150-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/150.pdf
+damaged-151-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/151.pdf
+damaged-152-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/152.pdf
+damaged-153-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/153.pdf
+damaged-154-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/154.pdf
+damaged-155-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/155.pdf
+damaged-156-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/156.pdf
+damaged-157-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/157.pdf
+damaged-158-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/158.pdf
+damaged-159-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/159.pdf
+damaged-160-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/160.pdf
+damaged-161-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/161.pdf
+damaged-162-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/162.pdf
+damaged-163-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/163.pdf
+damaged-164-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/164.pdf
+damaged-165-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/165.pdf
+damaged-166-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/166.pdf
+damaged-167-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/167.pdf
+damaged-168-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/168.pdf
+damaged-169-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/169.pdf
+damaged-170-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/170.pdf
+damaged-171-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/171.pdf
+damaged-172-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/172.pdf
+damaged-173-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/173.pdf
+damaged-174-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/174.pdf
+damaged-175-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/175.pdf
+damaged-176-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/176.pdf
+damaged-177-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/177.pdf
+damaged-178-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/178.pdf
+damaged-179-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/179.pdf
+damaged-180-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/180.pdf
+damaged-181-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/181.pdf
+damaged-182-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/182.pdf
+damaged-183-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/183.pdf
+damaged-184-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/184.pdf
+damaged-185-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/185.pdf
+damaged-186-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/186.pdf
+damaged-187-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/187.pdf
+damaged-188-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/188.pdf
+damaged-189-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/189.pdf
+damaged-190-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/190.pdf
+damaged-191-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/191.pdf
+damaged-192-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/192.pdf
+damaged-193-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/193.pdf
+damaged-194-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/194.pdf
+damaged-195-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/195.pdf
+damaged-196-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/196.pdf
+damaged-197-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/197.pdf
+damaged-198-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/198.pdf
+damaged-199-draw	5	raster	draw -q -r 36 -F pam -o {out} {files}/damaged/199.pdf
+txt-acroform-fields	6	text	draw -q -F txt -o {out} {files}/acroform-fields.pdf
+html-acroform-fields	6	text	draw -q -F html -o {out} {files}/acroform-fields.pdf
+xhtml-acroform-fields	6	text	draw -q -F xhtml -o {out} {files}/acroform-fields.pdf
+stext-acroform-fields	6	text	draw -q -F stext -o {out} {files}/acroform-fields.pdf
+stext.json-acroform-fields	6	text	draw -q -F stext.json -o {out} {files}/acroform-fields.pdf
+txt-base14-outline-annot	6	text	draw -q -F txt -o {out} {files}/base14-outline-annot.pdf
+html-base14-outline-annot	6	text	draw -q -F html -o {out} {files}/base14-outline-annot.pdf
+xhtml-base14-outline-annot	6	text	draw -q -F xhtml -o {out} {files}/base14-outline-annot.pdf
+stext-base14-outline-annot	6	text	draw -q -F stext -o {out} {files}/base14-outline-annot.pdf
+stext.json-base14-outline-annot	6	text	draw -q -F stext.json -o {out} {files}/base14-outline-annot.pdf
+txt-heavy-vector	6	text	draw -q -F txt -o {out} {files}/heavy-vector.pdf
+html-heavy-vector	6	text	draw -q -F html -o {out} {files}/heavy-vector.pdf
+xhtml-heavy-vector	6	text	draw -q -F xhtml -o {out} {files}/heavy-vector.pdf
+stext-heavy-vector	6	text	draw -q -F stext -o {out} {files}/heavy-vector.pdf
+stext.json-heavy-vector	6	text	draw -q -F stext.json -o {out} {files}/heavy-vector.pdf
+txt-rtl-arabic-biditest	6	text	draw -q -F txt -o {out} {files}/rtl-arabic-biditest.pdf
+html-rtl-arabic-biditest	6	text	draw -q -F html -o {out} {files}/rtl-arabic-biditest.pdf
+xhtml-rtl-arabic-biditest	6	text	draw -q -F xhtml -o {out} {files}/rtl-arabic-biditest.pdf
+stext-rtl-arabic-biditest	6	text	draw -q -F stext -o {out} {files}/rtl-arabic-biditest.pdf
+stext.json-rtl-arabic-biditest	6	text	draw -q -F stext.json -o {out} {files}/rtl-arabic-biditest.pdf
+txt-ten-page-paper	6	text	draw -q -F txt -o {out} {files}/ten-page-paper.pdf
+html-ten-page-paper	6	text	draw -q -F html -o {out} {files}/ten-page-paper.pdf
+xhtml-ten-page-paper	6	text	draw -q -F xhtml -o {out} {files}/ten-page-paper.pdf
+stext-ten-page-paper	6	text	draw -q -F stext -o {out} {files}/ten-page-paper.pdf
+stext.json-ten-page-paper	6	text	draw -q -F stext.json -o {out} {files}/ten-page-paper.pdf
+txt-zlib-manual	6	text	draw -q -F txt -o {out} {files}/zlib-manual.pdf
+html-zlib-manual	6	text	draw -q -F html -o {out} {files}/zlib-manual.pdf
+xhtml-zlib-manual	6	text	draw -q -F xhtml -o {out} {files}/zlib-manual.pdf
+stext-zlib-manual	6	text	draw -q -F stext -o {out} {files}/zlib-manual.pdf
+stext.json-zlib-manual	6	text	draw -q -F stext.json -o {out} {files}/zlib-manual.pdf
+grep-zlib-manual	6	text	grep the {files}/zlib-manual.pdf
+format-pnm	7	raster	draw -q -r 100 -F pnm -o {out} {files}/zlib-manual.pdf 1
+format-pgm	7	raster	draw -q -r 100 -F pgm -o {out} {files}/zlib-manual.pdf 1
+format-ppm	7	raster	draw -q -r 100 -F ppm -o {out} {files}/zlib-manual.pdf 1
+format-pbm	7	raster	draw -q -r 100 -F pbm -o {out} {files}/zlib-manual.pdf 1
+format-pkm	7	raster	draw -q -r 100 -F pkm -o {out} {files}/zlib-manual.pdf 1
+format-png	7	outcome	draw -q -r 100 -F png -o {out} {files}/zlib-manual.pdf 1
+format-psd	7	outcome	draw -q -r 100 -F psd -o {out} {files}/zlib-manual.pdf 1
+format-ps	7	outcome	draw -q -r 100 -F ps -o {out} {files}/zlib-manual.pdf 1
+format-pcl	7	outcome	draw -q -r 100 -F pcl -o {out} {files}/zlib-manual.pdf 1
+format-pclm	7	outcome	draw -q -r 100 -F pclm -o {out} {files}/zlib-manual.pdf 1
+format-pwg	7	outcome	draw -q -r 100 -F pwg -o {out} {files}/zlib-manual.pdf 1
+format-svg	7	outcome	draw -q -r 100 -F svg -o {out} {files}/zlib-manual.pdf 1
+convert-docx	7	outcome	convert -F docx -o {out} {files}/zlib-manual.pdf
+convert-odt	7	outcome	convert -F odt -o {out} {files}/zlib-manual.pdf
+convert-csv	7	outcome	convert -F csv -o {out} {files}/zlib-manual.pdf
+convert-cbz	7	outcome	convert -F cbz -o {out} {files}/zlib-manual.pdf
+convert-pdf-zlib-manual-pdf	7	pdf	convert -F pdf -o {out} {files}/zlib-manual.pdf
+convert-pdf-heavy-vector-pdf	7	pdf	convert -F pdf -o {out} {files}/heavy-vector.pdf
+convert-pdf-formats-svg	7	pdf	convert -F pdf -o {out} {files}/formats.svg
+convert-pdf-formats-xps	7	pdf	convert -F pdf -o {out} {files}/formats.xps
+bake-outline	8	pdf	bake {files}/base14-outline-annot.pdf {out}
+bake-form	8	pdf	bake {files}/acroform-fields.pdf {out}
+bake-annotations	8	pdf	bake {files}/made/annotations.pdf {out}
+bake-keep-annotations	8	pdf	bake -A {files}/made/annotations.pdf {out}
+bake-keep-form	8	pdf	bake -F {files}/acroform-fields.pdf {out}
+poster	8	pdf	poster -x 2 -y 2 {files}/zlib-manual.pdf {out}
+recolor-gray	8	pdf	recolor -c gray -o {out} {files}/made/annotations.pdf
+trim	8	pdf	trim -o {out} {files}/zlib-manual.pdf
+audit	8	text	audit -o {out} {files}/zlib-manual.pdf
+create	8	pdf	create -o {out} {parity}/probe/create.txt
+draw-72-formats-svg	9	raster	draw -q -r 72 -F pam -o {out} {files}/formats.svg
+draw-150-formats-svg	9	raster	draw -q -r 150 -F pam -o {out} {files}/formats.svg
+trace-formats-svg	9	text	trace {files}/formats.svg
+draw-72-formats-xps	9	raster	draw -q -r 72 -F pam -o {out} {files}/formats.xps
+draw-150-formats-xps	9	raster	draw -q -r 150 -F pam -o {out} {files}/formats.xps
+trace-formats-xps	9	text	trace {files}/formats.xps
+draw-72-formats-cbz	9	raster	draw -q -r 72 -F pam -o {out} {files}/formats.cbz
+draw-150-formats-cbz	9	raster	draw -q -r 150 -F pam -o {out} {files}/formats.cbz
+trace-formats-cbz	9	text	trace {files}/formats.cbz
+draw-72-formats-png	9	raster	draw -q -r 72 -F pam -o {out} {files}/formats.png
+draw-150-formats-png	9	raster	draw -q -r 150 -F pam -o {out} {files}/formats.png
+trace-formats-png	9	text	trace {files}/formats.png
+draw-72-snarkfront-svg	9	raster	draw -q -r 72 -F pam -o {out} {files}/SnarkFront.svg
+draw-150-snarkfront-svg	9	raster	draw -q -r 150 -F pam -o {out} {files}/SnarkFront.svg
+trace-snarkfront-svg	9	text	trace {files}/SnarkFront.svg
+reflow-epub-300x400-9	10	raster	draw -q -r 72 -W 300 -H 400 -S 9 -F pam -o {out} {files}/formats.epub
+reflow-epub-300x400-12	10	raster	draw -q -r 72 -W 300 -H 400 -S 12 -F pam -o {out} {files}/formats.epub
+reflow-epub-300x400-18	10	raster	draw -q -r 72 -W 300 -H 400 -S 18 -F pam -o {out} {files}/formats.epub
+reflow-epub-450x600-9	10	raster	draw -q -r 72 -W 450 -H 600 -S 9 -F pam -o {out} {files}/formats.epub
+reflow-epub-450x600-12	10	raster	draw -q -r 72 -W 450 -H 600 -S 12 -F pam -o {out} {files}/formats.epub
+reflow-epub-450x600-18	10	raster	draw -q -r 72 -W 450 -H 600 -S 18 -F pam -o {out} {files}/formats.epub
+reflow-epub-600x800-9	10	raster	draw -q -r 72 -W 600 -H 800 -S 9 -F pam -o {out} {files}/formats.epub
+reflow-epub-600x800-12	10	raster	draw -q -r 72 -W 600 -H 800 -S 12 -F pam -o {out} {files}/formats.epub
+reflow-epub-600x800-18	10	raster	draw -q -r 72 -W 600 -H 800 -S 18 -F pam -o {out} {files}/formats.epub
+reflow-epub-text	10	text	draw -q -F txt -o {out} {files}/formats.epub
+reflow-fb2-300x400-9	10	raster	draw -q -r 72 -W 300 -H 400 -S 9 -F pam -o {out} {files}/formats.fb2
+reflow-fb2-300x400-12	10	raster	draw -q -r 72 -W 300 -H 400 -S 12 -F pam -o {out} {files}/formats.fb2
+reflow-fb2-300x400-18	10	raster	draw -q -r 72 -W 300 -H 400 -S 18 -F pam -o {out} {files}/formats.fb2
+reflow-fb2-450x600-9	10	raster	draw -q -r 72 -W 450 -H 600 -S 9 -F pam -o {out} {files}/formats.fb2
+reflow-fb2-450x600-12	10	raster	draw -q -r 72 -W 450 -H 600 -S 12 -F pam -o {out} {files}/formats.fb2
+reflow-fb2-450x600-18	10	raster	draw -q -r 72 -W 450 -H 600 -S 18 -F pam -o {out} {files}/formats.fb2
+reflow-fb2-600x800-9	10	raster	draw -q -r 72 -W 600 -H 800 -S 9 -F pam -o {out} {files}/formats.fb2
+reflow-fb2-600x800-12	10	raster	draw -q -r 72 -W 600 -H 800 -S 12 -F pam -o {out} {files}/formats.fb2
+reflow-fb2-600x800-18	10	raster	draw -q -r 72 -W 600 -H 800 -S 18 -F pam -o {out} {files}/formats.fb2
+reflow-fb2-text	10	text	draw -q -F txt -o {out} {files}/formats.fb2
+reflow-html-300x400-9	10	raster	draw -q -r 72 -W 300 -H 400 -S 9 -F pam -o {out} {files}/formats.html
+reflow-html-300x400-12	10	raster	draw -q -r 72 -W 300 -H 400 -S 12 -F pam -o {out} {files}/formats.html
+reflow-html-300x400-18	10	raster	draw -q -r 72 -W 300 -H 400 -S 18 -F pam -o {out} {files}/formats.html
+reflow-html-450x600-9	10	raster	draw -q -r 72 -W 450 -H 600 -S 9 -F pam -o {out} {files}/formats.html
+reflow-html-450x600-12	10	raster	draw -q -r 72 -W 450 -H 600 -S 12 -F pam -o {out} {files}/formats.html
+reflow-html-450x600-18	10	raster	draw -q -r 72 -W 450 -H 600 -S 18 -F pam -o {out} {files}/formats.html
+reflow-html-600x800-9	10	raster	draw -q -r 72 -W 600 -H 800 -S 9 -F pam -o {out} {files}/formats.html
+reflow-html-600x800-12	10	raster	draw -q -r 72 -W 600 -H 800 -S 12 -F pam -o {out} {files}/formats.html
+reflow-html-600x800-18	10	raster	draw -q -r 72 -W 600 -H 800 -S 18 -F pam -o {out} {files}/formats.html
+reflow-html-text	10	text	draw -q -F txt -o {out} {files}/formats.html
+reflow-md-300x400-9	10	raster	draw -q -r 72 -W 300 -H 400 -S 9 -F pam -o {out} {files}/formats.md
+reflow-md-300x400-12	10	raster	draw -q -r 72 -W 300 -H 400 -S 12 -F pam -o {out} {files}/formats.md
+reflow-md-300x400-18	10	raster	draw -q -r 72 -W 300 -H 400 -S 18 -F pam -o {out} {files}/formats.md
+reflow-md-450x600-9	10	raster	draw -q -r 72 -W 450 -H 600 -S 9 -F pam -o {out} {files}/formats.md
+reflow-md-450x600-12	10	raster	draw -q -r 72 -W 450 -H 600 -S 12 -F pam -o {out} {files}/formats.md
+reflow-md-450x600-18	10	raster	draw -q -r 72 -W 450 -H 600 -S 18 -F pam -o {out} {files}/formats.md
+reflow-md-600x800-9	10	raster	draw -q -r 72 -W 600 -H 800 -S 9 -F pam -o {out} {files}/formats.md
+reflow-md-600x800-12	10	raster	draw -q -r 72 -W 600 -H 800 -S 12 -F pam -o {out} {files}/formats.md
+reflow-md-600x800-18	10	raster	draw -q -r 72 -W 600 -H 800 -S 18 -F pam -o {out} {files}/formats.md
+reflow-md-text	10	text	draw -q -F txt -o {out} {files}/formats.md
+reflow-mobi-300x400-9	10	raster	draw -q -r 72 -W 300 -H 400 -S 9 -F pam -o {out} {files}/formats.mobi
+reflow-mobi-300x400-12	10	raster	draw -q -r 72 -W 300 -H 400 -S 12 -F pam -o {out} {files}/formats.mobi
+reflow-mobi-300x400-18	10	raster	draw -q -r 72 -W 300 -H 400 -S 18 -F pam -o {out} {files}/formats.mobi
+reflow-mobi-450x600-9	10	raster	draw -q -r 72 -W 450 -H 600 -S 9 -F pam -o {out} {files}/formats.mobi
+reflow-mobi-450x600-12	10	raster	draw -q -r 72 -W 450 -H 600 -S 12 -F pam -o {out} {files}/formats.mobi
+reflow-mobi-450x600-18	10	raster	draw -q -r 72 -W 450 -H 600 -S 18 -F pam -o {out} {files}/formats.mobi
+reflow-mobi-600x800-9	10	raster	draw -q -r 72 -W 600 -H 800 -S 9 -F pam -o {out} {files}/formats.mobi
+reflow-mobi-600x800-12	10	raster	draw -q -r 72 -W 600 -H 800 -S 12 -F pam -o {out} {files}/formats.mobi
+reflow-mobi-600x800-18	10	raster	draw -q -r 72 -W 600 -H 800 -S 18 -F pam -o {out} {files}/formats.mobi
+reflow-mobi-text	10	text	draw -q -F txt -o {out} {files}/formats.mobi
+run-geometry	11	text	run {parity}/probe/run.js
+ocr-zlib-manual	12	text	draw -q -r 300 -F ocr.txt -o {out} {files}/zlib-manual.pdf 1

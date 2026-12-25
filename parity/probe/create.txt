@@ -1,0 +1,4 @@
+%%MediaBox 0 0 300 200
+%%Font Tm Times-Roman
+0.8 0.9 1 rg 20 20 260 160 re f
+0 g BT /Tm 24 Tf 40 100 Td (Created from text) Tj ET

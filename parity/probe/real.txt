@@ -1,0 +1,25 @@
+# numbers as broken files write them
+real 0
+real 1
+real -1
+real +1
+real 0.5
+real .5
+real 5.
+real -.5
+real 00012
+real 1.25
+real 123456
+real --5
+real +-5
+real 12-34
+real 1.2.3
+real -
+real .
+real 3.14159265
+real 0.00001
+real -0.0
+real 1e3
+real 2147483648
+real 99999999999
+real abc

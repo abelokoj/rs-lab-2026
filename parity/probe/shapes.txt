@@ -1,0 +1,74 @@
+# Shapes for `probe draw`: fills, strokes, curves, clipping, and blending.
+page 200 200
+color 0.9 0.1 0.1 1
+m 10 10
+l 90 10
+l 90 60
+l 10 60
+h
+fill
+# a star, which the two fill rules treat differently
+color 0.1 0.1 0.8 1
+m 150 10
+l 174 80
+l 112 36
+l 188 36
+l 126 80
+h
+eofill
+# strokes with each cap and join
+color 0 0.4 0 1
+stroke 8 0 0 10
+m 15 90
+l 45 120
+l 75 90
+line
+stroke 8 1 1 10
+m 85 90
+l 115 120
+l 145 90
+line
+stroke 8 2 2 10
+m 155 90
+l 170 120
+l 185 90
+line
+# a line thinner than a pixel
+color 0 0 0 1
+stroke 0.2 0 0 10
+m 5 130.3
+l 195 130.3
+line
+# a curve inside a clip, turned by 10 degrees
+matrix 0.9848 0.1736 -0.1736 0.9848 30 0
+m 20 140
+l 90 140
+l 90 190
+l 20 190
+h
+clip
+color 0.8 0.5 0 0.6
+m 10 190
+c 40 100 70 230 100 140
+l 100 200
+h
+fill
+unclip
+# groups with blend modes
+matrix 1 0 0 1 0 0
+color 0.2 0.7 0.9 1
+m 120 140
+l 170 140
+l 170 180
+l 120 180
+h
+fill
+group Multiply 0.8
+color 0.9 0.8 0.1 1
+m 140 150
+l 195 150
+l 195 195
+l 140 195
+h
+fill
+ungroup

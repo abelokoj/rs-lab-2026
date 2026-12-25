@@ -1,0 +1,26 @@
+[package]
+name = "rupdf-parity"
+description = "Coverage ledger, comparisons, and benchmarks for RuPDF"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+miniz_oxide = "0.9"
+png = "0.18"
+rupdf-codec.workspace = true
+rupdf-color.workspace = true
+rupdf-core.workspace = true
+rupdf-display.workspace = true
+rupdf-font.workspace = true
+rupdf-render.workspace = true
+rupdf-stext.workspace = true
+serde_json = "1"
+sha2 = "0.10"
+
+[lints]
+workspace = true

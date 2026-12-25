@@ -1,0 +1,8 @@
+# natural order of names: -1, 0, or 1
+compare page2 page10
+compare page10 page2
+compare a a
+compare a b
+compare page02 page2
+compare 2 10
+compare x10y2 x10y10

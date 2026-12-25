@@ -1,0 +1,26 @@
+[package]
+name = "rupdf"
+description = "Pure-Rust multi-format document library (PDF, XPS, SVG, EPUB, HTML, Office, comics, images)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+rayon = "1.12"
+rupdf-codec.workspace = true
+rupdf-color.workspace = true
+rupdf-core.workspace = true
+rupdf-display.workspace = true
+rupdf-font.workspace = true
+rupdf-js.workspace = true
+rupdf-output.workspace = true
+rupdf-pdf.workspace = true
+rupdf-reflow.workspace = true
+rupdf-render.workspace = true
+rupdf-stext.workspace = true
+
+[lints]
+workspace = true

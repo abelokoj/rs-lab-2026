@@ -1,0 +1,23 @@
+[package]
+name = "rupdf-output"
+description = "Raster, print, text, SVG, and office writers for RuPDF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+rupdf-codec.workspace = true
+rupdf-color.workspace = true
+rupdf-core.workspace = true
+rupdf-display.workspace = true
+rupdf-font.workspace = true
+rupdf-render.workspace = true
+rupdf-stext.workspace = true
+# The version that rupdf-codec uses; only its streaming compressor is called here.
+miniz_oxide = "0.9"
+
+[lints]
+workspace = true

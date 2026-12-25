@@ -1,0 +1,30 @@
+[package]
+name = "rupdf-codec"
+description = "Stream filters, compression, and cryptography for RuPDF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# RustCrypto crates of the `cipher` 0.4 and `digest` 0.10 generation. Upgrade them together.
+aes = "0.8"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+brotli = "9"
+cbc = "0.1"
+getrandom = "0.4"
+hayro-jpeg2000 = { version = "0.3.5", default-features = false, features = ["std", "simd"] }
+image-webp = "0.2.5"
+jpeg-encoder = "0.6"
+jxl-oxide = { version = "0.12", default-features = false }
+md-5 = "0.10"
+miniz_oxide = "0.9"
+png = "0.18"
+sha1 = "0.10"
+sha2 = "0.10"
+zune-jpeg = { version = "0.5", features = ["arith"] }
+
+[lints]
+workspace = true

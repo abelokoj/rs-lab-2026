@@ -1,0 +1,31 @@
+[package]
+name = "rupdf-core"
+description = "Core geometry, affine transforms, color types, and document primitives for RuPDF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# Reading 7z archives.
+sevenz = ["dep:sevenz-rust2"]
+
+[dependencies]
+chardetng = "0.1.17"
+deflate64 = "0.1"
+encoding_rs = "0.8.35"
+icu_segmenter = "2"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std"] }
+miniz_oxide = "0.9"
+# The default features include bzip2 and PPMd, whose licenses are not on the list in deny.toml.
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["deflate"], optional = true }
+tar = { version = "0.4", default-features = false }
+unicode-bidi = "0.3.18"
+unicode-bidi-mirroring = "0.4"
+unicode-normalization = "0.1"
+unicode-script = "0.5"
+
+[lints]
+workspace = true

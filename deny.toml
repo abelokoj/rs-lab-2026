@@ -1,0 +1,23 @@
+# RuPDF compiles no C or C++. An exception needs a written reason here.
+[bans]
+multiple-versions = "warn"
+deny = [{ crate = "cc" }, { crate = "cmake" }, { crate = "bindgen" }]
+
+[licenses]
+allow = [
+    "AGPL-3.0-or-later",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "IJG",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+unused-allowed-license = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

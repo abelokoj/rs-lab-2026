@@ -1,0 +1,20 @@
+[package]
+name = "rupdf-render"
+description = "Pixmaps, a software rasterizer with exact area coverage, and page rendering for RuPDF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+rayon = "1.10"
+rupdf-codec.workspace = true
+rupdf-color.workspace = true
+rupdf-core.workspace = true
+rupdf-display.workspace = true
+rupdf-font.workspace = true
+
+[lints]
+workspace = true

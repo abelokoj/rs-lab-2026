@@ -1,0 +1,44 @@
+[workspace]
+
+[package]
+name = "rupdf-python"
+description = "Idiomatic Python bindings for RuPDF built with PyO3 (abi3-py39)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/abelokoj/rs-lab-2026"
+authors = ["abelokoj <69094732+abelokoj@users.noreply.github.com>"]
+
+[lib]
+name = "_rupdf"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+rupdf = { path = "../../crates/rupdf" }
+rupdf-barcode = { path = "../../crates/barcode" }
+rupdf-codec = { path = "../../crates/codec" }
+rupdf-color = { path = "../../crates/color" }
+rupdf-core = { path = "../../crates/core" }
+rupdf-display = { path = "../../crates/display" }
+rupdf-font = { path = "../../crates/font" }
+rupdf-ocr = { path = "../../crates/ocr" }
+rupdf-output = { path = "../../crates/output" }
+rupdf-pdf = { path = "../../crates/pdf" }
+rupdf-reflow = { path = "../../crates/reflow" }
+rupdf-render = { path = "../../crates/render" }
+rupdf-stext = { path = "../../crates/stext" }
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "forbid"
+missing_docs = "warn"
+keyword_idents_2024 = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+semicolon_if_nothing_returned = "warn"
+use_self = "warn"

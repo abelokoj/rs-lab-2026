@@ -1,0 +1,170 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check workspace formatting
+        run: cargo fmt --all -- --check
+      - name: Check standalone binding formatting
+        run: |
+          for dir in bindings/cpp bindings/python bindings/java bindings/wasm; do
+            cargo fmt --manifest-path "$dir/Cargo.toml" --all -- --check
+          done
+
+  workspace-test:
+    name: Build & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux desktop libraries for rupdf-viewer
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev
+      - name: Check all targets
+        run: cargo check --workspace --all-targets
+      - name: Run workspace tests
+        run: cargo test --workspace --no-fail-fast
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux desktop libraries for rupdf-viewer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  deny:
+    name: Cargo Deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  binding-cpp-csharp:
+    name: Bindings (C, C++, C#)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/cpp
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build and test rupdf-c
+        working-directory: bindings/cpp
+        run: |
+          cargo build --release
+          cargo test --no-fail-fast
+      - name: Compile C and C++ examples
+        working-directory: bindings/cpp
+        run: |
+          cc -std=c11 -Wall -Wextra -Iinclude examples/render_and_extract.c \
+            -Ltarget/release -lrupdf_c -Wl,-rpath,'$ORIGIN/target/release' -lm -lpthread -ldl \
+            -o target/release/example_c
+          c++ -std=c++20 -Wall -Wextra -Iinclude examples/pipeline.cpp \
+            -Ltarget/release -lrupdf_c -Wl,-rpath,'$ORIGIN/target/release' -lm -lpthread -ldl \
+            -o target/release/example_cpp
+      - name: Test C# bindings
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/bindings/cpp/target/release
+        run: dotnet test bindings/csharp/tests/RuPDF.Tests.csproj
+
+  binding-python:
+    name: Bindings (Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/python
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and test Python extension
+        working-directory: bindings/python
+        run: |
+          python -m pip install --upgrade pip maturin pytest
+          maturin develop
+          pytest -v
+
+  binding-java:
+    name: Bindings (Java)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/java
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build and test rupdf-java
+        working-directory: bindings/java
+        run: |
+          cargo build
+          cargo test --no-fail-fast
+
+  binding-wasm:
+    name: Bindings (WASM & TypeScript)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check wasm32 target and host unit tests
+        working-directory: bindings/wasm
+        run: |
+          cargo check --target wasm32-unknown-unknown
+          cargo test --no-fail-fast
+      - name: Type-check TypeScript wrapper
+        working-directory: bindings/wasm
+        run: |
+          npm install
+          npx tsc --noEmit

@@ -1,0 +1,4 @@
+# The same bytes on every system, because results are compared exactly.
+*.tsv text eol=lf
+probe/* text eol=lf
+golden/*.z binary

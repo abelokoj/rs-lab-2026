@@ -1,0 +1,44 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rupdf"
+version = "0.1.0"
+description = "Pure-Rust multi-format document engine (PDF, XPS, EPUB, Office, HTML, SVG, Images) with zero-C/C++ dependencies"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.9"
+authors = [{ name = "abelokoj", email = "69094732+abelokoj@users.noreply.github.com" }]
+keywords = ["pdf", "epub", "docx", "xps", "svg", "ocr", "barcode", "rendering", "rust"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Office/Business",
+    "Topic :: Text Processing :: Markup",
+]
+
+[project.urls]
+Homepage = "https://github.com/abelokoj/rs-lab-2026"
+Repository = "https://github.com/abelokoj/rs-lab-2026"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "mypy>=1.10"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "rupdf._rupdf"
+features = ["pyo3/extension-module", "pyo3/abi3-py39"]
+strip = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

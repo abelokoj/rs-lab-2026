@@ -1,0 +1,830 @@
+//! Books made of chapters that are laid out when they are needed.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
+use std::ops::Range;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rayon::prelude::*;
+use rupdf_core::archive::normalize_name;
+use rupdf_core::{Cache, CancelToken, Cancelled, DocumentFormat, Rect};
+use rupdf_display::{
+    Destination, DestinationView, DisplayList, Layout, Link, LinkTarget, MetadataKey, OutlineItem,
+    PageError, PageOptions, PageParts, PagedDocument,
+};
+
+use super::chapter::{ChapterLayout, Document, PageContent, PageNumbers, ReaderCss};
+use super::dom::NodeId;
+use super::resource::Resources;
+use super::{BookBuilder, Chapter, HtmlSource, TocEntry};
+use crate::OpenOptions;
+use crate::fixed::uri;
+
+/// Most chapters that are laid out at once while a page is searched.
+const MAX_BATCH: usize = 32;
+
+/// Deepest nesting of a table of contents.
+const MAX_TOC_DEPTH: usize = 64;
+
+/// Rough size of a drawing event in memory, for the cache.
+const EVENT_BYTES: usize = 256;
+
+/// What all layouts of a book share.
+struct Shared {
+    format: DocumentFormat,
+    chapters: Vec<Chapter>,
+    documents: Vec<OnceLock<Arc<Document>>>,
+    /// Chapters by their path.
+    paths: HashMap<String, usize>,
+    resources: Arc<Resources>,
+    toc: Vec<TocEntry>,
+    page_list: Vec<(String, String)>,
+    metadata: Vec<(MetadataKey, String)>,
+}
+
+impl Shared {
+    /// Returns a chapter, which is read the first time.
+    fn document(&self, chapter: usize) -> Option<&Arc<Document>> {
+        let own = self.chapters.get(chapter)?;
+        let document = self.documents.get(chapter)?.get_or_init(|| {
+            let source = own.load().unwrap_or_else(|error| {
+                let base = own.base();
+                self.resources
+                    .diagnostics
+                    .warn(format!("chapter {base} is missing: {error}"));
+                HtmlSource::new("", base)
+            });
+            Arc::new(Document::new(&source, &self.resources))
+        });
+        Some(document)
+    }
+}
+
+/// One or more HTML files that are read as one document.
+///
+/// Chapters are parsed and laid out when a page of them is first needed, several at a time if many
+/// are needed. [`PagedDocument::with_layout`] shares everything but the pages.
+pub struct Book {
+    shared: Arc<Shared>,
+    layout: Layout,
+    reader: ReaderCss,
+    /// The lock of a chapter is held while it is laid out, so that this happens once.
+    layouts: Vec<Mutex<Option<Arc<ChapterLayout>>>>,
+    pages: Cache<usize, PageContent>,
+    /// Labels of a printed edition with the pages on which they start.
+    labels: OnceLock<Vec<(usize, String)>>,
+}
+
+impl fmt::Debug for Book {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Book")
+            .field("format", &self.shared.format)
+            .field("chapters", &self.shared.chapters.len())
+            .field("layout", &self.layout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Book {
+    pub(super) fn from_builder(builder: BookBuilder, options: &OpenOptions) -> Self {
+        let mut paths = HashMap::new();
+        for (index, chapter) in builder.chapters.iter().enumerate() {
+            paths.entry(normalize_name(chapter.base())).or_insert(index);
+        }
+        let shared = Shared {
+            format: builder.format,
+            documents: builder.chapters.iter().map(|_| OnceLock::new()).collect(),
+            chapters: builder.chapters,
+            paths,
+            resources: Arc::new(Resources::new(builder.resources, options)),
+            toc: builder.toc,
+            page_list: builder.page_list,
+            metadata: builder.metadata,
+        };
+        Self::with_shared(Arc::new(shared), options.layout.clone())
+    }
+
+    fn with_shared(shared: Arc<Shared>, layout: Layout) -> Self {
+        Self {
+            reader: ReaderCss::new(&layout.user_css, &shared.resources),
+            layouts: shared.chapters.iter().map(|_| Mutex::new(None)).collect(),
+            pages: Cache::new(shared.resources.limits.max_cache),
+            labels: OnceLock::new(),
+            shared,
+            layout,
+        }
+    }
+
+    /// Returns the number of chapters.
+    #[must_use]
+    pub fn chapter_count(&self) -> usize {
+        self.shared.chapters.len()
+    }
+
+    /// Returns the pages of a chapter. The chapters before it are laid out first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PageError::Cancelled`] when `cancel` stops the work.
+    pub fn chapter_pages(
+        &self,
+        chapter: usize,
+        cancel: &CancelToken,
+    ) -> Result<Range<usize>, PageError> {
+        let end = (chapter + 1).min(self.chapter_count());
+        let counts = self.counts(0..end, cancel)?;
+        let total = counts.iter().sum::<usize>();
+        let own = counts.get(chapter).copied().unwrap_or(0);
+        Ok(total - own..total)
+    }
+
+    /// Returns a bookmark for the start of a page, which [`find_bookmark`](Self::find_bookmark)
+    /// finds in any layout of the book. `None` if there is no such page.
+    #[must_use]
+    pub fn bookmark(&self, page: usize) -> Option<Bookmark> {
+        let (chapter, page) = self.locate(page, &CancelToken::new()).ok()?;
+        let layout = self.chapter(chapter, &CancelToken::new()).ok()??;
+        let (node, offset) = layout.first_on(page).unwrap_or((NodeId::DOCUMENT, 0));
+        Some(Bookmark {
+            chapter,
+            node: node.0,
+            offset,
+        })
+    }
+
+    /// Returns the page that shows the place of a bookmark, or `None` if the chapter does not
+    /// exist.
+    #[must_use]
+    pub fn find_bookmark(&self, bookmark: &Bookmark) -> Option<usize> {
+        let cancel = CancelToken::new();
+        let layout = self.chapter(bookmark.chapter, &cancel).ok()??;
+        let first = self.chapter_pages(bookmark.chapter, &cancel).ok()?.start;
+        let place = layout.place(NodeId(bookmark.node), bookmark.offset);
+        Some(first + place.map_or(0, |place| place.page))
+    }
+
+    /// Returns the layout of a chapter, or `None` if there is no such chapter.
+    fn chapter(
+        &self,
+        chapter: usize,
+        cancel: &CancelToken,
+    ) -> Result<Option<Arc<ChapterLayout>>, Cancelled> {
+        let Some(place) = self.layouts.get(chapter) else {
+            return Ok(None);
+        };
+        let mut place = place.lock().expect("lock poisoned");
+        if let Some(known) = &*place {
+            return Ok(Some(Arc::clone(known)));
+        }
+        let Some(document) = self.shared.document(chapter) else {
+            return Ok(None);
+        };
+        let layout = Arc::new(ChapterLayout::new(
+            Arc::clone(document),
+            &self.reader,
+            &self.layout,
+            Arc::clone(&self.shared.resources),
+            cancel,
+        )?);
+        *place = Some(Arc::clone(&layout));
+        Ok(Some(layout))
+    }
+
+    /// Lays out chapters and returns their numbers of pages.
+    fn counts(
+        &self,
+        chapters: Range<usize>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<usize>, Cancelled> {
+        let count = |chapter: usize| {
+            let layout = self.chapter(chapter, cancel)?;
+            Ok(layout.map_or(0, |layout| layout.page_count()))
+        };
+        if chapters.len() == 1 {
+            return chapters.map(count).collect();
+        }
+        chapters.into_par_iter().map(count).collect()
+    }
+
+    /// Finds the chapter of a page and the number of the page in it.
+    fn locate(&self, page: usize, cancel: &CancelToken) -> Result<(usize, usize), PageError> {
+        let mut rest = page;
+        let (mut start, mut batch) = (0, 1);
+        while start < self.chapter_count() {
+            let end = (start + batch).min(self.chapter_count());
+            for (index, count) in self.counts(start..end, cancel)?.into_iter().enumerate() {
+                if rest < count {
+                    return Ok((start + index, rest));
+                }
+                rest -= count;
+            }
+            start = end;
+            batch = (batch * 2).min(MAX_BATCH);
+        }
+        Err(PageError::NoSuchPage(page))
+    }
+
+    fn content(&self, page: usize, cancel: &CancelToken) -> Result<Arc<PageContent>, PageError> {
+        if let Some(known) = self.pages.get(&page) {
+            return Ok(known);
+        }
+        let (chapter, own_page) = self.locate(page, cancel)?;
+        let missing = || PageError::NoSuchPage(page);
+        let layout = self.chapter(chapter, cancel)?.ok_or_else(missing)?;
+        let pages = if layout.shows_page_count() {
+            self.page_count(cancel)?
+        } else {
+            0
+        };
+        let numbers = PageNumbers {
+            page: page + 1,
+            pages,
+        };
+        let content = layout
+            .paint(own_page, numbers, cancel)?
+            .ok_or_else(missing)?;
+        let cost = content.list.len() * EVENT_BYTES + 1024;
+        Ok(self.pages.insert(page, Arc::new(content), cost))
+    }
+
+    /// Returns the place of an element in a chapter, or the start of the chapter.
+    fn destination(
+        &self,
+        chapter: usize,
+        id: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<Destination, PageError> {
+        let first = self.chapter_pages(chapter, cancel)?.start;
+        let node = id
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.shared.document(chapter)?.find_id(id));
+        let place = match node {
+            Some(node) => self
+                .chapter(chapter, cancel)?
+                .and_then(|layout| layout.place(node, 0)),
+            None => None,
+        };
+        Ok(match place {
+            Some(place) => position(first + place.page, place.x, place.y),
+            None => position(first, 0.0, 0.0),
+        })
+    }
+
+    /// Finds where an address leads. `chapter` is the one that it was found in, if any.
+    fn target(
+        &self,
+        address: &str,
+        chapter: Option<usize>,
+        cancel: &CancelToken,
+    ) -> Result<LinkTarget, PageError> {
+        let (file, id) = uri::split_fragment(address);
+        let found = if file.is_empty() {
+            chapter
+        } else {
+            match uri::resolve("", address) {
+                Some(path) => self.shared.paths.get(&path).copied(),
+                None => return Ok(LinkTarget::Uri(address.to_owned())),
+            }
+        };
+        Ok(match found {
+            Some(chapter) => LinkTarget::Internal(self.destination(chapter, id, cancel)?),
+            None => LinkTarget::File {
+                path: uri::resolve("", file).unwrap_or_default(),
+                destination: id.map(|id| Box::new(LinkTarget::Named(id.to_owned()))),
+            },
+        })
+    }
+
+    fn toc_items(&self, entries: &[TocEntry], depth: usize) -> Vec<OutlineItem> {
+        if depth > MAX_TOC_DEPTH {
+            return Vec::new();
+        }
+        let cancel = CancelToken::new();
+        entries
+            .iter()
+            .map(|entry| {
+                let target = entry
+                    .href
+                    .as_ref()
+                    .and_then(|href| self.target(href, None, &cancel).ok());
+                OutlineItem {
+                    title: entry.title.clone(),
+                    target,
+                    open: !entry.collapsed,
+                    children: self.toc_items(&entry.children, depth + 1),
+                    ..blank_item()
+                }
+            })
+            .collect()
+    }
+
+    /// Makes a table of contents from the headings.
+    fn headings(&self) -> Vec<OutlineItem> {
+        let cancel = CancelToken::new();
+        let Ok(counts) = self.counts(0..self.chapter_count(), &cancel) else {
+            return Vec::new();
+        };
+        let mut top: Vec<OutlineItem> = Vec::new();
+        // Headings that later ones may still belong to.
+        let mut open: Vec<(u8, OutlineItem)> = Vec::new();
+        let close = |open: &mut Vec<(u8, OutlineItem)>, top: &mut Vec<OutlineItem>, level: u8| {
+            while let Some((_, item)) = open.pop_if(|(own, _)| *own >= level) {
+                match open.last_mut() {
+                    Some((_, parent)) => parent.children.push(item),
+                    None => top.push(item),
+                }
+            }
+        };
+        let mut first = 0;
+        for (chapter, count) in counts.into_iter().enumerate() {
+            let layout = self.chapter(chapter, &cancel).ok().flatten();
+            let document = self.shared.document(chapter);
+            if let (Some(layout), Some(document)) = (layout, document) {
+                for heading in document.headings() {
+                    close(&mut open, &mut top, heading.level);
+                    let place = layout.place(heading.node, 0);
+                    let target = place.map(|place| {
+                        LinkTarget::Internal(position(first + place.page, place.x, place.y))
+                    });
+                    let item = OutlineItem {
+                        title: heading.title,
+                        target,
+                        open: heading.level < 2,
+                        ..blank_item()
+                    };
+                    open.push((heading.level, item));
+                }
+            }
+            first += count;
+        }
+        close(&mut open, &mut top, 0);
+        top
+    }
+}
+
+const fn format_name(format: DocumentFormat) -> &'static str {
+    match format {
+        DocumentFormat::Epub => "EPUB",
+        DocumentFormat::Html => "HTML",
+        DocumentFormat::Xhtml => "XHTML",
+        DocumentFormat::Fb2 => "FictionBook 2",
+        DocumentFormat::Markdown => "Markdown",
+        DocumentFormat::Mobi => "Mobipocket",
+        DocumentFormat::Text => "Plain text",
+        DocumentFormat::Docx => "Word document",
+        DocumentFormat::Xlsx => "Excel workbook",
+        DocumentFormat::Pptx => "PowerPoint presentation",
+        DocumentFormat::Hwpx => "Hancom Office document",
+        DocumentFormat::Odt => "OpenDocument text",
+        DocumentFormat::Ods => "OpenDocument spreadsheet",
+        DocumentFormat::Odp => "OpenDocument presentation",
+        _ => "Document",
+    }
+}
+
+/// An entry without a title.
+const fn blank_item() -> OutlineItem {
+    OutlineItem {
+        title: String::new(),
+        target: None,
+        open: false,
+        bold: false,
+        italic: false,
+        color: None,
+        children: Vec::new(),
+    }
+}
+
+const fn position(page: usize, x: f32, y: f32) -> Destination {
+    Destination {
+        page,
+        view: DestinationView::Position {
+            x: Some(x),
+            y: Some(y),
+            zoom: None,
+        },
+    }
+}
+
+impl PagedDocument for Book {
+    fn format(&self) -> DocumentFormat {
+        self.shared.format
+    }
+
+    fn page_count(&self, cancel: &CancelToken) -> Result<usize, PageError> {
+        Ok(self.counts(0..self.chapter_count(), cancel)?.iter().sum())
+    }
+
+    fn page_size(&self, page: usize) -> Result<(f32, f32), PageError> {
+        let cancel = CancelToken::new();
+        let (chapter, own_page) = self.locate(page, &cancel)?;
+        self.chapter(chapter, &cancel)?
+            .and_then(|layout| layout.page_size(own_page))
+            .ok_or(PageError::NoSuchPage(page))
+    }
+
+    fn display_list(
+        &self,
+        page: usize,
+        options: &PageOptions,
+    ) -> Result<Arc<DisplayList>, PageError> {
+        if options.parts == PageParts::Annotations {
+            let (width, height) = self.page_size(page)?;
+            let bounds = Rect::new(0.0, 0.0, width, height);
+            return Ok(Arc::new(DisplayList::builder(bounds).finish()));
+        }
+        Ok(Arc::clone(&self.content(page, &options.cancel)?.list))
+    }
+
+    fn links(&self, page: usize) -> Result<Vec<Link>, PageError> {
+        let cancel = CancelToken::new();
+        let content = self.content(page, &cancel)?;
+        let (chapter, _) = self.locate(page, &cancel)?;
+        content
+            .links
+            .iter()
+            .map(|link| {
+                Ok(Link {
+                    areas: link.areas.clone(),
+                    target: self.target(&link.address, Some(chapter), &cancel)?,
+                    description: link.title.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn outline(&self) -> Vec<OutlineItem> {
+        if self.shared.toc.is_empty() {
+            self.headings()
+        } else {
+            self.toc_items(&self.shared.toc, 0)
+        }
+    }
+
+    fn page_label(&self, page: usize) -> Option<String> {
+        if self.shared.page_list.is_empty() {
+            return None;
+        }
+        let labels = self.labels.get_or_init(|| {
+            let cancel = CancelToken::new();
+            let mut labels: Vec<(usize, String)> = self
+                .shared
+                .page_list
+                .iter()
+                .filter_map(|(label, href)| match self.target(href, None, &cancel) {
+                    Ok(LinkTarget::Internal(place)) => Some((place.page, label.clone())),
+                    _ => None,
+                })
+                .collect();
+            labels.sort_by_key(|(page, _)| *page);
+            labels
+        });
+        let after = labels.partition_point(|(own, _)| *own <= page);
+        let (_, label) = labels.get(after.checked_sub(1)?)?;
+        Some(label.clone())
+    }
+
+    fn named_destination(&self, name: &str) -> Option<Destination> {
+        let cancel = CancelToken::new();
+        let (file, id) = uri::split_fragment(name);
+        let path = uri::resolve("", file).filter(|_| !file.is_empty());
+        if let Some(&chapter) = path.and_then(|path| self.shared.paths.get(&path)) {
+            return self.destination(chapter, id, &cancel).ok();
+        }
+        let id = id.unwrap_or(name);
+        let chapter = (0..self.chapter_count()).find(|&chapter| {
+            let document = self.shared.document(chapter);
+            document.is_some_and(|document| document.find_id(id).is_some())
+        })?;
+        self.destination(chapter, Some(id), &cancel).ok()
+    }
+
+    fn metadata(&self, key: MetadataKey) -> Option<String> {
+        let known = self.shared.metadata.iter().find(|(own, _)| *own == key);
+        if let Some((_, value)) = known {
+            return Some(value.clone());
+        }
+        if key == MetadataKey::Format {
+            return Some(format_name(self.shared.format).to_owned());
+        }
+        // One chapter of many says little about the whole book.
+        if self.chapter_count() != 1 {
+            return None;
+        }
+        let document = self.shared.document(0)?;
+        match key {
+            MetadataKey::Title => document.title(),
+            MetadataKey::Author => document.meta("author"),
+            MetadataKey::Subject => document.meta("description"),
+            MetadataKey::Keywords => document.meta("keywords"),
+            MetadataKey::Creator => document.meta("generator"),
+            MetadataKey::CreationDate => document
+                .meta("dcterms.created")
+                .or_else(|| document.meta("date")),
+            MetadataKey::ModificationDate => document.meta("dcterms.modified"),
+            MetadataKey::Language => document.language(),
+            _ => None,
+        }
+    }
+
+    fn with_layout(&self, layout: &Layout) -> Option<Arc<dyn PagedDocument>> {
+        let book = Self::with_shared(Arc::clone(&self.shared), layout.clone());
+        Some(Arc::new(book))
+    }
+
+    fn take_warnings(&self) -> Vec<String> {
+        self.shared.resources.diagnostics.take()
+    }
+}
+
+/// A place in a [`Book`] that does not depend on its layout.
+///
+/// It can be stored as text, and stays valid as long as the file does not change.
+///
+/// # Examples
+///
+/// ```
+/// use rupdf_reflow::html::Bookmark;
+///
+/// let bookmark: Bookmark = "2:140:57".parse()?;
+/// assert_eq!(bookmark.to_string(), "2:140:57");
+/// # Ok::<(), rupdf_reflow::html::ParseBookmarkError>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Bookmark {
+    chapter: usize,
+    node: u32,
+    /// Bytes of the text of the node that come before.
+    offset: usize,
+}
+
+impl fmt::Display for Bookmark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.chapter, self.node, self.offset)
+    }
+}
+
+impl FromStr for Bookmark {
+    type Err = ParseBookmarkError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut parts = text.split(':');
+        let mut next = || parts.next().ok_or(ParseBookmarkError);
+        let bookmark = Self {
+            chapter: next()?.parse().map_err(|_| ParseBookmarkError)?,
+            node: next()?.parse().map_err(|_| ParseBookmarkError)?,
+            offset: next()?.parse().map_err(|_| ParseBookmarkError)?,
+        };
+        match parts.next() {
+            Some(_) => Err(ParseBookmarkError),
+            None => Ok(bookmark),
+        }
+    }
+}
+
+/// The error for text that is not a [`Bookmark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParseBookmarkError;
+
+impl fmt::Display for ParseBookmarkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid bookmark")
+    }
+}
+
+impl Error for ParseBookmarkError {}
+
+#[cfg(test)]
+mod tests {
+    use rupdf_core::archive::MemoryArchive;
+    use rupdf_display::{Event, MetatextKind, StructureRole};
+
+    use super::super::testing::{book, options, page_text, text_of};
+    use super::*;
+
+    fn text(html: &str, width: f32, height: f32) -> Vec<(String, i32, i32)> {
+        page_text(&book(html, width, height), 0)
+    }
+
+    fn at(text: &str, x: i32, y: i32) -> (String, i32, i32) {
+        (text.to_owned(), x, y)
+    }
+
+    #[test]
+    fn lines_break_at_the_edge_of_the_page() {
+        // Ten letters fit into a line. The first baseline is 8 points below the margin.
+        let found = text("<div>aaaa bbbb cccc</div>", 70.0, 100.0);
+        assert_eq!(found, [at("aaaa bbbb", 10, 18), at("cccc", 10, 28)]);
+    }
+
+    #[test]
+    fn margins_collapse() {
+        let found = text("<p>a</p><div><p>b</p></div>", 70.0, 100.0);
+        assert_eq!(found, [at("a", 10, 28), at("b", 10, 48)]);
+    }
+
+    #[test]
+    fn text_flows_around_floats() {
+        let html = "<div style='float:left;width:20pt;height:10pt'></div>aaaa bbbb";
+        let found = text(html, 70.0, 100.0);
+        assert_eq!(found, [at("aaaa", 30, 18), at("bbbb", 10, 28)]);
+    }
+
+    #[test]
+    fn right_to_left_text_starts_at_the_right() {
+        let found = text("<div dir='rtl'>\u{5d0}\u{5d1}</div>", 70.0, 100.0);
+        assert_eq!(
+            found.first().map(|found| (found.1, found.2)),
+            Some((50, 18))
+        );
+    }
+
+    #[test]
+    fn cells_and_flexible_boxes_stand_beside_each_other() {
+        let table = "<table style='border-spacing:0'><tr>\
+            <td style='padding:0'>aa<td style='padding:0'>b</table>";
+        assert_eq!(
+            text(table, 220.0, 100.0),
+            [at("aa", 10, 18), at("b", 20, 18)]
+        );
+        let flex = "<div style='display:flex;gap:5pt'><div>aa</div><div>b</div></div>";
+        assert_eq!(
+            text(flex, 220.0, 100.0),
+            [at("aa", 10, 18), at("b", 25, 18)]
+        );
+    }
+
+    #[test]
+    fn words_are_hyphenated_and_the_hyphen_is_marked() {
+        let html = "<div lang='en' style='hyphens:auto'>hyphenation</div>";
+        let book = book(html, 60.0, 100.0);
+        assert_eq!(
+            page_text(&book, 0),
+            [at("hyphen", 10, 18), at("-", 40, 18), at("ation", 10, 28)]
+        );
+        let list = book
+            .display_list(0, &PageOptions::default())
+            .expect("the page exists");
+        assert!(list.events().any(|event| matches!(
+            event,
+            Event::BeginMetatext {
+                kind: MetatextKind::ActualText,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn no_line_of_a_paragraph_is_left_alone() {
+        // Eight lines fit on a page, but one of nine must not stand alone on the next.
+        let html = format!("<div>{}</div>", ["a"; 9].join("<br>"));
+        let book = book(&html, 70.0, 100.0);
+        assert_eq!(book.page_count(&CancelToken::new()).ok(), Some(2));
+        assert_eq!(page_text(&book, 0).len(), 7);
+        assert_eq!(page_text(&book, 1), [at("a", 10, 18), at("a", 10, 28)]);
+    }
+
+    #[test]
+    fn a_layout_without_height_gives_one_page() {
+        let html = "<div>a</div>".repeat(100);
+        let book = book(&html, 70.0, 0.0);
+        assert_eq!(book.page_count(&CancelToken::new()).ok(), Some(1));
+        assert_eq!(book.page_size(0).ok(), Some((70.0, 1020.0)));
+    }
+
+    #[test]
+    fn margin_boxes_count_pages() {
+        let html = "<style>@page { @bottom-left { content: counter(page) '/' counter(pages) } }\
+            </style><div>a</div><div style='break-before:page'>b</div>";
+        let found = page_text(&book(html, 220.0, 100.0), 1);
+        // The box is as high as the margin, with the text in its middle.
+        assert!(found.contains(&at("2/2", 10, 98)), "{found:?}");
+        assert!(found.contains(&at("b", 10, 18)), "{found:?}");
+    }
+
+    #[test]
+    fn links_lead_to_other_chapters() {
+        let mut archive = MemoryArchive::new();
+        archive.insert("style.css", Vec::from(*b"div { break-before: page }"));
+        let one = "<a href='two.html#x'>ab</a> <a href='https://example.org/'>web</a>";
+        let two = "<link rel=stylesheet href=style.css>a<div>b</div><div id=x>c</div>";
+        let book = Book::builder(DocumentFormat::Epub)
+            .chapter(HtmlSource::new(one, "one.html"))
+            .chapter(HtmlSource::new(two, "two.html"))
+            .resources(Arc::new(archive))
+            .build(&options(220.0, 100.0));
+        let links = book.links(0).expect("the page exists");
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Internal(position(3, 10.0, 10.0))
+        );
+        assert_eq!(
+            links[0].areas[0].bounds(),
+            Rect::new(10.0, 10.0, 20.0, 20.0)
+        );
+        assert_eq!(
+            links[1].target,
+            LinkTarget::Uri("https://example.org/".to_owned())
+        );
+        assert_eq!(book.named_destination("x").map(|place| place.page), Some(3));
+        assert!(matches!(book.page_size(4), Err(PageError::NoSuchPage(4))));
+    }
+
+    #[test]
+    fn bookmarks_survive_a_new_layout() {
+        let html = (0..40)
+            .map(|index| format!("<div>word{index}</div>"))
+            .collect::<String>();
+        let small = book(&html, 70.0, 100.0);
+        let bookmark = small.bookmark(3).expect("the page exists");
+        let bookmark: Bookmark = bookmark.to_string().parse().expect("it was just written");
+        let large = book(&html, 70.0, 220.0);
+        let page = large.find_bookmark(&bookmark).expect("the chapter exists");
+        let first = &page_text(&small, 3)[0].0;
+        assert_eq!(page, 1);
+        assert!(
+            page_text(&large, page)
+                .iter()
+                .any(|found| found.0 == *first)
+        );
+        assert!("1:2".parse::<Bookmark>().is_err());
+    }
+
+    #[test]
+    fn headings_make_an_outline() {
+        let book = book("<h1>A</h1><h2>B</h2><h2>C</h2><h1>D</h1>", 220.0, 400.0);
+        let outline = book.outline();
+        let titles: Vec<&str> = outline.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(titles, ["A", "D"]);
+        assert_eq!(outline[0].children.len(), 2);
+    }
+
+    #[test]
+    fn a_chapter_that_cannot_be_read_is_empty() {
+        let book = Book::builder(DocumentFormat::Epub)
+            .chapter(Chapter::deferred("one.html", || {
+                Err(crate::ReflowError::Corrupt("test"))
+            }))
+            .build(&options(70.0, 100.0));
+        assert_eq!(book.page_count(&CancelToken::new()).ok(), Some(1));
+        assert_eq!(book.take_warnings().len(), 1);
+    }
+
+    #[test]
+    fn grid_tracks_place_items_in_columns() {
+        let grid = "<div style='display:grid;grid-template-columns:30pt 40pt;column-gap:5pt'>\
+            <div>aa</div><div>b</div></div>";
+        assert_eq!(
+            text(grid, 220.0, 100.0),
+            [at("aa", 10, 18), at("b", 45, 18)]
+        );
+    }
+
+    #[test]
+    fn with_layout_changes_user_and_document_css() {
+        let html = "<style>div { margin-left: 30pt }</style><div>a</div>";
+        let first = book(html, 220.0, 100.0);
+        assert_eq!(page_text(&first, 0), [at("a", 40, 18)]);
+        let next = Layout {
+            width: 220.0,
+            height: 100.0,
+            font_size: 10.0,
+            user_css: "@page { margin: 10pt }".to_owned(),
+            document_css: false,
+        };
+        let second = first.with_layout(&next).expect("reflowable");
+        let list = second
+            .display_list(0, &PageOptions::default())
+            .expect("the page exists");
+        assert_eq!(text_of(&list), [at("a", 10, 18)]);
+    }
+
+    #[test]
+    fn structure_roles_and_page_labels_are_reported() {
+        let book = Book::builder(DocumentFormat::Epub)
+            .chapter(HtmlSource::new("<h1>Title</h1><p>Body</p>", "ch1.html"))
+            .chapter(HtmlSource::new("<p>Next</p>", "ch2.html"))
+            .page_list(vec![
+                ("i".to_owned(), "ch1.html".to_owned()),
+                ("ii".to_owned(), "ch2.html".to_owned()),
+            ])
+            .build(&options(220.0, 100.0));
+        assert_eq!(book.page_label(0).as_deref(), Some("i"));
+        assert_eq!(book.page_label(1).as_deref(), Some("ii"));
+        let list = book
+            .display_list(0, &PageOptions::default())
+            .expect("the page exists");
+        let roles: Vec<StructureRole> = list
+            .events()
+            .filter_map(|event| match event {
+                Event::BeginStructure { role, .. } => *role,
+                _ => None,
+            })
+            .collect();
+        assert!(roles.contains(&StructureRole::H1));
+        assert!(roles.contains(&StructureRole::Paragraph));
+    }
+}
