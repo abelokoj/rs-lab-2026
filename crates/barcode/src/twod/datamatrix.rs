@@ -37,6 +37,17 @@ impl DmSize {
     const fn is_rectangular(self) -> bool {
         self.rows != self.cols
     }
+
+    /// Returns the number of data codewords assigned to interleaved Reed-Solomon block `block_idx`
+    /// per ISO/IEC 16022 Clause 5.6.3 (for `144x144`, blocks `0..8` hold `156` data codewords and
+    /// blocks `8..10` hold `155` data codewords; all other sizes divide evenly).
+    const fn block_data_len(self, block_idx: usize) -> usize {
+        if self.rows == 144 && self.cols == 144 {
+            if block_idx < 8 { 156 } else { 155 }
+        } else {
+            self.data_cw / self.blocks
+        }
+    }
 }
 
 /// All 24 square + 6 rectangular ISO/IEC 16022 ECC 200 symbol sizes.
@@ -1006,12 +1017,12 @@ pub(crate) fn encode(
     all_cw[..size.data_cw].copy_from_slice(&data_cw);
 
     for b in 0..blocks {
-        // Note: 144×144 has 8 blocks of 156 data cw and 2 blocks of 155 data cw.
-        let mut blk_data = Vec::new();
-        let mut idx = b;
-        while idx < size.data_cw {
-            blk_data.push(data_cw[idx]);
-            idx += blocks;
+        // ISO/IEC 16022 Clause 5.6.3: for 144x144 (10 blocks), bytes 0..155 are interleaved across
+        // all 10 blocks and byte 155 is placed into blocks 0..8 only (8*156 + 2*155 = 1,558).
+        let expected_len = size.block_data_len(b);
+        let mut blk_data = Vec::with_capacity(expected_len);
+        for i in 0..expected_len {
+            blk_data.push(data_cw[i * blocks + b]);
         }
         let ec = gf256_encode(&field, &blk_data, ec_per_block);
         for (j, &e) in ec.iter().enumerate() {
@@ -1190,22 +1201,18 @@ fn deinterleave_and_rs_decode(
     let mut errors_corrected = 0_usize;
 
     for b in 0..blocks {
-        let mut blk = Vec::with_capacity(size.data_cw / blocks + 1 + ec_per_block);
-        let mut idx = b;
-        while idx < size.data_cw {
-            blk.push(all_cw[idx]);
-            idx += blocks;
+        let dlen = size.block_data_len(b);
+        let mut blk = Vec::with_capacity(dlen + ec_per_block);
+        for i in 0..dlen {
+            blk.push(all_cw[i * blocks + b]);
         }
-        let dlen = blk.len();
         let ec_slot = (b + ec_block_shift) % blocks;
         for j in 0..ec_per_block {
             blk.push(all_cw[size.data_cw + j * blocks + ec_slot]);
         }
         errors_corrected += gf256_decode(field, &mut blk, ec_per_block).ok()?;
-        let mut dst = b;
-        for &byte in &blk[..dlen] {
-            corrected_data[dst] = byte;
-            dst += blocks;
+        for (i, &byte) in blk[..dlen].iter().enumerate() {
+            corrected_data[i * blocks + b] = byte;
         }
     }
     Some((corrected_data, errors_corrected))
@@ -1700,9 +1707,16 @@ mod tests {
         .expect("decode GS1 DM");
         assert_eq!(gs1_dec[0].text, "01095011015300031726123110LOT9\x1D21SN7");
 
-        // BAR-17: 144x144 Data Matrix decodes BOTH ISO/IEC 16022 and historical +2 EC block shift.
+        // BAR-17: 144x144 Data Matrix decodes BOTH ISO/IEC 16022 and historical +2 EC block shift,
+        // and full 144x144 (>1304 codeword) payload round-trips with 8x156 + 2x155 interleaving.
         let sz144 = DM_SIZES[23];
         assert_eq!((sz144.rows, sz144.cols), (144, 144));
+        for b in 0..8 {
+            assert_eq!(sz144.block_data_len(b), 156);
+        }
+        for b in 8..10 {
+            assert_eq!(sz144.block_data_len(b), 155);
+        }
         let payload_cw = encode_ascii(b"DM-144X144-DUAL-INTERLEAVE", None, false);
         for shift in [0_usize, 2_usize] {
             let g144 = grid_from_data_codewords(sz144, payload_cw.clone(), shift);
@@ -1710,6 +1724,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("144x144 failed for shift={shift}"));
             assert_eq!(dec.text, "DM-144X144-DUAL-INTERLEAVE");
         }
+        let large_144: String = (0..1420).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let sym144 = crate::encode(
+            BarcodeFormat::DataMatrix,
+            &large_144,
+            &EncodeOptions::default(),
+        )
+        .expect("encode 144x144 DataMatrix");
+        assert_eq!(sym144.version(), Some("144x144"));
+        let pm144 = sym144.to_pixmap(3).expect("144x144 pixmap");
+        let dec144 = decode_pixmap(
+            &pm144,
+            &DecodeOptions {
+                formats: vec![BarcodeFormat::DataMatrix],
+                ..Default::default()
+            },
+        )
+        .expect("decode 144x144 DataMatrix");
+        assert_eq!(dec144.len(), 1);
+        assert_eq!(dec144[0].text, large_144);
 
         // BAR-15: Skewed (23 degree) Data Matrix decodes in RotationMode::Auto.
         let skew_sym = crate::encode(

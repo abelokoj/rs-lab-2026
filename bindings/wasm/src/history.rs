@@ -61,6 +61,20 @@ impl PdfSnapshotHistory {
         self.position + 1 < self.steps.len()
     }
 
+    /// Returns the name of the operation that [`Self::undo`] would undo.
+    #[must_use]
+    pub fn undo_name(&self) -> Option<&str> {
+        (self.position > 0).then(|| self.steps[self.position].0.as_str())
+    }
+
+    /// Returns the name of the operation that [`Self::redo`] would redo.
+    #[must_use]
+    pub fn redo_name(&self) -> Option<&str> {
+        self.steps
+            .get(self.position + 1)
+            .map(|(name, _)| name.as_str())
+    }
+
     /// Steps back one edit and returns the restored snapshot.
     pub fn undo(&mut self) -> Option<&PdfFile> {
         self.position = self.position.checked_sub(1)?;

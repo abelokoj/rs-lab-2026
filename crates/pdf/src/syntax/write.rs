@@ -12,7 +12,7 @@ use rupdf_codec::crypto::sha256;
 use rupdf_codec::{encode_ascii85, encode_brotli, encode_flate};
 
 use super::crypt::{EncryptionSettings, Entropy, Security, signature_contents};
-use super::edit::Edit;
+use super::edit::{Edit, warn_restricted_modification};
 use super::error::SyntaxError;
 use super::file::{File, check_cancel};
 use super::filters::{StreamFilter, stream_filters, with_filters};
@@ -186,6 +186,15 @@ pub fn write(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError
         return Err(SyntaxError::InvalidOption(
             "the file has not arrived completely",
         ));
+    }
+    if !file.permissions().can_modify()
+        && (file.is_changed()
+            || !matches!(options.encryption, EncryptionChange::Keep)
+            || options.garbage > Garbage::None
+            || options.streams != StreamMode::Keep
+            || options.linearize)
+    {
+        warn_restricted_modification(file);
     }
     let snapshot;
     let options = if options.mode == WriteMode::Snapshot {

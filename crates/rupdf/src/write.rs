@@ -218,6 +218,19 @@ pub fn convert_document(
     if options.svg_glyphs.is_none() {
         options.svg_glyphs = Some(Arc::clone(document.svg_glyphs()));
     }
+    if let Some(selected) = pages
+        && options.page_map.is_none()
+    {
+        let mut map = vec![usize::MAX; total];
+        for (out_idx, &src_idx) in selected.iter().enumerate() {
+            if let Some(slot) = map.get_mut(src_idx)
+                && *slot == usize::MAX
+            {
+                *slot = out_idx;
+            }
+        }
+        options.page_map = Some(map.into());
+    }
     let mut writer = create_writer(format, options, sink)?;
     writer.set_info(&document_info_from(document));
 

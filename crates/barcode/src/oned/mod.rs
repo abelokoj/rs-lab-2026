@@ -5,6 +5,7 @@ pub(crate) mod code128;
 pub(crate) mod code39;
 pub(crate) mod code93;
 pub(crate) mod databar;
+pub(crate) mod dx_film_edge;
 pub(crate) mod ean_upc;
 pub(crate) mod itf;
 
@@ -42,7 +43,7 @@ pub(crate) struct RowDecode {
     pub(crate) addon: Option<String>,
 }
 
-/// Dispatches 1D linear encoding for all 12 linear symbologies.
+/// Dispatches 1D linear encoding for all 13 linear symbologies.
 pub(crate) fn encode_linear(
     format: BarcodeFormat,
     payload: &[u8],
@@ -64,6 +65,7 @@ pub(crate) fn encode_linear(
         BarcodeFormat::DataBar => databar::encode_databar(text, options),
         BarcodeFormat::DataBarLimited => databar::encode_databar_limited(text, options),
         BarcodeFormat::DataBarExpanded => databar::encode_databar_expanded(text, options),
+        BarcodeFormat::DxFilmEdge => dx_film_edge::encode(text, options),
         _ => Err(BarcodeError::InvalidOptions(format!(
             "{} is not a 1D linear symbology",
             format.canonical_name()
@@ -196,18 +198,6 @@ pub(crate) fn decode_matrix_1d(
     matrix: &BitMatrix,
     options: &DecodeOptions,
 ) -> Result<Vec<DecodedBarcode>, BarcodeError> {
-    if !options.formats.is_empty() {
-        for &fmt in &options.formats {
-            if matches!(
-                fmt,
-                BarcodeFormat::DataBar
-                    | BarcodeFormat::DataBarLimited
-                    | BarcodeFormat::DataBarExpanded
-            ) {
-                return databar::decode_gated(fmt);
-            }
-        }
-    }
     let any_1d = BarcodeFormat::SUPPORTED
         .iter()
         .any(|&f| f.is_linear() && options.allows(f));
@@ -216,6 +206,14 @@ pub(crate) fn decode_matrix_1d(
     }
 
     let mut results = Vec::new();
+    if options.allows(BarcodeFormat::DxFilmEdge) {
+        for item in dx_film_edge::detect_and_decode(matrix, options)? {
+            if results.len() >= options.max_results {
+                return Ok(results);
+            }
+            results.push(item);
+        }
+    }
 
     let step: u32 = match options.effort {
         ScanEffort::Fast => (matrix.height / 15).max(1),
@@ -319,6 +317,24 @@ pub(crate) fn decode_matrix_1d(
         }
     }
 
+    // Multi-row stacked GS1 DataBar variants when single-row scan did not already hit.
+    if results.len() < options.max_results
+        && options.allows(BarcodeFormat::DataBar)
+        && !results.iter().any(|r| r.format == BarcodeFormat::DataBar)
+        && let Some(hit) = databar::decode_stacked_databar(matrix, options)?
+    {
+        results.push(hit);
+    }
+    if results.len() < options.max_results
+        && options.allows(BarcodeFormat::DataBarExpanded)
+        && !results
+            .iter()
+            .any(|r| r.format == BarcodeFormat::DataBarExpanded)
+        && let Some(hit) = databar::decode_stacked_expanded(matrix, options)?
+    {
+        results.push(hit);
+    }
+
     Ok(results)
 }
 
@@ -361,6 +377,21 @@ fn decode_scanline(runs: &[Run], width: u32, options: &DecodeOptions) -> Vec<Row
         }
         if options.allows(BarcodeFormat::UpcE)
             && let Some(hit) = ean_upc::decode_upce_row(slice)
+        {
+            out.push(fix_coords(hit));
+        }
+        if options.allows(BarcodeFormat::DataBar)
+            && let Some(hit) = databar::decode_databar_row(slice)
+        {
+            out.push(fix_coords(hit));
+        }
+        if options.allows(BarcodeFormat::DataBarLimited)
+            && let Some(hit) = databar::decode_databar_limited_row(slice)
+        {
+            out.push(fix_coords(hit));
+        }
+        if options.allows(BarcodeFormat::DataBarExpanded)
+            && let Some(hit) = databar::decode_databar_expanded_row(slice)
         {
             out.push(fix_coords(hit));
         }

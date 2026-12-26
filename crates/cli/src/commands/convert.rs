@@ -166,6 +166,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 WriterOptions::from(Options::parse(&joined)?)
             };
             writer_opts.limits = doc.limits();
+            let writer_diagnostics = writer_opts.diagnostics.clone();
 
             let (sink, mem_buf) = match output_path {
                 Some(p) if is_null_output(p) => (Sink::stream(std::io::sink()), None),
@@ -176,6 +177,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 Some(path) => (Sink::path(PathBuf::from(path)), None),
             };
             convert_document(&doc, fmt, writer_opts, sink, Some(&selected))?;
+            for warning in writer_diagnostics.take() {
+                writeln!(io.stderr, "warning: {warning}")?;
+            }
             if let Some(buf) = mem_buf
                 && !json_mode
             {

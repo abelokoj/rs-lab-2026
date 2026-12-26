@@ -36,7 +36,7 @@ use crate::panels::{
     ThumbnailPanel, page_rect_to_pdf_rect, pdf_rect_to_page_rect, with_disabled_script_engine,
 };
 use crate::tiles::{
-    AsyncTileWorker, PreviewKey, RenderOutput, ThumbnailKey, TileCache,
+    AsyncTileWorker, PreviewKey, RenderOutput, ThumbnailKey, TileCache, build_page_display_list,
     render_page_transition_frame, render_visible_tiles_sync, visible_tile_specs,
 };
 use crate::transitions::TransitionState;
@@ -432,11 +432,8 @@ impl DocumentTab {
         self.cached_links.clear();
         self.outline.load(self.document.outline());
         self.layers.load_from_document(&self.document);
-        let new_warnings = self.document.take_warnings();
-        if !new_warnings.is_empty() {
-            self.warnings.extend(new_warnings);
-            self.warnings_dismissed = false;
-        }
+        let _ = self.sync_layer_audience_at(self.viewport.scale());
+        self.drain_document_warnings();
         if !self.color.settings.icc_warnings.is_empty() {
             for warn in &self.color.settings.icc_warnings {
                 if !self.warnings.contains(warn) {
@@ -537,6 +534,37 @@ impl DocumentTab {
         self.layers.layer_state()
     }
 
+    /// Synchronizes optional-content `/Usage` zoom and reader locale with the tab's target zoom,
+    /// invalidating cached tiles and extracted text when any layer changes effective visibility.
+    pub fn sync_layer_audience(&mut self) -> bool {
+        let zoom = self.viewport.target_dpi() / DEFAULT_DPI;
+        self.sync_layer_audience_at(zoom)
+    }
+
+    /// Synchronizes optional-content `/Usage` zoom at an explicit magnification `zoom`
+    /// (`1.0` = `100%`), invalidating cached tiles and extracted text when visibility changes.
+    pub fn sync_layer_audience_at(&mut self, zoom: f32) -> bool {
+        let changed = self.layers.set_zoom(self.document.pdf_file(), zoom);
+        if changed {
+            self.cache.bump_generation();
+            self.cached_text.clear();
+            self.cached_links.clear();
+        }
+        changed
+    }
+
+    fn drain_document_warnings(&mut self) {
+        let new_warnings = self.document.take_warnings();
+        if !new_warnings.is_empty() {
+            for warn in new_warnings {
+                if !self.warnings.contains(&warn) {
+                    self.warnings.push(warn);
+                }
+            }
+            self.warnings_dismissed = false;
+        }
+    }
+
     /// Returns a formatted label for the current page (custom PDF `/PageLabels` or 1-based index).
     #[must_use]
     pub fn current_page_label(&self) -> String {
@@ -634,6 +662,7 @@ impl DocumentTab {
         let path_ref = path.as_ref();
         self.document
             .save_pdf_to_path(path_ref, &WriteOptions::default())?;
+        self.drain_document_warnings();
         if let Some(history) = &mut self.history {
             history.mark_saved();
         }
@@ -737,6 +766,8 @@ impl DocumentTab {
             .set_page_sizes(collect_page_sizes(&self.document));
         self.cached_text.clear();
         self.cached_links.clear();
+        let _ = self.sync_layer_audience_at(self.viewport.scale());
+        self.drain_document_warnings();
         self.js_console.sync_file(new_file);
         let page = self.viewport.current_page();
         self.annotations.refresh(new_file, page);
@@ -756,11 +787,21 @@ impl DocumentTab {
         if let Some(cached) = self.cached_text.get(&page_index) {
             return Ok(Arc::clone(cached));
         }
-        let text = Arc::new(
-            self.document
-                .page(page_index)?
-                .text(&StextOptions::semantic())?,
-        );
+        let text = if self.document.as_pdf().is_some() && self.active_layers().is_some() {
+            let cancel = CancelToken::new();
+            let (list, _) =
+                build_page_display_list(&self.document, page_index, self.active_layers(), &cancel)?;
+            Arc::new(
+                TextPage::from_display_list(&list, &StextOptions::semantic(), &cancel)
+                    .map_err(|err| ViewerError::from(rupdf::Error::from(err)))?,
+            )
+        } else {
+            Arc::new(
+                self.document
+                    .page(page_index)?
+                    .text(&StextOptions::semantic())?,
+            )
+        };
         self.cached_text.insert(page_index, Arc::clone(&text));
         Ok(text)
     }
@@ -894,6 +935,7 @@ impl DocumentTab {
         self.viewport.set_view_mode(ViewMode::Single);
         self.viewport.set_fit_mode(FitMode::FitPage);
         self.viewport.settle_animation();
+        let _ = self.sync_layer_audience_at(self.viewport.scale());
     }
 
     /// Exits presentation mode, restoring the previous view mode and cancelling transitions.
@@ -904,6 +946,7 @@ impl DocumentTab {
         self.presentation_mode = false;
         self.transitions.reset();
         self.viewport.set_view_mode(self.prev_view_mode);
+        let _ = self.sync_layer_audience_at(self.viewport.scale());
     }
 
     /// Starts a PDF page transition animation from `from_page` to `to_page` when in presentation
@@ -1251,6 +1294,7 @@ impl ViewerApp {
         let (cw, ch) = self.canvas_size();
         for tab in &mut self.tabs {
             tab.viewport.resize(cw, ch);
+            let _ = tab.sync_layer_audience_at(tab.viewport.scale());
         }
     }
 
@@ -1837,6 +1881,7 @@ impl ViewerApp {
         let Some(tab) = self.active_tab_mut() else {
             return Ok(0);
         };
+        let _ = tab.sync_layer_audience_at(tab.viewport.scale());
         let layers = tab.layers.layer_state().cloned();
         render_visible_tiles_sync(
             &tab.document,
@@ -2081,6 +2126,7 @@ impl ViewerApp {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             let prev_page = tab.viewport.current_page();
             if tab.viewport.step_animation(dt_secs) {
+                let _ = tab.sync_layer_audience_at(tab.viewport.scale());
                 needs_redraw = true;
                 should_reschedule = true;
                 if tab.viewport.current_page() != prev_page {
@@ -2796,6 +2842,7 @@ impl ViewerApp {
                     let cur = tab.viewport.bookmark_pos();
                     if let Some(prev) = tab.viewport.history.go_back(cur) {
                         tab.viewport.restore_bookmark(prev);
+                        let _ = tab.sync_layer_audience_at(tab.viewport.scale());
                         tab.on_page_changed(&cancel);
                         let page1 = tab.viewport.current_page() + 1;
                         self.announce(format!("History back: page {page1}"));
@@ -2810,6 +2857,7 @@ impl ViewerApp {
                     let cur = tab.viewport.bookmark_pos();
                     if let Some(next) = tab.viewport.history.go_forward(cur) {
                         tab.viewport.restore_bookmark(next);
+                        let _ = tab.sync_layer_audience_at(tab.viewport.scale());
                         tab.on_page_changed(&cancel);
                         let page1 = tab.viewport.current_page() + 1;
                         self.announce(format!("History forward: page {page1}"));
@@ -2834,6 +2882,7 @@ impl ViewerApp {
                     let cur = tab.viewport.bookmark_pos();
                     tab.viewport.history.push(cur);
                     tab.viewport.restore_bookmark(target);
+                    let _ = tab.sync_layer_audience_at(tab.viewport.scale());
                     tab.on_page_changed(&cancel);
                     let page1 = tab.viewport.current_page() + 1;
                     self.announce(format!("Jumped to bookmark {slot} (page {page1})"));
@@ -2847,6 +2896,7 @@ impl ViewerApp {
             Action::ZoomIn => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.viewport.zoom_in();
+                    let _ = tab.sync_layer_audience();
                     let dpi = tab.viewport.target_dpi();
                     self.announce(format!("Zoom: {dpi:.0} DPI"));
                     self.schedule_visible_tiles();
@@ -2855,6 +2905,7 @@ impl ViewerApp {
             Action::ZoomOut => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.viewport.zoom_out();
+                    let _ = tab.sync_layer_audience();
                     let dpi = tab.viewport.target_dpi();
                     self.announce(format!("Zoom: {dpi:.0} DPI"));
                     self.schedule_visible_tiles();
@@ -2864,6 +2915,7 @@ impl ViewerApp {
                 if let Some(tab) = self.active_tab_mut() {
                     let target = prefix.map(|n| n as f32);
                     tab.viewport.set_zoom_dpi(target);
+                    let _ = tab.sync_layer_audience();
                     let dpi = tab.viewport.target_dpi();
                     self.announce(format!("Zoom: {dpi:.0} DPI"));
                     self.schedule_visible_tiles();
@@ -2890,6 +2942,7 @@ impl ViewerApp {
             Action::FitWidth => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.viewport.set_fit_mode(FitMode::FitWidth);
+                    let _ = tab.sync_layer_audience_at(tab.viewport.scale());
                     self.announce("Fit page width");
                     self.schedule_visible_tiles();
                 }
@@ -2897,6 +2950,7 @@ impl ViewerApp {
             Action::FitHeight => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.viewport.set_fit_mode(FitMode::FitHeight);
+                    let _ = tab.sync_layer_audience_at(tab.viewport.scale());
                     self.announce("Fit page height");
                     self.schedule_visible_tiles();
                 }
@@ -2904,6 +2958,7 @@ impl ViewerApp {
             Action::FitPage => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.viewport.set_fit_mode(FitMode::FitPage);
+                    let _ = tab.sync_layer_audience_at(tab.viewport.scale());
                     self.announce("Fit whole page");
                     self.schedule_visible_tiles();
                 }
@@ -3489,6 +3544,7 @@ impl ViewerApp {
                     if ctrl {
                         let factor = if dy >= 0.0 { 1.12 } else { 1.0 / 1.12 };
                         tab.viewport.zoom_by_at(factor, vp_pt);
+                        let _ = tab.sync_layer_audience();
                     } else if shift {
                         tab.viewport.scroll_by(-dy * 48.0 - dx * 48.0, 0.0);
                     } else {
@@ -3503,6 +3559,7 @@ impl ViewerApp {
                 if let Some(tab) = self.active_tab_mut() {
                     let factor = (1.0 + delta).clamp(0.5, 2.0);
                     tab.viewport.zoom_by_at(factor, vp_pt);
+                    let _ = tab.sync_layer_audience();
                     self.schedule_visible_tiles();
                 }
                 cmds.push(PlatformCommand::RequestRedraw);
@@ -3692,6 +3749,7 @@ impl ViewerApp {
         let navigated_page = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             let before = tab.viewport.current_page();
             tab.viewport.goto_destination(dest);
+            let _ = tab.sync_layer_audience_at(tab.viewport.scale());
             let after = tab.viewport.current_page();
             if after != before {
                 tab.maybe_start_transition(before, after, &cancel);
@@ -5287,5 +5345,84 @@ mod tests {
         .expect("status field")
         .value();
         assert_eq!(val_after, FieldValue::Text("clicked".to_owned()));
+    }
+
+    #[test]
+    fn wrt_08_tab_zoom_updates_ocg_usage_zoom_visibility_and_bumps_cache_generation() {
+        use rupdf_pdf::content::LayerVisibility;
+        use rupdf_pdf::syntax::Stream;
+
+        let mut edit = Edit::new(&PdfFile::empty());
+        let mut ocg = Dict::new();
+        ocg.set("Type", Object::name("OCG"));
+        ocg.set(
+            "Name",
+            Object::String(rupdf_pdf::syntax::PdfString::from_text("DetailZoom")),
+        );
+        let mut zoom_usage = Dict::new();
+        zoom_usage.set("min", 2);
+        zoom_usage.set("max", 4);
+        let mut usage = Dict::new();
+        usage.set("Zoom", zoom_usage);
+        ocg.set("Usage", usage);
+        let ocg_id = edit.add(ocg);
+
+        let mut d_cfg = Dict::new();
+        d_cfg.set("BaseState", Object::name("ON"));
+        d_cfg.set("Order", vec![Object::Reference(ocg_id)]);
+        let mut oc_props = Dict::new();
+        oc_props.set("OCGs", vec![Object::Reference(ocg_id)]);
+        oc_props.set("D", d_cfg);
+        edit.update_root(|root| {
+            root.set("OCProperties", oc_props);
+        });
+
+        let mut props = Dict::new();
+        props.set("L1", ocg_id);
+        let mut res = Dict::new();
+        res.set("Properties", props);
+        let content = edit.add(Stream::new(
+            Dict::new(),
+            b"/OC /L1 BDC 10 10 50 50 re f EMC".as_slice(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Resources", res);
+        page.set("Contents", content);
+        edit.insert_page(0, page).expect("insert page");
+
+        let pdf_bytes = Arc::<[u8]>::from(
+            rupdf_pdf::syntax::write::write(&edit.commit(), &WriteOptions::default())
+                .expect("write ocg zoom pdf"),
+        );
+
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.resize(800, 600);
+        app.open_bytes("ocg_zoom.pdf", pdf_bytes, None)
+            .expect("open ocg zoom pdf");
+
+        // Initial zoom is 72 DPI (1.0x), below `/Zoom /min 2` -> DetailZoom row is Hidden.
+        let gen_before = app.active_tab().expect("tab").cache.generation();
+        assert_eq!(
+            app.active_tab().expect("tab").layers.rows()[0].visibility,
+            Some(LayerVisibility::Hidden)
+        );
+
+        // Zoom to 180 DPI (2.5x, inside `[2, 4)`) -> DetailZoom becomes Shown and cache generation bumps.
+        app.handle_action(Action::ZoomToPrefixOrReset, Some(180));
+        let tab = app.active_tab().expect("tab");
+        assert_eq!(
+            tab.layers.rows()[0].visibility,
+            Some(LayerVisibility::Shown)
+        );
+        assert!(tab.cache.generation() > gen_before);
     }
 }

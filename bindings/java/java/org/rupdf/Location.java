@@ -19,6 +19,14 @@ public class Location {
         this.page = page;
     }
 
+    public int getChapter() {
+        return chapter;
+    }
+
+    public int getPage() {
+        return page;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;

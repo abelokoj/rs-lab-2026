@@ -14,7 +14,7 @@ use rupdf_stext::{
     TextPage, TextRole,
 };
 
-use crate::pages::{Context, DocumentInfo};
+use crate::pages::{Context, DocumentInfo, remap_page};
 use crate::params::take_choice;
 use crate::picture;
 use crate::{OutputError, ZipMethod, ZipWriter};
@@ -170,7 +170,12 @@ pub(super) fn running_chars(page: &TextPage, lines: &[Line]) -> Vec<TextChar> {
 }
 
 /// Groups characters into styled runs with matched hyperlinks.
-pub(super) fn build_runs(page: &TextPage, chars: &[TextChar], links: &[Link]) -> Vec<Run> {
+pub(super) fn build_runs(
+    page: &TextPage,
+    chars: &[TextChar],
+    links: &[Link],
+    page_map: Option<&[usize]>,
+) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     for ch in chars {
         let font = clean_font_name(page.font(ch.font));
@@ -178,7 +183,7 @@ pub(super) fn build_runs(page: &TextPage, chars: &[TextChar], links: &[Link]) ->
         let size_tenths = (size_pt * 10.0).round() as i32;
         let style = relevant_style(ch.style);
         let rtl = ch.bidi_level % 2 == 1 || is_rtl_char(ch.c);
-        let link = find_link(ch, links);
+        let link = find_link(ch, links, page_map);
 
         let same_as_last = runs.last().is_some_and(|prev| {
             prev.font == font
@@ -224,7 +229,7 @@ fn relevant_style(style: Style) -> Style {
     out
 }
 
-fn find_link(ch: &TextChar, links: &[Link]) -> Option<ResolvedLink> {
+fn find_link(ch: &TextChar, links: &[Link], page_map: Option<&[usize]>) -> Option<ResolvedLink> {
     if links.is_empty() {
         return None;
     }
@@ -238,16 +243,18 @@ fn find_link(ch: &TextChar, links: &[Link]) -> Option<ResolvedLink> {
     );
     for link in links {
         if link.areas.iter().any(|quad| quad.contains(center)) {
-            return resolve_link(&link.target);
+            return resolve_link(&link.target, page_map);
         }
     }
     None
 }
 
-fn resolve_link(target: &LinkTarget) -> Option<ResolvedLink> {
+fn resolve_link(target: &LinkTarget, page_map: Option<&[usize]>) -> Option<ResolvedLink> {
     match target {
         LinkTarget::Uri(uri) if !uri.is_empty() => Some(ResolvedLink::External(uri.clone())),
-        LinkTarget::Internal(dest) => Some(ResolvedLink::InternalPage(dest.page + 1)),
+        LinkTarget::Internal(dest) => {
+            remap_page(page_map, dest.page).map(|out_page| ResolvedLink::InternalPage(out_page + 1))
+        }
         _ => None,
     }
 }
@@ -515,9 +522,12 @@ pub(super) fn parse_cell_value(raw: &str, detect_numbers: bool) -> CellValue {
 
 fn parse_numeric(text: &str) -> Option<(f64, NumberFormat)> {
     let mut s = text;
+    let mut has_parens = false;
     let mut negative = false;
-    // Accounting parentheses, e.g. `(1,234.56)` or `($500)`.
+    // Accounting parentheses, e.g. `(1,234.56)` or `($500)`. Plain parenthesized integers like
+    // `(1)` without a currency symbol or decimal point are footnote/list references, not negatives.
     if let Some(inner) = s.strip_prefix('(').and_then(|v| v.strip_suffix(')')) {
+        has_parens = true;
         negative = true;
         s = inner.trim();
     }
@@ -549,6 +559,10 @@ fn parse_numeric(text: &str) -> Option<(f64, NumberFormat)> {
     {
         format = NumberFormat::Currency(Some(code));
         s = rest.trim_end();
+    }
+
+    if has_parens && !matches!(format, NumberFormat::Currency(_)) && !s.contains('.') {
+        return None;
     }
 
     let clean = strip_thousands(s)?;
@@ -938,6 +952,23 @@ mod tests {
         assert_eq!(
             parse_cell_value("42", false),
             CellValue::Text("42".to_owned())
+        );
+        // Plain parenthesized integers stay text unless currency or decimal point is present.
+        assert_eq!(
+            parse_cell_value("(1)", true),
+            CellValue::Text("(1)".to_owned())
+        );
+        assert_eq!(
+            parse_cell_value("(1,234)", true),
+            CellValue::Text("(1,234)".to_owned())
+        );
+        assert_eq!(
+            parse_cell_value("($500)", true),
+            CellValue::Number(-500.0, NumberFormat::Currency(Some("USD")))
+        );
+        assert_eq!(
+            parse_cell_value("(12.50)", true),
+            CellValue::Number(-12.5, NumberFormat::Plain)
         );
     }
 }

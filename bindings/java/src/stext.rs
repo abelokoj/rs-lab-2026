@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use jni::EnvUnowned;
-use jni::objects::{JClass, JString};
+use jni::objects::{JClass, JFloatArray, JIntArray, JString};
 use jni::sys::{jfloat, jint, jlong};
 use rupdf_core::{CancelToken, Point};
 use rupdf_stext::{
@@ -14,8 +14,8 @@ use rupdf_stext::{
 use serde::Serialize;
 
 use crate::convert::{
-    new_jstring, quad_to_array, read_opt_string, read_string, rect_from_coords, rect_to_array,
-    to_json_jstring,
+    new_float_array, new_int_array, new_jstring, quad_to_array, read_opt_string, read_string,
+    rect_from_coords, rect_to_array, to_json_jstring, usize_to_jint,
 };
 use crate::error::{BindingResult, ThrowRuPdfException};
 use crate::handles::{HandleEntry, global_handles};
@@ -203,6 +203,47 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_stextWalkJson<'local>(
             let text_page = global_handles().stext(handle)?;
             let blocks = serialize_blocks(&text_page, text_page.blocks());
             to_json_jstring(env, &blocks)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns `[x0, y0, x1, y1]` bounds of a `StructuredText` page.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_stextBounds<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JFloatArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JFloatArray<'local>> {
+            let text_page = global_handles().stext(handle)?;
+            new_float_array(env, &rect_to_array(text_page.bounds()))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns `[charCount, wordCount, lineCount, blockCount]` of a `StructuredText` page.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_stextStats<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JIntArray<'local>> {
+            let text_page = global_handles().stext(handle)?;
+            let word_count: usize = text_page
+                .lines()
+                .iter()
+                .map(|l| text_page.words(l).count())
+                .sum();
+            let stats = [
+                usize_to_jint(text_page.chars().len()),
+                usize_to_jint(word_count),
+                usize_to_jint(text_page.lines().len()),
+                usize_to_jint(text_page.blocks().len()),
+            ];
+            new_int_array(env, &stats)
         })
         .resolve::<ThrowRuPdfException>()
 }

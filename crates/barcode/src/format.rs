@@ -16,12 +16,10 @@ pub enum BarcodeFamily {
     Matrix,
 }
 
-/// Barcode symbology identifiers (14 active ISO/IEC formats and 6 recognized-but-gated formats).
+/// Barcode symbology identifiers across all 21 ISO/IEC and SMPTE 1D and 2D formats.
 ///
-/// The 14 active formats in [`Self::SUPPORTED`] are supported for both encoding and decoding.
-/// The 6 niche formats (`DataBar`, `DataBarExpanded`, `DataBarLimited`, `MaxiCode`,
-/// `MicroPdf417`, and `RmQrCode`) are gated behind [`crate::BarcodeError::Unsupported`].
-/// `DX Film Edge` (`dxfilmedge`) is intentionally omitted.
+/// Every variant in [`Self::ALL`] and [`Self::SUPPORTED`] is supported for both encoding and
+/// decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum BarcodeFormat {
@@ -33,12 +31,14 @@ pub enum BarcodeFormat {
     Code93,
     /// Code 128 (ISO/IEC 15417, Sets A/B/C and `GS1-128`).
     Code128,
-    /// GS1 `DataBar` Omnidirectional and Stacked (ISO/IEC 24724; gated, returns `Unsupported`).
+    /// GS1 `DataBar` Omnidirectional and Stacked (ISO/IEC 24724).
     DataBar,
-    /// GS1 `DataBar` Expanded and Expanded Stacked (ISO/IEC 24724; gated, returns `Unsupported`).
+    /// GS1 `DataBar` Expanded and Expanded Stacked (ISO/IEC 24724).
     DataBarExpanded,
-    /// GS1 `DataBar` Limited (ISO/IEC 24724; gated, returns `Unsupported`).
+    /// GS1 `DataBar` Limited (ISO/IEC 24724).
     DataBarLimited,
+    /// SMPTE 254M 35mm `DX Film Edge` 2-track clock and data barcode.
+    DxFilmEdge,
     /// EAN-8 (ISO/IEC 15420).
     Ean8,
     /// EAN-13 (ISO/IEC 15420), including 2-digit and 5-digit add-ons.
@@ -53,23 +53,23 @@ pub enum BarcodeFormat {
     Aztec,
     /// Data Matrix ECC 200 square and rectangular (ISO/IEC 16022).
     DataMatrix,
-    /// `MaxiCode` hexagonal grid (ISO/IEC 16023; gated, returns `Unsupported`).
+    /// `MaxiCode` hexagonal grid (ISO/IEC 16023).
     MaxiCode,
     /// `PDF417` stacked symbology (ISO/IEC 15438).
     Pdf417,
-    /// `MicroPDF417` compact stacked symbology (ISO/IEC 24728; gated, returns `Unsupported`).
+    /// `MicroPDF417` compact stacked symbology (ISO/IEC 24728).
     MicroPdf417,
     /// QR Code Versions 1-40 (ISO/IEC 18004).
     QrCode,
     /// Micro QR Code M1-M4 (ISO/IEC 18004).
     MicroQrCode,
-    /// Rectangular Micro QR Code `rMQR` (ISO/IEC 23941; gated, returns `Unsupported`).
+    /// Rectangular Micro QR Code `rMQR` (ISO/IEC 23941).
     RmQrCode,
 }
 
 impl BarcodeFormat {
-    /// All 20 recognized barcode format identifiers in canonical order.
-    pub const ALL: [Self; 20] = [
+    /// All 21 recognized barcode format identifiers in canonical order.
+    pub const ALL: [Self; 21] = [
         Self::Codabar,
         Self::Code39,
         Self::Code93,
@@ -77,6 +77,7 @@ impl BarcodeFormat {
         Self::DataBar,
         Self::DataBarExpanded,
         Self::DataBarLimited,
+        Self::DxFilmEdge,
         Self::Ean8,
         Self::Ean13,
         Self::Itf,
@@ -92,37 +93,14 @@ impl BarcodeFormat {
         Self::RmQrCode,
     ];
 
-    /// The 14 active ISO/IEC-compliant barcode formats supported for encoding and decoding.
-    pub const SUPPORTED: [Self; 14] = [
-        Self::Codabar,
-        Self::Code39,
-        Self::Code93,
-        Self::Code128,
-        Self::Ean8,
-        Self::Ean13,
-        Self::Itf,
-        Self::UpcA,
-        Self::UpcE,
-        Self::Aztec,
-        Self::DataMatrix,
-        Self::Pdf417,
-        Self::QrCode,
-        Self::MicroQrCode,
-    ];
+    /// All 21 ISO/IEC and SMPTE barcode formats supported for encoding and decoding.
+    pub const SUPPORTED: [Self; 21] = Self::ALL;
 
-    /// Returns `true` if encoding and decoding are actively supported for this symbology,
-    /// or `false` if this format is gated behind [`crate::BarcodeError::Unsupported`].
+    /// Returns `true` if encoding and decoding are actively supported for this symbology.
     #[must_use]
     pub const fn is_supported(self) -> bool {
-        !matches!(
-            self,
-            Self::DataBar
-                | Self::DataBarExpanded
-                | Self::DataBarLimited
-                | Self::MaxiCode
-                | Self::MicroPdf417
-                | Self::RmQrCode
-        )
+        let _ = self;
+        true
     }
 
     /// Parses a barcode format name, accepting all `mutool barcode` names and standard aliases.
@@ -152,6 +130,7 @@ impl BarcodeFormat {
                 Some(Self::DataBarExpanded)
             }
             "databarlimited" | "gs1databarlimited" | "rsslimited" => Some(Self::DataBarLimited),
+            "dxfilmedge" | "dx" | "dxfilm" => Some(Self::DxFilmEdge),
             "ean8" | "jan8" => Some(Self::Ean8),
             "ean13" | "jan13" | "ean" => Some(Self::Ean13),
             "itf" | "itf14" | "i2of5" | "interleaved2of5" | "2of5" => Some(Self::Itf),
@@ -182,6 +161,7 @@ impl BarcodeFormat {
             Self::DataBar => "databar",
             Self::DataBarExpanded => "databarexpanded",
             Self::DataBarLimited => "databarlimited",
+            Self::DxFilmEdge => "dxfilmedge",
             Self::Ean8 => "ean8",
             Self::Ean13 => "ean13",
             Self::Itf => "itf",
@@ -209,6 +189,7 @@ impl BarcodeFormat {
             Self::DataBar => "GS1 DataBar",
             Self::DataBarExpanded => "GS1 DataBar Expanded",
             Self::DataBarLimited => "GS1 DataBar Limited",
+            Self::DxFilmEdge => "DX Film Edge",
             Self::Ean8 => "EAN-8",
             Self::Ean13 => "EAN-13",
             Self::Itf => "ITF",
@@ -236,6 +217,7 @@ impl BarcodeFormat {
             | Self::DataBar
             | Self::DataBarExpanded
             | Self::DataBarLimited
+            | Self::DxFilmEdge
             | Self::Ean8
             | Self::Ean13
             | Self::Itf
@@ -251,7 +233,7 @@ impl BarcodeFormat {
         }
     }
 
-    /// Returns `true` for the 12 1D linear symbologies (including GS1 `DataBar` variants).
+    /// Returns `true` for the 13 1D linear symbologies (including GS1 `DataBar` and `DxFilmEdge`).
     #[must_use]
     pub const fn is_linear(self) -> bool {
         matches!(self.family(), BarcodeFamily::Linear)
@@ -269,10 +251,12 @@ impl BarcodeFormat {
         match self {
             Self::Codabar | Self::Code39 | Self::Code93 | Self::Code128 | Self::Itf => 10,
             Self::Ean8 | Self::Ean13 | Self::UpcA | Self::UpcE => 9,
+            Self::DxFilmEdge => 4,
             Self::DataBar | Self::DataBarExpanded | Self::DataBarLimited => 2,
             Self::QrCode => 4,
             Self::MicroQrCode | Self::RmQrCode => 2,
-            Self::DataMatrix | Self::Aztec | Self::MaxiCode => 2,
+            Self::DataMatrix | Self::Aztec => 2,
+            Self::MaxiCode => 1,
             Self::Pdf417 => 2,
             Self::MicroPdf417 => 1,
         }
@@ -299,7 +283,7 @@ mod tests {
 
     #[test]
     fn all_formats_round_trip_names() {
-        assert_eq!(BarcodeFormat::ALL.len(), 20);
+        assert_eq!(BarcodeFormat::ALL.len(), 21);
         for format in BarcodeFormat::ALL {
             let name = format.mutool_name();
             assert_eq!(
@@ -328,15 +312,26 @@ mod tests {
             BarcodeFormat::from_name("rMQR"),
             Some(BarcodeFormat::RmQrCode)
         );
-        assert_eq!(BarcodeFormat::from_name("dxfilmedge"), None);
+        assert_eq!(
+            BarcodeFormat::from_name("dxfilmedge"),
+            Some(BarcodeFormat::DxFilmEdge)
+        );
+        assert_eq!(
+            BarcodeFormat::from_name("dx"),
+            Some(BarcodeFormat::DxFilmEdge)
+        );
+        assert_eq!(
+            BarcodeFormat::from_name("dxfilm"),
+            Some(BarcodeFormat::DxFilmEdge)
+        );
         assert_eq!(BarcodeFormat::from_name("unknown-sym"), None);
-        assert_eq!(BarcodeFormat::SUPPORTED.len(), 14);
+        assert_eq!(BarcodeFormat::SUPPORTED.len(), 21);
         assert_eq!(
             BarcodeFormat::ALL
                 .into_iter()
                 .filter(|f| f.is_supported())
                 .count(),
-            14
+            21
         );
     }
 }

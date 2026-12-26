@@ -12,6 +12,7 @@ use rupdf_display::{BlendMode, LineCap, LineJoin, Paint, StrokeStyle};
 use rupdf_font::FontLibrary;
 use rupdf_js::{Object, Scope, ScriptError, Value};
 use rupdf_pdf::syntax::{Dict, Object as PdfObject, PdfString};
+use rupdf_render::AntiAliasing;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::script::draw::JsStrokeState;
@@ -39,6 +40,10 @@ pub(crate) struct ScriptState {
     pub(crate) exit_code: Option<i32>,
     pub(crate) limits: Limits,
     pub(crate) font_library: Arc<FontLibrary>,
+    pub(crate) icc_enabled: bool,
+    pub(crate) graphics_aa: AntiAliasing,
+    pub(crate) text_aa: AntiAliasing,
+    pub(crate) load_font_callback: Option<Object>,
 }
 
 /// Shared handle to [`ScriptState`].
@@ -57,6 +62,10 @@ impl ScriptState {
             exit_code: None,
             limits,
             font_library: Arc::new(FontLibrary::new().with_system_fonts()),
+            icc_enabled: true,
+            graphics_aa: AntiAliasing::Full,
+            text_aa: AntiAliasing::Full,
+            load_font_callback: None,
         }))
     }
 
@@ -694,6 +703,32 @@ pub(crate) fn js_value_to_pdf_object(
             }
             Ok(PdfObject::from(dict))
         }
+    }
+}
+
+/// Maps a numeric anti-aliasing level (`0..=10`) to [`AntiAliasing`].
+pub(crate) fn aa_from_level(level: i32) -> Result<AntiAliasing, ScriptError> {
+    match level {
+        0 => Ok(AntiAliasing::Off),
+        1..=7 => Ok(AntiAliasing::Bits(level as u8)),
+        8 => Ok(AntiAliasing::Full),
+        9 => Ok(AntiAliasing::CenterOfPixel),
+        10 => Ok(AntiAliasing::AnyPartOfPixel),
+        _ => Err(ScriptError::range_error(format!(
+            "anti-aliasing level {level} out of range (expected 0..=10)"
+        ))),
+    }
+}
+
+/// Maps [`AntiAliasing`] back to its numeric `MuPDF` level (`0..=10`).
+#[must_use]
+pub(crate) const fn aa_to_level(aa: AntiAliasing) -> i32 {
+    match aa {
+        AntiAliasing::Off => 0,
+        AntiAliasing::Bits(n) => n as i32,
+        AntiAliasing::Full => 8,
+        AntiAliasing::CenterOfPixel => 9,
+        AntiAliasing::AnyPartOfPixel => 10,
     }
 }
 

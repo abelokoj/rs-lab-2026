@@ -72,6 +72,11 @@ public class Document extends NativeHandle {
         return wrapHandle(handle);
     }
 
+    /** Opens a document from a native {@link Buffer} and an optional filename/extension/MIME hint. */
+    public static Document openDocument(Buffer buffer, String magic) {
+        return openDocument(buffer.getBytes(), magic);
+    }
+
     /** Opens a document from a {@link SeekableInputStream}. */
     public static Document openDocument(SeekableInputStream stream, String magic) throws IOException {
         return openDocument(stream.readAllBytes(), magic);
@@ -93,12 +98,24 @@ public class Document extends NativeHandle {
         return new Document(handle);
     }
 
+    /** Returns this document as a {@link PDFDocument}, or {@code null} if it is not a PDF. */
+    public PDFDocument asPDF() {
+        if (this instanceof PDFDocument pdf) {
+            return pdf;
+        }
+        return null;
+    }
+
     public boolean needsPassword() {
         return NativeBridge.docNeedsPassword(requireHandle());
     }
 
     public boolean authenticatePassword(String password) {
         return NativeBridge.docAuthenticatePassword(requireHandle(), password);
+    }
+
+    public boolean isUnencryptedPDF() {
+        return isPDF() && !needsPassword();
     }
 
     public int countPages() {
@@ -118,8 +135,77 @@ public class Document extends NativeHandle {
         return isPDF() ? new PDFPage(h) : new Page(h);
     }
 
+    public Page loadPage(int chapter, int number) {
+        return loadPage(number);
+    }
+
     public Page loadPage(Location loc) {
         return loadPage(loc.page);
+    }
+
+    public Location clampLocation(Location loc) {
+        int count = countPages();
+        if (count <= 0) {
+            return new Location(0, 0);
+        }
+        int clamped = Math.max(0, Math.min(loc.page, count - 1));
+        return new Location(0, clamped);
+    }
+
+    public Location locationFromPageNumber(int pageNumber) {
+        return clampLocation(new Location(0, pageNumber));
+    }
+
+    public int pageNumberFromLocation(Location loc) {
+        return loc != null ? loc.page : -1;
+    }
+
+    public long makeBookmark(Location loc) {
+        return loc != null ? loc.page : 0L;
+    }
+
+    public Location findBookmark(long mark) {
+        return clampLocation(new Location(0, (int) mark));
+    }
+
+    public Location resolveLink(String uri) {
+        LinkDestination dest = resolveLinkDestination(uri);
+        return dest != null ? dest.getLocation() : new Location(0, -1);
+    }
+
+    public Location resolveLink(Link link) {
+        if (link == null) return new Location(0, -1);
+        if (link.destination != null && !link.destination.isExternal() && link.destination.getPage() >= 0) {
+            return link.destination.getLocation();
+        }
+        return resolveLink(link.uri);
+    }
+
+    public Location resolveLink(Outline outline) {
+        if (outline == null) return new Location(0, -1);
+        if (outline.destination != null && !outline.destination.isExternal() && outline.destination.getPage() >= 0) {
+            return outline.destination.getLocation();
+        }
+        return resolveLink(outline.uri);
+    }
+
+    public LinkDestination resolveLinkDestination(String uri) {
+        if (uri == null || uri.isEmpty()) {
+            return null;
+        }
+        String json = NativeBridge.docResolveLinkJson(requireHandle(), uri);
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        return LinkDestination.fromJson(JsonMini.asObject(JsonMini.parse(json)));
+    }
+
+    public LinkDestination resolveLinkDestination(Link link) {
+        if (link == null) return null;
+        if (link.destination != null && (!link.destination.isExternal() || link.uri == null)) {
+            return link.destination;
+        }
+        return resolveLinkDestination(link.uri);
     }
 
     public boolean isReflowable() {
@@ -132,6 +218,10 @@ public class Document extends NativeHandle {
 
     public String getMetaData(String key) {
         return NativeBridge.docGetMetaData(requireHandle(), key);
+    }
+
+    public void setMetaData(String key, String value) {
+        NativeBridge.docSetMetaData(requireHandle(), key, value);
     }
 
     public boolean isPDF() {
@@ -153,6 +243,12 @@ public class Document extends NativeHandle {
 
     public String getPageLabel(int pageNumber) {
         return NativeBridge.docPageLabel(requireHandle(), pageNumber);
+    }
+
+    public Quad[][] search(int chapter, int pageNumber, String needle) {
+        try (Page p = loadPage(chapter, pageNumber)) {
+            return p.search(needle);
+        }
     }
 
     /** Searches all pages in parallel across RuPDF's Rayon worker pool. */

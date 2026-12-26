@@ -94,7 +94,7 @@ fn low_part(side: usize, levels: u32) -> usize {
 
 /// Which filters made a subband: horizontal first, then vertical.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     LowLow,
     HighLow,
     LowHigh,

@@ -93,14 +93,75 @@ public class Matrix {
         return scale(s, s);
     }
 
+    public Matrix preScale(float sx, float sy) {
+        Matrix lhs = Scale(sx, sy).concat(this);
+        this.a = lhs.a;
+        this.b = lhs.b;
+        this.c = lhs.c;
+        this.d = lhs.d;
+        this.e = lhs.e;
+        this.f = lhs.f;
+        return this;
+    }
+
     public Matrix translate(float tx, float ty) {
         e += tx * a + ty * c;
         f += tx * b + ty * d;
         return this;
     }
 
+    public Matrix preTranslate(float tx, float ty) {
+        this.e += tx;
+        this.f += ty;
+        return this;
+    }
+
     public Matrix rotate(float degrees) {
         return concat(Rotate(degrees));
+    }
+
+    public Matrix preRotate(float degrees) {
+        Matrix lhs = Rotate(degrees).concat(this);
+        this.a = lhs.a;
+        this.b = lhs.b;
+        this.c = lhs.c;
+        this.d = lhs.d;
+        this.e = lhs.e;
+        this.f = lhs.f;
+        return this;
+    }
+
+    public float determinant() {
+        return a * d - b * c;
+    }
+
+    /** Returns the inverse of this matrix, or {@code null} if singular. */
+    public Matrix invert() {
+        float det = determinant();
+        if (Math.abs(det) < 1e-12f || !Float.isFinite(det)) {
+            return null;
+        }
+        float invDet = 1.0f / det;
+        float na = d * invDet;
+        float nb = -b * invDet;
+        float nc = -c * invDet;
+        float nd = a * invDet;
+        float ne = -(e * na + f * nc);
+        float nf = -(e * nb + f * nd);
+        return new Matrix(na, nb, nc, nd, ne, nf);
+    }
+
+    public boolean isIdentity() {
+        return a == 1.0f && b == 0.0f && c == 0.0f && d == 1.0f && e == 0.0f && f == 0.0f;
+    }
+
+    public boolean isRectilinear() {
+        return (Math.abs(b) < 1e-6f && Math.abs(c) < 1e-6f)
+                || (Math.abs(a) < 1e-6f && Math.abs(d) < 1e-6f);
+    }
+
+    public float[] toArray() {
+        return new float[] {a, b, c, d, e, f};
     }
 
     @Override

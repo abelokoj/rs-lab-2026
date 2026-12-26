@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["sevenz"]
+# Reading 7z archives.
+sevenz = ["rupdf-core/sevenz"]
+
 [dependencies]
 rayon = "1.12"
 rupdf-codec.workspace = true

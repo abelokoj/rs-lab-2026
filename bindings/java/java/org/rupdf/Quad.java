@@ -4,7 +4,7 @@ import java.util.Objects;
 
 /**
  * Arbitrary four-corner quadrilateral ({@code ul, ur, ll, lr}) used for text selection, search
- * highlights, and redaction regions.
+ * highlights, barcode outlines, and redaction regions.
  */
 public class Quad {
     public float ul_x;
@@ -31,8 +31,28 @@ public class Quad {
         this.lr_y = lr_y;
     }
 
+    public Quad(Point ul, Point ur, Point ll, Point lr) {
+        this(ul.x, ul.y, ur.x, ur.y, ll.x, ll.y, lr.x, lr.y);
+    }
+
     public static Quad fromRect(Rect r) {
         return new Quad(r.x0, r.y0, r.x1, r.y0, r.x0, r.y1, r.x1, r.y1);
+    }
+
+    public Point getUL() {
+        return new Point(ul_x, ul_y);
+    }
+
+    public Point getUR() {
+        return new Point(ur_x, ur_y);
+    }
+
+    public Point getLL() {
+        return new Point(ll_x, ll_y);
+    }
+
+    public Point getLR() {
+        return new Point(lr_x, lr_y);
     }
 
     /** Returns the axis-aligned bounding {@link Rect} of this quadrilateral. */
@@ -44,6 +64,39 @@ public class Quad {
         return new Rect(x0, y0, x1, y1);
     }
 
+    public boolean contains(float x, float y) {
+        return inTriangle(x, y, ul_x, ul_y, ur_x, ur_y, lr_x, lr_y)
+                || inTriangle(x, y, ul_x, ul_y, lr_x, lr_y, ll_x, ll_y);
+    }
+
+    public boolean contains(Point p) {
+        return p != null && contains(p.x, p.y);
+    }
+
+    private static boolean inTriangle(
+            float px, float py, float ax, float ay, float bx, float by, float cx, float cy) {
+        float d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+        float d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+        float d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+        boolean hasNeg = (d1 < 0) || (d2 < 0) || (d3 < 0);
+        boolean hasPos = (d1 > 0) || (d2 > 0) || (d3 > 0);
+        return !(hasNeg && hasPos);
+    }
+
+    /** Transforms this {@code Quad} in place by {@code tm}. */
+    public Quad transform(Matrix tm) {
+        Quad t = transformed(tm);
+        this.ul_x = t.ul_x;
+        this.ul_y = t.ul_y;
+        this.ur_x = t.ur_x;
+        this.ur_y = t.ur_y;
+        this.ll_x = t.ll_x;
+        this.ll_y = t.ll_y;
+        this.lr_x = t.lr_x;
+        this.lr_y = t.lr_y;
+        return this;
+    }
+
     /** Returns a new {@code Quad} transformed by {@code tm}. */
     public Quad transformed(Matrix tm) {
         return new Quad(
@@ -51,6 +104,10 @@ public class Quad {
                 ur_x * tm.a + ur_y * tm.c + tm.e, ur_x * tm.b + ur_y * tm.d + tm.f,
                 ll_x * tm.a + ll_y * tm.c + tm.e, ll_x * tm.b + ll_y * tm.d + tm.f,
                 lr_x * tm.a + lr_y * tm.c + tm.e, lr_x * tm.b + lr_y * tm.d + tm.f);
+    }
+
+    public float[] toArray() {
+        return new float[] {ul_x, ul_y, ur_x, ur_y, ll_x, ll_y, lr_x, lr_y};
     }
 
     @Override

@@ -1,10 +1,11 @@
 //! WebAssembly (`wasm-bindgen`) bindings for `RuPDF`.
 //!
-//! Exports all 27 MuPDF-compatible WebAssembly classes (`Document`, `PDFDocument`, `Page`,
-//! `PDFPage`, `Pixmap`, `DisplayList`, `Device`, `DrawDevice`, `DisplayListDevice`, `BBoxDevice`,
+//! Exports all 28+ WebAssembly classes (`Document`, `PDFDocument`, `Page`, `PDFPage`, `Link`,
+//! `Pixmap`, `DisplayList`, `Device`, `DrawDevice`, `DisplayListDevice`, `BBoxDevice`,
 //! `StructuredText`, `ColorSpace`, `ColorParams`, `Font`, `Image`, `Path`, `StrokeState`, `Shade`,
-//! `Text`, `Buffer`, `OutlineIterator`, `PDFObject`, `PDFAnnotation`, `PDFWidget`, `PDFGraftMap`,
-//! `Story`, `DocumentWriter`) plus `ProgressiveDocument`, `Barcode`, and `OcrEngine`.
+//! `Text`, `Buffer`, `Archive`, `Cookie`, `OutlineIterator`, `PDFObject`, `PDFAnnotation`,
+//! `PDFWidget`, `PDFGraftMap`, `Story`, `DocumentWriter`) plus `ProgressiveDocument`, `Barcode`,
+//! and `OcrEngine`.
 //!
 //! All core logic lives in pure-Rust helper methods returning [`error::WasmResult`] so native host
 //! unit tests (`#[cfg(test)]`) exercise the bindings without requiring a browser runtime.
@@ -21,14 +22,17 @@ pub mod stext;
 use wasm_bindgen::prelude::*;
 
 pub use document::{
-    Buffer, DisplayList, Document, DocumentWriter, OutlineIterator, Page, ProgressiveDocument,
+    Archive, Buffer, Cookie, DisplayList, Document, DocumentWriter, OutlineIterator, Page,
+    ProgressiveDocument,
 };
 pub use extras::{Barcode, OcrEngine};
 pub use graphics::{
     BBoxDevice, ColorParams, ColorSpace, Device, DisplayListDevice, DrawDevice, Font, Image, Path,
     Pixmap, Shade, StrokeState, Text,
 };
-pub use pdf::{PDFAnnotation, PDFDocument, PDFGraftMap, PDFObject, PDFPage, PDFWidget, Story};
+pub use pdf::{
+    Link, PDFAnnotation, PDFDocument, PDFGraftMap, PDFObject, PDFPage, PDFWidget, Story,
+};
 pub use stext::StructuredText;
 
 /// Installs `console_error_panic_hook` once when the WASM module initializes.

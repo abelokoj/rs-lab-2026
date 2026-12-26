@@ -123,10 +123,76 @@ pub struct SoftMask {
     pub backdrop: Option<Arc<[f32]>>,
     /// Changes the mask values.
     pub transfer: Option<Arc<Function>>,
+    /// Whether `AIS` (`alpha_is_shape`) was active when the soft mask was selected.
+    pub alpha_is_shape: bool,
     /// Maps the space in which the mask was selected to page space.
     pub ctm: Matrix,
     /// Resources for a group that has none.
     pub(super) resources: Arc<Dict>,
+}
+
+/// Active `ExtGState` `/TR` or `/TR2` color transfer function (ISO 32000-2, 10.4).
+#[derive(Debug, Clone)]
+pub(super) enum TransferFunction {
+    /// A single 1-to-1 transfer function applied to every device channel.
+    Single(Arc<Function>),
+    /// Four channel transfer functions `[C/R, M/G, Y/B, K/Gray]`, where `None` means `/Identity`.
+    Four([Option<Arc<Function>>; 4]),
+}
+
+impl TransferFunction {
+    pub(super) fn same_ptr(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Single(a), Self::Single(b)) => Arc::ptr_eq(a, b),
+            (Self::Four(a), Self::Four(b)) => a.iter().zip(b).all(|(fa, fb)| match (fa, fb) {
+                (None, None) => true,
+                (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+
+    pub(super) fn eval_gray(&self, level: f32) -> f32 {
+        let fn_opt = match self {
+            Self::Single(f) => Some(f),
+            Self::Four([_, _, _, fk]) => fk.as_ref(),
+        };
+        eval_transfer_1(fn_opt, level)
+    }
+
+    pub(super) fn eval_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Single(f) => rgb.map(|c| eval_transfer_1(Some(f), c)),
+            Self::Four([fr, fg, fb, _]) => [
+                eval_transfer_1(fr.as_ref(), rgb[0]),
+                eval_transfer_1(fg.as_ref(), rgb[1]),
+                eval_transfer_1(fb.as_ref(), rgb[2]),
+            ],
+        }
+    }
+
+    pub(super) fn eval_cmyk(&self, cmyk: [f32; 4]) -> [f32; 4] {
+        match self {
+            Self::Single(f) => cmyk.map(|c| eval_transfer_1(Some(f), c)),
+            Self::Four([fc, fm, fy, fk]) => [
+                eval_transfer_1(fc.as_ref(), cmyk[0]),
+                eval_transfer_1(fm.as_ref(), cmyk[1]),
+                eval_transfer_1(fy.as_ref(), cmyk[2]),
+                eval_transfer_1(fk.as_ref(), cmyk[3]),
+            ],
+        }
+    }
+}
+
+fn eval_transfer_1(function: Option<&Arc<Function>>, value: f32) -> f32 {
+    let clamped = value.clamp(0.0, 1.0);
+    let Some(func) = function else {
+        return clamped;
+    };
+    let mut out = [clamped];
+    func.eval(&[clamped], &mut out);
+    out[0].clamp(0.0, 1.0)
 }
 
 /// Settings for output devices. Drawing events do not carry them; producers of printing plates
@@ -232,6 +298,8 @@ pub struct GraphicsState {
     pub overprint_preserves_zero: bool,
     /// Settings for output devices.
     pub device: Arc<DeviceSettings>,
+    /// Active `/TR` or `/TR2` transfer function for painted colors.
+    pub(super) transfer_fn: Option<TransferFunction>,
     /// The text state.
     pub text: TextState,
     /// Clips set in this content stream so far.
@@ -258,6 +326,7 @@ impl Default for GraphicsState {
             overprint_stroke: false,
             overprint_preserves_zero: false,
             device: Arc::default(),
+            transfer_fn: None,
             text: TextState::default(),
             clips: 0,
         }
@@ -357,10 +426,16 @@ impl GraphicsState {
                 };
                 a.kind == b.kind
                     && a.backdrop == b.backdrop
+                    && a.alpha_is_shape == b.alpha_is_shape
                     && same_transfer
                     && Arc::ptr_eq(&a.group, &b.group)
                     && same_place(a.ctm, b.ctm)
             }
+            _ => false,
+        };
+        let same_transfer_fn = match (&self.transfer_fn, &other.transfer_fn) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_ptr(b),
             _ => false,
         };
         let same_font = match (&self.text.font, &other.text.font) {
@@ -391,6 +466,7 @@ impl GraphicsState {
         };
         same_place(self.ctm, other.ctm)
             && same_mask
+            && same_transfer_fn
             && same_font
             && numbers(self) == numbers(other)
             && choices(self) == choices(other)
@@ -404,6 +480,7 @@ impl GraphicsState {
     pub(super) fn reset_transparency(&mut self) {
         self.fill_alpha = 1.0;
         self.stroke_alpha = 1.0;
+        self.alpha_is_shape = false;
         self.blend_mode = BlendMode::Normal;
         self.soft_mask = None;
     }
@@ -644,6 +721,9 @@ impl GraphicsState {
         }
         if let Some(is_shape) = flag("AIS") {
             self.alpha_is_shape = is_shape;
+            if let Some(mask) = &mut self.soft_mask {
+                Arc::make_mut(mask).alpha_is_shape = is_shape;
+            }
         }
         if let Some(mode) = value("BM") {
             self.blend_mode = read_blend_mode(&mode, env.loader);
@@ -681,6 +761,14 @@ impl GraphicsState {
                 _ => None,
             },
         };
+        let raw_tr = dict
+            .get("TR2")
+            .filter(|obj| !file.resolve(obj).is_null())
+            .or_else(|| dict.get("TR").filter(|obj| !file.resolve(obj).is_null()));
+        if let Some(tr_obj) = raw_tr {
+            self.transfer_fn = read_transfer_function(tr_obj, env.loader);
+        }
+
         if found == DeviceSettings::default() {
             return;
         }
@@ -725,9 +813,47 @@ impl GraphicsState {
             group,
             backdrop: read::number_array(file, dict, "BC").map(Into::into),
             transfer,
+            alpha_is_shape: self.alpha_is_shape,
             ctm: self.ctm,
             resources: Arc::clone(env.resources),
         })
+    }
+}
+
+/// Parses an `ExtGState` `/TR2` or `/TR` entry into a [`TransferFunction`], or `None` for
+/// `/Identity` / `/Default`.
+fn read_transfer_function(raw_obj: &Object, loader: &Loader) -> Option<TransferFunction> {
+    let file = loader.file();
+    let load_one = |item: &Object| -> Option<Arc<Function>> {
+        let resolved = file.resolve(item);
+        match &resolved {
+            Object::Null => None,
+            Object::Name(name) if name == "Identity" || name == "Default" => None,
+            _ => loader
+                .function(item)
+                .inspect_err(|err| {
+                    loader
+                        .diagnostics()
+                        .warn(format!("transfer function: {err}"));
+                })
+                .ok(),
+        }
+    };
+    match file.resolve(raw_obj) {
+        Object::Null => None,
+        Object::Name(name) if name == "Identity" || name == "Default" => None,
+        Object::Array(items) if items.len() == 4 => {
+            let f0 = load_one(&items[0]);
+            let f1 = load_one(&items[1]);
+            let f2 = load_one(&items[2]);
+            let f3 = load_one(&items[3]);
+            if f0.is_none() && f1.is_none() && f2.is_none() && f3.is_none() {
+                None
+            } else {
+                Some(TransferFunction::Four([f0, f1, f2, f3]))
+            }
+        }
+        _ => load_one(raw_obj).map(TransferFunction::Single),
     }
 }
 

@@ -1,4 +1,4 @@
-//! Pure-Rust barcode encoding and decoding for `RuPDF` across 14 ISO/IEC 1D and 2D symbologies.
+//! Pure-Rust barcode encoding and decoding for `RuPDF` across all 21 ISO/IEC and SMPTE 1D and 2D symbologies.
 //!
 //! Supports encoding to resolution-independent vector [`DisplayList`]s, [`Pixmap`]s,
 //! [`ImageData`], and SVG documents, as well as multi-barcode detection and decoding from
@@ -6,12 +6,11 @@
 //!
 //! # Supported Symbologies
 //!
-//! - **1D linear (9):** `Codabar`, `Code39`, `Code93`, `Code128`, `Ean8`, `Ean13`, `Itf`,
-//!   `UpcA`, `UpcE`.
-//! - **2D matrix & stacked (5):** `Aztec`, `DataMatrix`, `Pdf417`, `QrCode`, `MicroQrCode`.
-//! - **Gated formats (6):** `DataBar`, `DataBarExpanded`, `DataBarLimited`, `MaxiCode`,
-//!   `MicroPdf417`, and `RmQrCode` are recognized by [`BarcodeFormat`] but gated behind
-//!   [`BarcodeError::Unsupported`]. `DX Film Edge` (`dxfilmedge`) is intentionally omitted.
+//! - **1D linear (13):** `Codabar`, `Code39`, `Code93`, `Code128`, `DataBar` (Omnidirectional &
+//!   Stacked), `DataBarExpanded` (Expanded & Expanded Stacked), `DataBarLimited`, `DxFilmEdge`
+//!   (SMPTE 254M), `Ean8`, `Ean13`, `Itf`, `UpcA`, `UpcE`.
+//! - **2D matrix & stacked (8):** `Aztec`, `DataMatrix`, `MaxiCode`, `Pdf417`, `MicroPdf417`,
+//!   `QrCode`, `MicroQrCode`, `RmQrCode`.
 //!
 //! # Examples
 //!

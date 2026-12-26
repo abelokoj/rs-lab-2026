@@ -28,6 +28,57 @@ public sealed class Annotation : IDisposable
     /// <summary>0-based page index.</summary>
     public int PageIndex => (int)NativeMethods.rupdf_annot_page(_handle.Raw);
 
+    /// <summary>Raw PDF annotation flags bitmask (<c>/F</c>).</summary>
+    public uint Flags => NativeMethods.rupdf_annot_flags(_handle.Raw);
+
+    /// <summary>Border stroke width in points.</summary>
+    public float BorderWidth => NativeMethods.rupdf_annot_border_width(_handle.Raw);
+
+    /// <summary>Stroke/main color components (<c>0</c>, <c>1</c>, <c>3</c>, or <c>4</c> floats in <c>[0, 1]</c>).</summary>
+    public unsafe float[] Color
+    {
+        get
+        {
+            float* buf = stackalloc float[4];
+            int count = (int)NativeMethods.rupdf_annot_color(_handle.Raw, buf);
+            if (count <= 0) return Array.Empty<float>();
+            int n = Math.Min(count, 4);
+            float[] res = new float[n];
+            new ReadOnlySpan<float>(buf, n).CopyTo(res);
+            return res;
+        }
+    }
+
+    /// <summary>Text-markup / link / redaction quadrilaterals (<c>/QuadPoints</c>).</summary>
+    public IReadOnlyList<Quad> QuadPoints
+    {
+        get
+        {
+            int count = (int)NativeMethods.rupdf_annot_quad_count(_handle.Raw);
+            var list = new List<Quad>(count);
+            for (int i = 0; i < count; i++)
+            {
+                list.Add(Quad.FromNative(NativeMethods.rupdf_annot_quad(_handle.Raw, (nuint)i)));
+            }
+            return list;
+        }
+    }
+
+    /// <summary>Polygon or polyline vertices (<c>/Vertices</c>).</summary>
+    public IReadOnlyList<Point> Vertices
+    {
+        get
+        {
+            int count = (int)NativeMethods.rupdf_annot_vertex_count(_handle.Raw);
+            var list = new List<Point>(count);
+            for (int i = 0; i < count; i++)
+            {
+                list.Add(Point.FromNative(NativeMethods.rupdf_annot_vertex(_handle.Raw, (nuint)i)));
+            }
+            return list;
+        }
+    }
+
     /// <inheritdoc />
     public void Dispose() => _handle.Dispose();
 }
@@ -162,6 +213,20 @@ public sealed class PdfDocument : IDisposable
         NativeMarshaling.ThrowIfError(code, err);
     }
 
+    /// <summary>Moves 0-based page <paramref name="fromIndex"/> to <paramref name="toIndex"/>.</summary>
+    public void MovePage(int fromIndex, int toIndex)
+    {
+        int code = NativeMethods.rupdf_pdf_move_page(_handle.Raw, (nuint)fromIndex, (nuint)toIndex, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Appends all pages of <paramref name="source"/> onto the end of this PDF.</summary>
+    public void MergeFrom(PdfDocument source)
+    {
+        int code = NativeMethods.rupdf_pdf_merge_from(_handle.Raw, source._handle.Raw, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
     /// <summary>Copies selected pages from <paramref name="source"/> into this PDF before index <paramref name="at"/>.</summary>
     public unsafe void GraftPages(PdfDocument source, ReadOnlySpan<int> sourcePages, int at)
     {
@@ -206,6 +271,92 @@ public sealed class PdfDocument : IDisposable
     public void SetAnnotationContents(Annotation annotation, string contents)
     {
         int code = NativeMethods.rupdf_pdf_annot_set_contents(_handle.Raw, annotation.RawHandle, contents, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Updates the author (<c>/T</c>) of <paramref name="annotation"/>.</summary>
+    public void SetAnnotationAuthor(Annotation annotation, string author)
+    {
+        int code = NativeMethods.rupdf_pdf_annot_set_author(_handle.Raw, annotation.RawHandle, author, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Moves and resizes <paramref name="annotation"/> to <paramref name="rect"/>.</summary>
+    public void SetAnnotationRect(Annotation annotation, Rect rect)
+    {
+        int code = NativeMethods.rupdf_pdf_annot_set_rect(_handle.Raw, annotation.RawHandle, rect.ToNative(), out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Updates the main/stroke color (<c>/C</c>) of <paramref name="annotation"/> (0, 1, 3, or 4 components in <c>[0, 1]</c>).</summary>
+    public unsafe void SetAnnotationColor(Annotation annotation, ReadOnlySpan<float> components)
+    {
+        fixed (float* ptr = components)
+        {
+            int code = NativeMethods.rupdf_pdf_annot_set_color(_handle.Raw, annotation.RawHandle, ptr, (nuint)components.Length, out nint err);
+            NativeMarshaling.ThrowIfError(code, err);
+        }
+    }
+
+    /// <summary>Updates the interior fill color (<c>/IC</c>) of <paramref name="annotation"/> (0, 1, 3, or 4 components in <c>[0, 1]</c>).</summary>
+    public unsafe void SetAnnotationInteriorColor(Annotation annotation, ReadOnlySpan<float> components)
+    {
+        fixed (float* ptr = components)
+        {
+            int code = NativeMethods.rupdf_pdf_annot_set_interior_color(_handle.Raw, annotation.RawHandle, ptr, (nuint)components.Length, out nint err);
+            NativeMarshaling.ThrowIfError(code, err);
+        }
+    }
+
+    /// <summary>Updates the opacity (<c>[0, 1]</c>) of <paramref name="annotation"/>.</summary>
+    public void SetAnnotationOpacity(Annotation annotation, float opacity)
+    {
+        int code = NativeMethods.rupdf_pdf_annot_set_opacity(_handle.Raw, annotation.RawHandle, opacity, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Updates the raw PDF annotation flags (<c>/F</c>) on <paramref name="annotation"/>.</summary>
+    public void SetAnnotationFlags(Annotation annotation, uint flags)
+    {
+        int code = NativeMethods.rupdf_pdf_annot_set_flags(_handle.Raw, annotation.RawHandle, flags, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Updates the border stroke width (in points) on <paramref name="annotation"/>.</summary>
+    public void SetAnnotationBorderWidth(Annotation annotation, float width)
+    {
+        int code = NativeMethods.rupdf_pdf_annot_set_border_width(_handle.Raw, annotation.RawHandle, width, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Updates <c>/QuadPoints</c> on <paramref name="annotation"/>.</summary>
+    public unsafe void SetAnnotationQuadPoints(Annotation annotation, ReadOnlySpan<Quad> quads)
+    {
+        NativeQuad[] native = new NativeQuad[quads.Length];
+        for (int i = 0; i < quads.Length; i++) native[i] = quads[i].ToNative();
+        fixed (NativeQuad* ptr = native)
+        {
+            int code = NativeMethods.rupdf_pdf_annot_set_quad_points(_handle.Raw, annotation.RawHandle, ptr, (nuint)native.Length, out nint err);
+            NativeMarshaling.ThrowIfError(code, err);
+        }
+    }
+
+    /// <summary>Updates <c>/Vertices</c> on <paramref name="annotation"/>.</summary>
+    public unsafe void SetAnnotationVertices(Annotation annotation, ReadOnlySpan<Point> points)
+    {
+        NativePoint[] native = new NativePoint[points.Length];
+        for (int i = 0; i < points.Length; i++) native[i] = points[i].ToNative();
+        fixed (NativePoint* ptr = native)
+        {
+            int code = NativeMethods.rupdf_pdf_annot_set_vertices(_handle.Raw, annotation.RawHandle, ptr, (nuint)native.Length, out nint err);
+            NativeMarshaling.ThrowIfError(code, err);
+        }
+    }
+
+    /// <summary>Rebuilds the normal appearance stream (<c>/AP /N</c>) of <paramref name="annotation"/>.</summary>
+    public void UpdateAnnotation(Annotation annotation)
+    {
+        int code = NativeMethods.rupdf_pdf_annot_update(_handle.Raw, annotation.RawHandle, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
     }
 
@@ -254,11 +405,231 @@ public sealed class PdfDocument : IDisposable
         return new SignatureReport(NativeMarshaling.CheckPtr(raw, err));
     }
 
+    /// <summary>Verifies all digital signatures in this PDF and returns a JSON report array.</summary>
+    public string VerifySignaturesJson()
+    {
+        nint raw = NativeMethods.rupdf_pdf_verify_signatures_json(_handle.Raw, out nint err);
+        return NativeMarshaling.TakeString(raw, err);
+    }
+
+    /// <summary>Signs this PDF using a PKCS#12 / PFX bundle and password.</summary>
+    public unsafe void SignPkcs12(
+        ReadOnlySpan<byte> pkcs12,
+        string password,
+        string? fieldName = null,
+        string? reason = null,
+        string? location = null)
+    {
+        fixed (byte* ptr = pkcs12)
+        {
+            int code = NativeMethods.rupdf_pdf_sign_pkcs12(
+                _handle.Raw, ptr, (nuint)pkcs12.Length, password, fieldName, reason, location, out nint err);
+            NativeMarshaling.ThrowIfError(code, err);
+        }
+    }
+
+    /// <summary>Clears the specified signature field, or all signature fields when <paramref name="fieldName"/> is <see langword="null"/>.</summary>
+    public void ClearSignatures(string? fieldName = null)
+    {
+        int code = NativeMethods.rupdf_pdf_clear_signatures(_handle.Raw, fieldName, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Bakes annotations and/or interactive form widgets permanently into page content streams.</summary>
+    public void Bake(bool annotations = true, bool forms = true)
+    {
+        int code = NativeMethods.rupdf_pdf_bake(_handle.Raw, annotations, forms, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Permanently redacts page-space <paramref name="rects"/> on <paramref name="pageIndex"/> (or applies pending <c>/Redact</c> annotations when empty).</summary>
+    public unsafe void RedactRects(int pageIndex, ReadOnlySpan<Rect> rects, string? overlayText = null)
+    {
+        NativeRect[] native = new NativeRect[rects.Length];
+        for (int i = 0; i < rects.Length; i++) native[i] = rects[i].ToNative();
+        fixed (NativeRect* ptr = native)
+        {
+            int code = NativeMethods.rupdf_pdf_redact_rects(
+                _handle.Raw, (nuint)pageIndex, ptr, (nuint)native.Length, overlayText, out nint err);
+            NativeMarshaling.ThrowIfError(code, err);
+        }
+    }
+
+    /// <summary>Rewrites and optionally downsamples images across this PDF.</summary>
+    public void RewriteImages(float targetDpi = 150f, byte jpegQuality = 80)
+    {
+        int code = NativeMethods.rupdf_pdf_rewrite_images(_handle.Raw, targetDpi, jpegQuality, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Subsets embedded fonts down to used glyphs.</summary>
+    public void SubsetFonts()
+    {
+        int code = NativeMethods.rupdf_pdf_subset_fonts(_handle.Raw, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Deduplicates identical indirect objects and streams.</summary>
+    public void Deduplicate()
+    {
+        int code = NativeMethods.rupdf_pdf_deduplicate(_handle.Raw, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Recolors page content and images to <paramref name="targetColors"/> (<c>"gray"</c>, <c>"rgb"</c>, <c>"cmyk"</c>).</summary>
+    public void Recolor(string targetColors)
+    {
+        int code = NativeMethods.rupdf_pdf_recolor(_handle.Raw, targetColors, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Trims pages to <paramref name="boxName"/> (<c>"crop"</c>, <c>"media"</c>, <c>"bleed"</c>, <c>"trim"</c>, <c>"art"</c>).</summary>
+    public void Trim(string? boxName = "crop")
+    {
+        int code = NativeMethods.rupdf_pdf_trim(_handle.Raw, boxName, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Splits each page into a <paramref name="cols"/> by <paramref name="rows"/> poster grid.</summary>
+    public void Poster(uint cols, uint rows)
+    {
+        int code = NativeMethods.rupdf_pdf_poster(_handle.Raw, cols, rows, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Computes a structural byte-budget audit report as JSON.</summary>
+    public string AuditJson(int topN = 10)
+    {
+        nint raw = NativeMethods.rupdf_pdf_audit_json(_handle.Raw, (nuint)Math.Max(0, topN), out nint err);
+        return NativeMarshaling.TakeString(raw, err);
+    }
+
+    /// <summary>Number of optional-content layers (<c>OCGs</c>) in this PDF.</summary>
+    public int LayerCount => (int)NativeMethods.rupdf_pdf_layer_count(_handle.Raw);
+
+    /// <summary>Display name of optional-content layer <paramref name="index"/>.</summary>
+    public string GetLayerName(int index)
+    {
+        nint raw = NativeMethods.rupdf_pdf_layer_name(_handle.Raw, (nuint)index, out nint err);
+        return NativeMarshaling.TakeString(raw, err);
+    }
+
+    /// <summary>Whether optional-content layer <paramref name="index"/> is currently visible.</summary>
+    public bool IsLayerVisible(int index) =>
+        NativeMethods.rupdf_pdf_layer_is_visible(_handle.Raw, (nuint)index);
+
+    /// <summary>Shows or hides optional-content layer <paramref name="index"/>.</summary>
+    public void SetLayerVisible(int index, bool visible)
+    {
+        int code = NativeMethods.rupdf_pdf_layer_set_visible(_handle.Raw, (nuint)index, visible, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Number of embedded file attachments in this PDF.</summary>
+    public int EmbeddedFileCount => (int)NativeMethods.rupdf_pdf_embedded_file_count(_handle.Raw);
+
+    /// <summary>Filename of embedded file attachment <paramref name="index"/>.</summary>
+    public string GetEmbeddedFileName(int index)
+    {
+        nint raw = NativeMethods.rupdf_pdf_embedded_file_name(_handle.Raw, (nuint)index, out nint err);
+        return NativeMarshaling.TakeString(raw, err);
+    }
+
+    /// <summary>Extracts the raw payload bytes of embedded file <paramref name="name"/>.</summary>
+    public byte[] ExtractEmbeddedFile(string name)
+    {
+        int code = NativeMethods.rupdf_pdf_embedded_file_extract(_handle.Raw, name, out nint data, out nuint len, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+        return NativeMarshaling.TakeBytes(data, len);
+    }
+
+    /// <summary>Attaches <paramref name="data"/> under <paramref name="name"/> in <c>/Names /EmbeddedFiles</c>.</summary>
+    public unsafe void AddEmbeddedFile(string name, ReadOnlySpan<byte> data, string? mimeType = null, string? description = null)
+    {
+        fixed (byte* ptr = data)
+        {
+            int code = NativeMethods.rupdf_pdf_embedded_file_add(
+                _handle.Raw, name, ptr, (nuint)data.Length, mimeType, description, out nint err);
+            NativeMarshaling.ThrowIfError(code, err);
+        }
+    }
+
+    /// <summary>Removes embedded file <paramref name="name"/> from this PDF.</summary>
+    public void DeleteEmbeddedFile(string name)
+    {
+        int code = NativeMethods.rupdf_pdf_embedded_file_delete(_handle.Raw, name, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Configures or removes (<c>"none"</c>) a PDF portfolio (<c>/Collection</c>).</summary>
+    public void SetCollection(string? viewMode = "details", string? initialDoc = null)
+    {
+        int code = NativeMethods.rupdf_pdf_set_collection(_handle.Raw, viewMode, initialDoc, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
     /// <summary>Exports annotations and form fields as XFDF XML.</summary>
     public string ExportXfdf()
     {
         nint raw = NativeMethods.rupdf_pdf_export_xfdf(_handle.Raw, out nint err);
         return NativeMarshaling.TakeString(raw, err);
+    }
+
+    /// <summary>Imports XFDF XML into this PDF.</summary>
+    public void ImportXfdf(string xfdfXml)
+    {
+        int code = NativeMethods.rupdf_pdf_import_xfdf(_handle.Raw, xfdfXml, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Exports annotations and form fields as binary FDF.</summary>
+    public byte[] ExportFdf()
+    {
+        int code = NativeMethods.rupdf_pdf_export_fdf(_handle.Raw, out nint data, out nuint len, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+        return NativeMarshaling.TakeBytes(data, len);
+    }
+
+    /// <summary>Imports binary FDF into this PDF.</summary>
+    public unsafe void ImportFdf(ReadOnlySpan<byte> fdfBytes)
+    {
+        fixed (byte* ptr = fdfBytes)
+        {
+            int code = NativeMethods.rupdf_pdf_import_fdf(_handle.Raw, ptr, (nuint)fdfBytes.Length, out nint err);
+            NativeMarshaling.ThrowIfError(code, err);
+        }
+    }
+
+    /// <summary>Extracts an embedded Factur-X / ZUGFeRD invoice as JSON, or <see langword="null"/> if none is embedded.</summary>
+    public string? ExtractInvoice()
+    {
+        nint raw = NativeMethods.rupdf_pdf_extract_invoice(_handle.Raw, out nint err);
+        return NativeMarshaling.TakeOptionalString(raw, err);
+    }
+
+    /// <summary>Embeds Factur-X / ZUGFeRD XML invoice bytes into this PDF.</summary>
+    public unsafe void EmbedInvoice(ReadOnlySpan<byte> xmlBytes, string? standard = "factur-x", string? profile = "EN 16931")
+    {
+        fixed (byte* ptr = xmlBytes)
+        {
+            int code = NativeMethods.rupdf_pdf_embed_invoice(
+                _handle.Raw, ptr, (nuint)xmlBytes.Length, standard, profile, out nint err);
+            NativeMarshaling.ThrowIfError(code, err);
+        }
+    }
+
+    /// <summary>Replaces the PDF outline (bookmarks) from a JSON item tree.</summary>
+    public void SetOutlineJson(string outlineJson)
+    {
+        int code = NativeMethods.rupdf_pdf_set_outline_json(_handle.Raw, outlineJson, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Adds an invisible searchable OCR text layer (<c>Tr = 3</c>) onto <paramref name="pageIndex"/> from JSON words.</summary>
+    public void AddOcrLayerJson(int pageIndex, string wordsJson)
+    {
+        int code = NativeMethods.rupdf_pdf_add_ocr_layer_json(_handle.Raw, (nuint)pageIndex, wordsJson, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
     }
 
     /// <summary>Serializes this PDF to a byte array.</summary>

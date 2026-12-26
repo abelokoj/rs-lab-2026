@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use rupdf_codec::crypto::sha1;
+use rupdf_codec::crypto::{sha1, sha256};
 use rupdf_core::archive::{Archive, ArchiveError, normalize_name};
 use rupdf_core::xml::{Document, Node, escape_attribute};
 use rupdf_core::{DocumentFormat, natural_cmp};
@@ -36,12 +36,14 @@ const MAX_FALLBACKS: usize = 16;
 /// Returns [`ReflowError::Encrypted`] if the text is encrypted, and fails if the file is not a
 /// ZIP archive or has no list of its chapters.
 pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocument>, ReflowError> {
+    let fingerprint = sha256(&data);
     let package = Package::open(data, options)?;
     let publication = Publication::read(&package)?;
     let scrambled = read_encryption(&package, &publication)?;
     let archive = PlainArchive::wrap(Arc::clone(&package.archive), scrambled);
     let limit = options.limits.max_decoded_stream;
     let mut builder = Book::builder(DocumentFormat::Epub)
+        .source_fingerprint(fingerprint)
         .toc(publication.contents(&package))
         .page_list(publication.page_list(&package))
         .chapters(publication.chapters(&package, &archive, limit))
@@ -937,5 +939,62 @@ mod tests {
             PageProgression::RightToLeft
         );
         assert!(open(zip(&[("a.txt", b"x")]), &options).is_err());
+    }
+
+    #[test]
+    fn epub_footnotes_and_global_layout_cache_work_on_reopen() {
+        use rupdf_core::CancelToken;
+        use rupdf_display::{Event, Layout, PageOptions};
+        use rupdf_font::FontLibrary;
+
+        let manifest = r#"<item id="c1" href="text/c1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="text/c2.xhtml" media-type="application/xhtml+xml"/>"#;
+        let spine = r#"<spine><itemref idref="c1"/><itemref idref="c2"/></spine>"#;
+        let package_xml = opf("", manifest, spine);
+        let c1 = br##"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+            <body>
+              <p>Chapter one cites note<a epub:type="noteref" href="#n1">1</a>.</p>
+              <div style="break-before:page">Chapter one page two.</div>
+              <aside id="n1" epub:type="footnote"><p>EpubBottomNote</p></aside>
+            </body></html>"##;
+        let c2 = br#"<html xmlns="http://www.w3.org/1999/xhtml">
+            <body><p>Chapter two body.</p></body></html>"#;
+        let file = zip(&[
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", CONTAINER),
+            ("OPS/book.opf", package_xml.as_bytes()),
+            ("OPS/text/c1.xhtml", c1),
+            ("OPS/text/c2.xhtml", c2),
+        ]);
+        let opts = OpenOptions {
+            fonts: Arc::new(FontLibrary::bundled()),
+            layout: Layout {
+                width: 240.0,
+                height: 160.0,
+                font_size: 10.0,
+                ..Layout::default()
+            },
+            ..OpenOptions::default()
+        };
+        let first = open(Arc::clone(&file), &opts).expect("opens epub");
+        assert_eq!(first.page_count(&CancelToken::new()).ok(), Some(3));
+        let p0_list = first
+            .display_list(0, &PageOptions::default())
+            .expect("renders page 0");
+        let mut p0_text = String::new();
+        for event in p0_list.events() {
+            if let Event::FillText { text, .. } = event {
+                for span in &text.spans {
+                    p0_text.push_str(span.text());
+                }
+                p0_text.push(' ');
+            }
+        }
+        assert!(p0_text.contains("EpubBottomNote"), "got: {p0_text}");
+
+        // Reopening the exact EPUB bytes at the same dimensions resolves `page_count` from the
+        // fingerprinted global `LayoutCache`.
+        let second = open(file, &opts).expect("reopens epub");
+        assert_eq!(second.page_count(&CancelToken::new()).ok(), Some(3));
     }
 }

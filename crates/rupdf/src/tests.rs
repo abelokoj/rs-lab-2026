@@ -853,3 +853,115 @@ fn html_uses_explicit_memory_archive_resources() {
     assert!(!list.is_empty());
     let _ = StructureRole::Paragraph;
 }
+
+#[test]
+fn search_index_filters_pages_and_matches_unindexed_search() {
+    let bytes = build_pdf_bytes(&[
+        ("First chapter introduction", [0.2, 0.2, 0.2]),
+        ("Second chapter astrophysics equation", [0.3, 0.3, 0.3]),
+        ("Third chapter conclusion", [0.4, 0.4, 0.4]),
+        ("Fourth chapter astrophysics appendix", [0.5, 0.5, 0.5]),
+    ]);
+    let doc = Document::from_bytes(Arc::from(bytes), None, &test_open_options()).expect("opens");
+    let index = doc.build_search_index().expect("builds search index");
+    assert_eq!(index.len(), 4);
+
+    let search_opts = SearchOptions::default();
+    let searcher =
+        rupdf_stext::Searcher::new(["astrophysics"], &search_opts).expect("valid searcher");
+    assert!(!index.may_match(0, &searcher));
+    assert!(index.may_match(1, &searcher));
+    assert!(!index.may_match(2, &searcher));
+    assert!(index.may_match(3, &searcher));
+
+    let indexed_hits = doc
+        .search_all_with_index("astrophysics", &search_opts, Some(&index))
+        .expect("indexed search succeeds");
+    let unindexed_hits = doc
+        .search_all_with_index("astrophysics", &search_opts, None)
+        .expect("unindexed search succeeds");
+    assert_eq!(indexed_hits, unindexed_hits);
+    assert_eq!(indexed_hits.len(), 2);
+    assert_eq!(indexed_hits[0].0, 1);
+    assert_eq!(indexed_hits[1].0, 3);
+}
+
+#[test]
+fn convert_document_page_subset_remaps_internal_links_and_drops_outside_links() {
+    use rupdf_core::Quad;
+    use rupdf_display::{Destination, Link, LinkTarget};
+
+    let font = test_font();
+    let mut pdf_opts = PdfWriteOptions::default();
+    pdf_opts.deterministic = true;
+    let mut writer = PdfWriter::to_vec(pdf_opts).expect("pdf writer");
+    for idx in 0..12_usize {
+        let bounds = Rect::new(0.0, 0.0, 200.0, 120.0);
+        let mut list = DisplayList::builder(bounds);
+        let label = format!("Page {} JumpIn JumpOut", idx + 1);
+        let shaped = shape(&font, &label, &ShapeOptions::default());
+        let mut span = TextSpan::new(
+            TextFont::Font(font.clone()),
+            Matrix::new(10.0, 0.0, 0.0, -10.0, 0.0, 0.0),
+            WritingMode::Horizontal,
+        );
+        let mut x = 10.0;
+        for (i, sg) in shaped.iter().enumerate() {
+            let end = shaped
+                .get(i + 1)
+                .map_or(label.len(), |next| next.cluster.max(sg.cluster));
+            let slice = label.get(sg.cluster..end.min(label.len())).unwrap_or("");
+            span.push(
+                Some(sg.glyph),
+                Point::new(x, 50.0),
+                sg.x_advance,
+                sg.glyph.0,
+                slice,
+            );
+            x += sg.x_advance * 10.0;
+        }
+        list.push(Event::FillText {
+            text: Arc::new(Text { spans: vec![span] }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        });
+        let links = if idx == 4 {
+            vec![
+                Link {
+                    areas: vec![Quad::from_rect(Rect::new(40.0, 35.0, 95.0, 60.0))],
+                    target: LinkTarget::Internal(Destination::page_top(9)),
+                    description: None,
+                },
+                Link {
+                    areas: vec![Quad::from_rect(Rect::new(100.0, 35.0, 180.0, 60.0))],
+                    target: LinkTarget::Internal(Destination::page_top(1)),
+                    description: None,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        writer
+            .add_page_with(&list.finish(), &links)
+            .expect("add page with links");
+    }
+    let pdf_bytes = writer.finish().expect("finish pdf");
+    let doc = Document::from_bytes(Arc::from(pdf_bytes), None, &test_open_options()).expect("open");
+
+    // Convert 1-based pages 5-10 (0-based 4..10) to single-file SVG:
+    // link to source page 9 (1-based 10) -> `#page6`; link to source page 1 (1-based 2) -> dropped.
+    let subset: Vec<usize> = (4..10).collect();
+    let (svg_sink, svg_buf) = Sink::memory();
+    convert_document(
+        &doc,
+        OutputFormat::Svg,
+        WriterOptions::default(),
+        svg_sink,
+        Some(&subset),
+    )
+    .expect("convert subset to SVG");
+    let svg = String::from_utf8(svg_buf.take()).expect("UTF-8 SVG");
+    assert!(svg.contains("href=\"#page6\""), "{svg}");
+    assert!(!svg.contains("href=\"#page2\""), "{svg}");
+    assert!(!svg.contains("href=\"#page10\""), "{svg}");
+}

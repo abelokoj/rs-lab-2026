@@ -50,7 +50,7 @@ use rupdf_display::{MetadataKey, PagedDocument};
 
 use crate::{OpenOptions, ReflowError};
 
-pub use book::{Book, Bookmark, ParseBookmarkError};
+pub use book::{Book, Bookmark, LayoutCache, LayoutCacheKey, ParseBookmarkError};
 pub use dom::{Dom, DomError, NodeId};
 pub use story::{ElementPosition, Fit, Placement, Story, StoryError};
 
@@ -183,6 +183,13 @@ impl Chapter {
         }
     }
 
+    pub(super) const fn ready_source(&self) -> Option<&HtmlSource> {
+        match &self.text {
+            ChapterText::Ready(source) => Some(source),
+            ChapterText::Deferred { .. } => None,
+        }
+    }
+
     fn load(&self) -> Result<HtmlSource, ReflowError> {
         match &self.text {
             ChapterText::Ready(source) => Ok(source.clone()),
@@ -245,6 +252,7 @@ pub struct BookBuilder {
     toc: Vec<TocEntry>,
     page_list: Vec<(String, String)>,
     metadata: Vec<(MetadataKey, String)>,
+    source_fingerprint: Option<[u8; 32]>,
 }
 
 impl BookBuilder {
@@ -256,6 +264,7 @@ impl BookBuilder {
             toc: Vec::new(),
             page_list: Vec::new(),
             metadata: Vec::new(),
+            source_fingerprint: None,
         }
     }
 
@@ -303,6 +312,14 @@ impl BookBuilder {
     #[must_use]
     pub fn metadata(mut self, key: MetadataKey, value: impl Into<String>) -> Self {
         self.metadata.push((key, value.into()));
+        self
+    }
+
+    /// Sets a 32-byte digest of the source file or archive so deferred chapters can reuse cached
+    /// page counts from [`LayoutCache`] without loading their text up front.
+    #[must_use]
+    pub const fn source_fingerprint(mut self, fingerprint: [u8; 32]) -> Self {
+        self.source_fingerprint = Some(fingerprint);
         self
     }
 
@@ -392,6 +409,8 @@ const _: () = {
     assert_shared::<ElementPosition>();
     assert_shared::<Fit>();
     assert_shared::<HtmlSource>();
+    assert_shared::<LayoutCache>();
+    assert_shared::<LayoutCacheKey>();
     assert_shared::<NodeId>();
     assert_shared::<PageSizing>();
     assert_shared::<ParseBookmarkError>();

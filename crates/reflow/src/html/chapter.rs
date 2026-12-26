@@ -12,12 +12,15 @@ use super::css::cascade::Origin;
 use super::css::page::PageSize;
 use super::css::{
     Break, Cascade, Content, ContentItem, MarginBox, MediaContext, PIXEL, PageQuery, PageStyle,
-    Sides, Style, Styler, Stylesheet, VerticalAlign, WritingMode,
+    Rgba, Sides, Style, Styler, Stylesheet, VerticalAlign, WritingMode,
 };
 use super::dom::{Dom, NodeId};
 use super::layout::{self, Fragment, Room, Strip};
 use super::marks::{Mark, Marks};
-use super::pages::{Cursor, Slice, Slicer};
+use super::pages::{
+    Cursor, FOOTNOTE_GAP_ABOVE, FOOTNOTE_GAP_BELOW, FOOTNOTE_ITEM_GAP, FOOTNOTE_RULE_HEIGHT,
+    FootnoteEntry, Slice, Slicer,
+};
 use super::paint::{Painter, View};
 use super::parse::{self, Parsed};
 use super::resource::{Fonts, Resources, resolve_reference};
@@ -624,6 +627,8 @@ struct Page {
     size: (f32, f32),
     /// `None` for a page left empty so that the next one is on the right side.
     slice: Option<Slice>,
+    /// Indices into `Strip::footnotes` cited on this page, in citation order.
+    footnotes: Vec<usize>,
 }
 
 /// Numbers that the margin boxes of a page show.
@@ -668,6 +673,7 @@ pub(super) struct ChapterLayout {
     /// Indexes of the pages that are not left empty.
     filled: Vec<usize>,
     marks: Marks,
+    footnote_marks: Vec<Marks>,
     shows_page_count: bool,
 }
 
@@ -724,7 +730,21 @@ impl ChapterLayout {
                 .diagnostics
                 .warn(format!("the end of a chapter is missing: {base}"));
         }
-        let pages = cut(&strip.root, &room, mode, &mut setups, cancel)?;
+        let marks = Marks::collect(&strip.root);
+        let footnote_entries = collect_footnote_entries(&strip, &marks, &document.dom);
+        let footnote_marks = strip
+            .footnotes
+            .iter()
+            .map(|item| Marks::collect(&item.fragment))
+            .collect();
+        let pages = cut(
+            &strip.root,
+            &footnote_entries,
+            &room,
+            mode,
+            &mut setups,
+            cancel,
+        )?;
         if pages.len() >= MAX_PAGES {
             resources.diagnostics.warn("a chapter has too many pages");
         }
@@ -734,7 +754,6 @@ impl ChapterLayout {
             .filter(|(_, page)| page.slice.is_some())
             .map(|(index, _)| index)
             .collect();
-        let marks = Marks::collect(&strip.root);
         let shows_page_count = setups
             .known
             .iter()
@@ -750,6 +769,7 @@ impl ChapterLayout {
             pages,
             filled,
             marks,
+            footnote_marks,
             shows_page_count,
         })
     }
@@ -770,6 +790,9 @@ impl ChapterLayout {
 
     /// Returns where a node is shown, or the text at an offset in it.
     pub(super) fn place(&self, node: NodeId, offset: usize) -> Option<Place> {
+        if let Some(place) = self.footnote_place(node, offset) {
+            return Some(place);
+        }
         let mark = self.marks.find(node, offset)?;
         let page = self.page_of(mark);
         let own = self.pages.get(page)?;
@@ -782,6 +805,77 @@ impl ChapterLayout {
             WritingMode::VerticalLr => (area.x0 + across, area.y0 + mark.x),
         };
         Some(Place { page, x, y })
+    }
+
+    fn footnote_place(&self, node: NodeId, offset: usize) -> Option<Place> {
+        if self.strip.footnotes.is_empty() {
+            return None;
+        }
+        for (page_idx, own) in self.pages.iter().enumerate() {
+            if own.footnotes.is_empty() {
+                continue;
+            }
+            let area = own.setup.area(own.size);
+            let Some((_, placements)) = self.footnote_positions(own, area) else {
+                continue;
+            };
+            for (fn_idx, fn_y) in placements {
+                let item = self.strip.footnotes.get(fn_idx)?;
+                let in_subtree =
+                    node >= item.def_node && item.end_node.is_none_or(|end| node < end);
+                if !in_subtree {
+                    continue;
+                }
+                let (local_x, local_y) = self
+                    .footnote_marks
+                    .get(fn_idx)
+                    .and_then(|marks| marks.find(node, offset))
+                    .map_or((0.0, 0.0), |mark| (mark.x, mark.y));
+                let across = fn_y + local_y;
+                let (x, y) = match self.mode {
+                    WritingMode::Horizontal => (area.x0 + local_x, area.y0 + across),
+                    WritingMode::VerticalRl => (area.x1 - across, area.y0 + local_x),
+                    WritingMode::VerticalLr => (area.x0 + across, area.y0 + local_x),
+                };
+                return Some(Place {
+                    page: page_idx,
+                    x,
+                    y,
+                });
+            }
+        }
+        None
+    }
+
+    fn footnote_positions(&self, own: &Page, area: Rect) -> Option<(f32, Vec<(usize, f32)>)> {
+        if own.footnotes.is_empty() {
+            return None;
+        }
+        let slice = own.slice.as_ref()?;
+        let items_height: f32 = own
+            .footnotes
+            .iter()
+            .filter_map(|&idx| self.strip.footnotes.get(idx))
+            .map(|item| item.fragment.height.max(0.0))
+            .sum::<f32>()
+            + (own.footnotes.len().saturating_sub(1) as f32) * FOOTNOTE_ITEM_GAP;
+        let block_height = FOOTNOTE_RULE_HEIGHT + FOOTNOTE_GAP_BELOW + items_height;
+        let across_room = if self.mode.is_vertical() {
+            area.width()
+        } else {
+            area.height()
+        };
+        let min_top = (slice.height() + 2.0).min(across_room);
+        let rule_y = (across_room - block_height).max(min_top);
+        let mut cursor_y = rule_y + FOOTNOTE_RULE_HEIGHT + FOOTNOTE_GAP_BELOW;
+        let mut placements = Vec::with_capacity(own.footnotes.len());
+        for &idx in &own.footnotes {
+            if let Some(item) = self.strip.footnotes.get(idx) {
+                placements.push((idx, cursor_y));
+                cursor_y += item.fragment.height.max(0.0) + FOOTNOTE_ITEM_GAP;
+            }
+        }
+        Some((rule_y, placements))
     }
 
     fn page_of(&self, mark: &Mark) -> usize {
@@ -845,6 +939,48 @@ impl ChapterLayout {
             for placed in &self.strip.fixed {
                 let is_first = self.filled.first() == Some(&page);
                 painter.fixed(&placed.fragment, placed.x, placed.y, view, !is_first);
+            }
+            if let Some((rule_y, placements)) = self.footnote_positions(own, area) {
+                let along_room = if self.mode.is_vertical() {
+                    area.height()
+                } else {
+                    area.width()
+                };
+                let rule_width = (along_room * 0.35).min(144.0).max(12.0).min(along_room);
+                let is_rtl = self
+                    .strip
+                    .footnotes
+                    .first()
+                    .is_some_and(|item| item.fragment.style.is_right_to_left());
+                let rule_x = if is_rtl {
+                    (along_room - rule_width).max(0.0)
+                } else {
+                    0.0
+                };
+                let base_color = self
+                    .strip
+                    .footnotes
+                    .first()
+                    .map_or(self.strip.root.style.color, |item| {
+                        item.fragment.style.color
+                    });
+                let rule_color = Rgba {
+                    rgb: base_color.rgb,
+                    alpha: (base_color.alpha * 0.45).clamp(0.15, 1.0),
+                };
+                painter.footnote_rule(
+                    rule_x,
+                    rule_y,
+                    rule_width,
+                    FOOTNOTE_RULE_HEIGHT,
+                    rule_color,
+                    view,
+                );
+                for (fn_idx, fn_y) in placements {
+                    if let Some(item) = self.strip.footnotes.get(fn_idx) {
+                        painter.fixed(&item.fragment, 0.0, fn_y, view, false);
+                    }
+                }
             }
         }
         cancel.check()?;
@@ -959,15 +1095,39 @@ impl Setups<'_> {
     }
 }
 
+fn collect_footnote_entries(strip: &Strip, marks: &Marks, dom: &Dom) -> Vec<FootnoteEntry> {
+    let mut entries = Vec::with_capacity(strip.footnotes.len());
+    for (index, item) in strip.footnotes.iter().enumerate() {
+        let mut earliest_bottom: Option<f32> = None;
+        for &cite_node in &item.citations {
+            let after = dom.following_outside(cite_node, dom.root());
+            if let Some(mark) = marks.within(cite_node, after).first() {
+                let bottom = mark.unit.1;
+                earliest_bottom = Some(earliest_bottom.map_or(bottom, |prev| prev.min(bottom)));
+            }
+        }
+        if let Some(cite_bottom) = earliest_bottom {
+            entries.push(FootnoteEntry {
+                index,
+                cite_bottom,
+                height: item.fragment.height,
+            });
+        }
+    }
+    entries
+}
+
 /// Cuts a strip into pages.
 fn cut(
     strip: &Fragment,
+    footnotes: &[FootnoteEntry],
     room: &Room,
     mode: WritingMode,
     setups: &mut Setups<'_>,
     cancel: &CancelToken,
 ) -> Result<Vec<Page>, Cancelled> {
-    let slicer = Slicer::new(strip, room.height.unwrap_or(f32::INFINITY));
+    let slicer =
+        Slicer::new(strip, room.height.unwrap_or(f32::INFINITY)).with_footnotes(footnotes.to_vec());
     let is_single = matches!(setups.sizing, PageSizing::Fixed { .. });
     let mut pages: Vec<Page> = Vec::new();
     let mut cursor = Some(Cursor::default());
@@ -983,14 +1143,19 @@ fn cut(
         });
         let height = setup.room(mode).1.filter(|_| !is_single);
         let (slice, next) = slicer.slice(from, height.unwrap_or(f32::INFINITY));
+        let page_footnotes = slicer.footnotes_in(&slice);
         let mut size = setup.size;
         if setup.is_endless {
             let edges = setup.edges();
+            let fn_extra = slicer.footnote_height(slice.main.shown, slice.main.bottom);
             if mode.is_vertical() {
                 // The lines have the length that a page is wide.
-                size = (slice.height() + edges.width(), room.width + edges.height());
+                size = (
+                    slice.height() + fn_extra + edges.width(),
+                    room.width + edges.height(),
+                );
             } else {
-                size.1 = slice.height() + edges.height();
+                size.1 = slice.height() + fn_extra + edges.height();
             }
             size = (size.0.max(SIDES.0), size.1.max(SIDES.0));
         }
@@ -998,6 +1163,7 @@ fn cut(
             setup,
             size,
             slice: Some(slice),
+            footnotes: page_footnotes,
         });
         cursor = next.filter(|_| !is_single);
         let is_next_left = pages.len() % 2 == 1;
@@ -1017,6 +1183,7 @@ fn cut(
                 size: setup.size,
                 setup,
                 slice: None,
+                footnotes: Vec::new(),
             });
         }
     }

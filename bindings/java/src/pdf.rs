@@ -5,26 +5,38 @@
 use std::sync::{Arc, Mutex};
 
 use jni::EnvUnowned;
-use jni::objects::{JByteArray, JClass, JFloatArray, JIntArray, JLongArray, JString};
+use jni::objects::{JByteArray, JClass, JFloatArray, JIntArray, JLongArray, JObjectArray, JString};
 use jni::sys::{jboolean, jdouble, jfloat, jint, jlong};
 use rupdf::{Conformance, Document, OpenOptions, PdfALevel, PdfUaLevel, validate_pdf};
 use rupdf_barcode::{
     BarcodeFormat, DecodeOptions as BarcodeDecodeOptions, EncodeOptions as BarcodeEncodeOptions,
     decode_page, decode_pixmap, encode,
 };
-use rupdf_core::{CancelToken, Matrix, Rect};
-use rupdf_font::FontLibrary;
+use rupdf_color::ColorSpace;
+use rupdf_core::{CancelToken, IntRect, Matrix, Rect};
+use rupdf_display::{FillRule, LineCap, LineJoin, OutlineItem, ReplayOptions};
+use rupdf_font::{FontFormat, FontLibrary, WritingMode};
 use rupdf_ocr::{OcrEngine, OcrOptions, TemplateOcrEngine};
-use rupdf_pdf::content::{Recolorer, Sanitizer, TargetColors, TextOutliner, rewrite_pages};
+use rupdf_pdf::content::{
+    LayerState, LayerVisibility, Layers, Operation, OperationParser, PaintTarget, PathPainting,
+    Properties, Recolorer, Sanitizer, TargetColors, TextItem, TextOutliner, rewrite_pages,
+    write_operations,
+};
 use rupdf_pdf::interactive::{
     Annotation, AnnotationEdit, AnnotationFlags, AnnotationKind, Appearances, Border, Color,
-    FieldKind, FieldValue, Form, FormEdit, WritePolicy, annotations, delete_annotation,
-    make_editable,
+    FieldKind, FieldValue, Form, FormEdit, InteractiveAppearances, RefusingFormHost, ScriptConfig,
+    ScriptEngine, ScriptMode, WritePolicy, annotations, delete_annotation, make_editable,
 };
 use rupdf_pdf::protect::{
-    BakeOptions, Certificate, ExportOptions, ImportOptions, KeySigner, RedactOptions, SignOptions,
-    VerifyOptions, apply_redact_annotations, bake, clear_signature, export_xfdf, import_xfdf,
-    sign_document, verify, verify_signature,
+    BakeOptions, Certificate, Collection, CollectionView, DeduplicateOptions, EmbedInvoiceOptions,
+    ExportOptions, FormFontPolicy, HorizontalOrder, ImageClassSettings, ImageCompression,
+    ImageRewriteOptions, ImageSubSettings, ImportOptions, InvoiceProfile, InvoiceStandard,
+    KeepLarger, KeySigner, PageBox, PosterOptions, RecolorOptions, RedactImageMode, RedactOptions,
+    RedactOverlay, ResubsetOptions, SignOptions, StreamDeduplication, TrimOptions, TrimOutside,
+    VerifyOptions, VerticalOrder, apply_redact_annotations, audit, bake, clear_signature,
+    deduplicate, embed_invoice, export_fdf, export_xfdf, import_fdf, import_xfdf, list_attachments,
+    poster, recolor, remove_attachment, remove_collection, resubset_fonts, rewrite_images,
+    set_collection, set_outline, sign_document, verify, verify_signature,
 };
 use rupdf_pdf::resource::LoaderOptions;
 use rupdf_pdf::syntax::write::{
@@ -32,22 +44,27 @@ use rupdf_pdf::syntax::write::{
     write as write_pdf_file,
 };
 use rupdf_pdf::syntax::{
-    Dict, Edit, File as PdfFile, FileSpec, Graft, Name, ObjRef, Object as PdfObject, PdfString,
-    Stream,
+    Dict, Edit, File as PdfFile, FileSpec, Name, ObjRef, Object as PdfObject, PdfString, Stream,
+};
+use rupdf_pdf::writer::{
+    OcrLayerOptions, OcrLine, OcrPage, OcrWord, PdfBuilder, StandardFont, add_ocr_layer_to_page,
 };
 use rupdf_reflow::OpenOptions as ReflowOpenOptions;
 use rupdf_reflow::html::{Fit, HtmlSource, NodeId, Story};
+use rupdf_render::{PixelFormat, Pixmap, RasterDevice, RenderOptions};
 use serde::Serialize;
 
 use crate::convert::{
-    index_from_jint, matrix_from_coords, new_byte_array, new_float_array, new_jstring,
-    new_long_array, quad_to_array, read_bytes, read_floats, read_ints, read_opt_string,
-    read_string, rect_from_coords, rect_to_array, to_json_jstring, usize_to_jint,
+    OutlineDto, index_from_jint, matrix_from_coords, new_byte_array, new_float_array,
+    new_int_array, new_jstring, new_long_array, new_string_array, quad_to_array, read_bytes,
+    read_floats, read_ints, read_opt_string, read_string, rect_from_coords, rect_to_array,
+    to_json_jstring, usize_to_jint,
 };
 use crate::doc::replay_list_to_device;
 use crate::error::{BindingResult, JniBindingError, ThrowRuPdfException};
 use crate::handles::{
-    DocumentSession, HandleEntry, PdfAnnotationHandle, PdfObjectHandle, global_handles,
+    DocumentSession, GraftSession, HandleEntry, PdfAnnotationHandle, PdfObjectHandle,
+    PdfSnapshotHistory, global_handles,
 };
 
 // ---------------------------------------------------------------------------
@@ -329,6 +346,9 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfBake<'local>(
             let mut opts = BakeOptions::default();
             opts.annotations = bake_annots;
             opts.forms = bake_widgets;
+            opts.appearance_builder = Some(Arc::new(InteractiveAppearances::new(
+                LoaderOptions::default(),
+            )));
             let (updated, _) = bake(&file, &opts, &CancelToken::new())?;
             commit_pdf_file(doc_handle, updated, "bake")
         })
@@ -954,26 +974,26 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectReadStream<'local>(
 // PDFGraftMap
 // ---------------------------------------------------------------------------
 
-/// Creates a `PDFGraftMap` copying objects from `src_doc_handle`.
+/// Creates a `PDFGraftMap` bound to `owner_doc_handle` (usable as either source or destination).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfGraftMapNew<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
-    src_doc_handle: jlong,
+    owner_doc_handle: jlong,
 ) -> jlong {
     unowned_env
         .with_env(|_env| -> BindingResult<jlong> {
-            let src = pdf_file_of(src_doc_handle)?;
+            let _ = pdf_file_of(owner_doc_handle)?;
             Ok(
                 global_handles().insert(HandleEntry::PdfGraftMap(Arc::new(Mutex::new(
-                    Graft::new(&src),
+                    GraftSession::new(owner_doc_handle),
                 )))),
             )
         })
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Grafts 0-based page `src_page` into `dst_doc_handle` before `dst_at` (`< 0` appends).
+/// Grafts 0-based page `src_page` from the graft map's owner into `dst_doc_handle` before `dst_at` (`< 0` appends).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfGraftPage<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -986,19 +1006,127 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfGraftPage<'local>(
     unowned_env
         .with_env(|_env| -> BindingResult<()> {
             let page_idx = index_from_jint(src_page, "srcPage")?;
+            let graft = global_handles().graft_map(graft_handle)?;
+            let src_doc_handle = graft.lock().expect("graft lock poisoned").owner_doc;
+            let src_file = pdf_file_of(src_doc_handle)?;
             let dst_file = pdf_file_of(dst_doc_handle)?;
             let pos = if dst_at < 0 {
                 dst_file.page_count()
             } else {
                 (dst_at as usize).min(dst_file.page_count())
             };
-            let graft = global_handles().graft_map(graft_handle)?;
             let mut edit = Edit::new(&dst_file);
             graft
                 .lock()
                 .expect("graft lock poisoned")
+                .get_or_create(src_doc_handle, &src_file, dst_doc_handle)
                 .pages(&mut edit, &[page_idx], pos)?;
             commit_pdf_file(dst_doc_handle, edit.commit(), "graft page")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Copies a `PDFObject` from `src_doc_handle` into `dst_doc_handle` via `graft_handle`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfGraftObject<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    graft_handle: jlong,
+    src_doc_handle: jlong,
+    dst_doc_handle: jlong,
+    obj_handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let entry = global_handles()
+                .pdf_object(obj_handle)?
+                .lock()
+                .expect("pdf object lock poisoned")
+                .clone();
+            let effective_src = if src_doc_handle > 0 {
+                src_doc_handle
+            } else {
+                entry.doc_handle.unwrap_or(dst_doc_handle)
+            };
+            let src_file = pdf_file_of(effective_src)?;
+            let dst_file = pdf_file_of(dst_doc_handle)?;
+            let to_copy = match entry.obj_ref {
+                Some(r) => PdfObject::Reference(r),
+                None => entry.object,
+            };
+            let mut edit = Edit::new(&dst_file);
+            let copied = if graft_handle > 0 {
+                let graft = global_handles().graft_map(graft_handle)?;
+                let mut guard = graft.lock().expect("graft lock poisoned");
+                guard
+                    .get_or_create(effective_src, &src_file, dst_doc_handle)
+                    .object(&mut edit, &to_copy)
+            } else {
+                let mut one_off = rupdf_pdf::syntax::Graft::new(&src_file);
+                one_off.object(&mut edit, &to_copy)
+            };
+            let updated = edit.commit();
+            let obj_ref = copied.as_reference();
+            let stored = match obj_ref {
+                Some(id) => updated.object(id),
+                None => copied,
+            };
+            commit_pdf_file(dst_doc_handle, updated, "graft object")?;
+            Ok(insert_pdf_object(Some(dst_doc_handle), obj_ref, stored))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Grafts or merges (`merge_structures == true`) `src_page` (`< 0` = all pages) from `src_doc_handle` into `dst_doc_handle`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfGraftPagesFrom<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    graft_handle: jlong,
+    src_doc_handle: jlong,
+    dst_doc_handle: jlong,
+    dst_at: jint,
+    src_page: jint,
+    merge_structures: jboolean,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let src_file = pdf_file_of(src_doc_handle)?;
+            let dst_file = pdf_file_of(dst_doc_handle)?;
+            let pages: Vec<usize> = if src_page < 0 {
+                (0..src_file.page_count()).collect()
+            } else {
+                vec![index_from_jint(src_page, "srcPage")?]
+            };
+            let pos = if dst_at < 0 {
+                dst_file.page_count()
+            } else {
+                (dst_at as usize).min(dst_file.page_count())
+            };
+            let mut edit = Edit::new(&dst_file);
+            if graft_handle > 0 {
+                let graft = global_handles().graft_map(graft_handle)?;
+                let mut guard = graft.lock().expect("graft lock poisoned");
+                let g = guard.get_or_create(src_doc_handle, &src_file, dst_doc_handle);
+                if merge_structures {
+                    g.merge_pages(&mut edit, &pages, pos)?;
+                } else {
+                    g.pages(&mut edit, &pages, pos)?;
+                }
+            } else {
+                let mut one_off = rupdf_pdf::syntax::Graft::new(&src_file);
+                if merge_structures {
+                    one_off.merge_pages(&mut edit, &pages, pos)?;
+                } else {
+                    one_off.pages(&mut edit, &pages, pos)?;
+                }
+            }
+            let op_name = if merge_structures {
+                "merge pages"
+            } else {
+                "graft page"
+            };
+            commit_pdf_file(dst_doc_handle, edit.commit(), op_name)
         })
         .resolve::<ThrowRuPdfException>();
 }
@@ -1900,10 +2028,2285 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_ocrRecognizePixmapJson<'local
 }
 
 // ---------------------------------------------------------------------------
+// Extended PDFDocument, PDFObject, PDFPage, and PDFProcessor JNI entry points
+// ---------------------------------------------------------------------------
+
+/// Allocates a new indirect null object inside `doc_handle` and returns its `PDFObject` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfCreateObject<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let file = pdf_file_of(doc_handle)?;
+            let mut edit = Edit::new(&file);
+            let id = edit.add(PdfObject::Null);
+            commit_pdf_file(doc_handle, edit.commit(), "create object")?;
+            Ok(insert_pdf_object(
+                Some(doc_handle),
+                Some(id),
+                PdfObject::Null,
+            ))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Deletes indirect object `obj_num` from `doc_handle`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfDeleteObject<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    obj_num: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let num = u32::try_from(obj_num).map_err(|_| {
+                JniBindingError::InvalidArgument("object number must be positive".into())
+            })?;
+            let file = pdf_file_of(doc_handle)?;
+            let mut edit = Edit::new(&file);
+            edit.delete(ObjRef::new(num, 0));
+            commit_pdf_file(doc_handle, edit.commit(), "delete object")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Creates an indirect `PDFObject` handle referencing `(obj_num, obj_gen)` in `doc_handle`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfNewIndirect<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    obj_num: jint,
+    obj_gen: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let num = u32::try_from(obj_num).map_err(|_| {
+                JniBindingError::InvalidArgument("object number must be non-negative".into())
+            })?;
+            let generation = u16::try_from(obj_gen.max(0)).unwrap_or(0);
+            let id = ObjRef::new(num, generation);
+            let file = pdf_file_of(doc_handle)?;
+            let obj = file.object(id);
+            Ok(insert_pdf_object(Some(doc_handle), Some(id), obj))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Finds the page dictionary of 0-based `page_index` as a `PDFObject` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfFindPage<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    page_index: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let idx = index_from_jint(page_index, "pageIndex")?;
+            let file = pdf_file_of(doc_handle)?;
+            let page = file.page(idx)?;
+            let obj = PdfObject::from(page.to_standalone_dict());
+            Ok(insert_pdf_object(Some(doc_handle), page.id(), obj))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Inserts a `PDFObject` page dictionary before `at` (`< 0` appends) and returns its indirect handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfInsertPageObject<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    at: jint,
+    page_obj_handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let resolved = resolve_pdf_object(page_obj_handle)?;
+            let mut dict = resolved
+                .as_dict()
+                .ok_or_else(|| {
+                    JniBindingError::InvalidArgument("page PDFObject must be a dictionary".into())
+                })?
+                .clone();
+            if !dict.contains_key("MediaBox") {
+                dict.set(
+                    "MediaBox",
+                    vec![
+                        PdfObject::from(0.0_f64),
+                        PdfObject::from(0.0_f64),
+                        PdfObject::from(612.0_f64),
+                        PdfObject::from(792.0_f64),
+                    ],
+                );
+            }
+            if !dict.contains_key("Resources") {
+                dict.set("Resources", Dict::new());
+            }
+            let file = pdf_file_of(doc_handle)?;
+            let pos = if at < 0 {
+                file.page_count()
+            } else {
+                (at as usize).min(file.page_count())
+            };
+            let mut edit = Edit::new(&file);
+            let id = edit.insert_page(pos, dict)?;
+            let updated = edit.commit();
+            let stored = updated.object(id);
+            commit_pdf_file(doc_handle, updated, "insert page")?;
+            Ok(insert_pdf_object(Some(doc_handle), Some(id), stored))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Moves 0-based page `from` to 0-based position `to`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfMovePage<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    from: jint,
+    to: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let src = index_from_jint(from, "from")?;
+            let file = pdf_file_of(doc_handle)?;
+            let count = file.page_count();
+            if src >= count {
+                return Err(JniBindingError::InvalidArgument(format!(
+                    "page index {src} out of range (0..{count})"
+                )));
+            }
+            let dst = if to < 0 {
+                count.saturating_sub(1)
+            } else {
+                (to as usize).min(count.saturating_sub(1))
+            };
+            if src == dst {
+                return Ok(());
+            }
+            let mut order: Vec<usize> = (0..count).collect();
+            let item = order.remove(src);
+            order.insert(dst, item);
+            let mut edit = Edit::new(&file);
+            edit.rearrange_pages(&order)?;
+            commit_pdf_file(doc_handle, edit.commit(), "move page")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Adds an already-encoded raw stream with optional `dict_handle` to `doc_handle`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddRawStream<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    dict_handle: jlong,
+    raw_data: JByteArray<'local>,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> BindingResult<jlong> {
+            let bytes = read_bytes(env, &raw_data, "rawData")?;
+            let mut dict = if dict_handle > 0 {
+                resolve_pdf_object(dict_handle)?
+                    .as_dict()
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Dict::new()
+            };
+            dict.set("Length", i64::try_from(bytes.len()).unwrap_or(i64::MAX));
+            let stream_obj = PdfObject::from(Stream::new(dict, bytes));
+            let file = pdf_file_of(doc_handle)?;
+            let mut edit = Edit::new(&file);
+            let obj_ref = edit.add(stream_obj.clone());
+            commit_pdf_file(doc_handle, edit.commit(), "add raw stream")?;
+            Ok(insert_pdf_object(
+                Some(doc_handle),
+                Some(obj_ref),
+                stream_obj,
+            ))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Embeds an `Image` into `doc_handle` as an indirect `/XObject` `/Image` and returns its `PDFObject` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddImage<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    image_handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let image = global_handles().image(image_handle)?;
+            let file = pdf_file_of(doc_handle)?;
+            let before: std::collections::HashSet<u32> =
+                file.object_ids().into_iter().map(|r| r.number).collect();
+            let mut builder = PdfBuilder::from_file(&file);
+            let _ = builder.add_image(&image)?;
+            let updated = builder.commit()?;
+            let found_ref = updated
+                .object_ids()
+                .into_iter()
+                .find(|id| {
+                    !before.contains(&id.number)
+                        && updated.object(*id).as_stream().is_some_and(|s| {
+                            s.dict
+                                .get("Subtype")
+                                .and_then(PdfObject::as_name)
+                                .is_some_and(|n| *n == "Image")
+                        })
+                })
+                .ok_or_else(|| {
+                    JniBindingError::InvalidArgument("failed to locate embedded image".into())
+                })?;
+            let obj = updated.object(found_ref);
+            commit_pdf_file(doc_handle, updated, "add image")?;
+            Ok(insert_pdf_object(Some(doc_handle), Some(found_ref), obj))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Embeds a `Font` into `doc_handle` (`mode`: `0`=simple, `1`=CID Type0, `2`=CJK Type0) and returns its `PDFObject` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddFont<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    font_handle: jlong,
+    mode: jint,
+    encoding_or_ordering: JString<'local>,
+    vertical: jboolean,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> BindingResult<jlong> {
+            let font = global_handles().font(font_handle)?;
+            let extra = read_opt_string(env, &encoding_or_ordering)?;
+            let file = pdf_file_of(doc_handle)?;
+
+            if mode == 0
+                && let Some(std_font) = match_standard_font(font.name())
+            {
+                let before: std::collections::HashSet<u32> =
+                    file.object_ids().into_iter().map(|r| r.number).collect();
+                let mut builder = PdfBuilder::from_file(&file);
+                let _ = builder.add_standard_font(std_font)?;
+                let mut updated = builder.commit()?;
+                let fref = updated
+                    .object_ids()
+                    .into_iter()
+                    .find(|id| !before.contains(&id.number))
+                    .ok_or_else(|| {
+                        JniBindingError::InvalidArgument("failed to allocate standard font".into())
+                    })?;
+                if let Some(enc) = extra.as_deref().filter(|s| !s.is_empty()) {
+                    let mut edit = Edit::new(&updated);
+                    edit.update_dict(fref, |d| d.set("Encoding", PdfObject::name(enc)))?;
+                    updated = edit.commit();
+                }
+                let obj = updated.object(fref);
+                commit_pdf_file(doc_handle, updated, "add simple font")?;
+                return Ok(insert_pdf_object(Some(doc_handle), Some(fref), obj));
+            }
+
+            let mut edit = Edit::new(&file);
+            let ps_name: String = font
+                .name()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let base_name = if ps_name.is_empty() {
+                "EmbeddedFont".to_owned()
+            } else {
+                ps_name
+            };
+            let bbox = font.bbox();
+            let mut desc = Dict::new();
+            desc.set("Type", PdfObject::name("FontDescriptor"));
+            desc.set("FontName", PdfObject::name(&base_name));
+            let mut flags = 32_i64;
+            if font.is_monospace() {
+                flags |= 1;
+            }
+            if font.is_serif() {
+                flags |= 2;
+            }
+            if font.is_italic() {
+                flags |= 64;
+            }
+            desc.set("Flags", flags);
+            desc.set(
+                "FontBBox",
+                vec![
+                    PdfObject::from(f64::from(bbox.x0 * 1000.0)),
+                    PdfObject::from(f64::from(bbox.y0 * 1000.0)),
+                    PdfObject::from(f64::from(bbox.x1 * 1000.0)),
+                    PdfObject::from(f64::from(bbox.y1 * 1000.0)),
+                ],
+            );
+            desc.set("ItalicAngle", if font.is_italic() { -12 } else { 0 });
+            desc.set("Ascent", (font.ascent() * 1000.0).round() as i64);
+            desc.set("Descent", (font.descent() * 1000.0).round() as i64);
+            desc.set("CapHeight", (font.ascent() * 700.0).round() as i64);
+            desc.set("StemV", if font.is_bold() { 120 } else { 80 });
+
+            if let Some(program) = font.to_bytes() {
+                let mut stream_dict = Dict::new();
+                match font.format() {
+                    FontFormat::TrueType => {
+                        stream_dict
+                            .set("Length1", i64::try_from(program.len()).unwrap_or(i64::MAX));
+                        let ff_ref = edit.add(Stream::new(stream_dict, program));
+                        desc.set("FontFile2", ff_ref);
+                    }
+                    FontFormat::OpenTypeCff => {
+                        stream_dict.set("Subtype", PdfObject::name("OpenType"));
+                        let ff_ref = edit.add(Stream::new(stream_dict, program));
+                        desc.set("FontFile3", ff_ref);
+                    }
+                    FontFormat::Cff => {
+                        stream_dict.set("Subtype", PdfObject::name("Type1C"));
+                        let ff_ref = edit.add(Stream::new(stream_dict, program));
+                        desc.set("FontFile3", ff_ref);
+                    }
+                    FontFormat::Type1 => {}
+                }
+            }
+            let desc_ref = edit.add(desc);
+
+            let font_ref = if mode == 0 {
+                let mut fdict = Dict::new();
+                fdict.set("Type", PdfObject::name("Font"));
+                let subtype = match font.format() {
+                    FontFormat::TrueType => "TrueType",
+                    _ => "Type1",
+                };
+                fdict.set("Subtype", PdfObject::name(subtype));
+                fdict.set("BaseFont", PdfObject::name(&base_name));
+                fdict.set("FontDescriptor", desc_ref);
+                let enc = extra
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("WinAnsiEncoding");
+                fdict.set("Encoding", PdfObject::name(enc));
+                edit.add(fdict)
+            } else {
+                let ordering = if mode == 2 {
+                    extra
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Identity")
+                } else {
+                    "Identity"
+                };
+                let registry = if ordering == "Identity" {
+                    "Adobe"
+                } else {
+                    "Adobe"
+                };
+                let mut sys_info = Dict::new();
+                sys_info.set("Registry", PdfString::from_text(registry));
+                sys_info.set("Ordering", PdfString::from_text(ordering));
+                sys_info.set("Supplement", 0);
+
+                let mut cid_dict = Dict::new();
+                cid_dict.set("Type", PdfObject::name("Font"));
+                let cid_subtype = match font.format() {
+                    FontFormat::TrueType => "CIDFontType2",
+                    _ => "CIDFontType0",
+                };
+                cid_dict.set("Subtype", PdfObject::name(cid_subtype));
+                cid_dict.set("BaseFont", PdfObject::name(&base_name));
+                cid_dict.set("CIDSystemInfo", sys_info);
+                cid_dict.set("FontDescriptor", desc_ref);
+                cid_dict.set("DW", 1000);
+                if cid_subtype == "CIDFontType2" {
+                    cid_dict.set("CIDToGIDMap", PdfObject::name("Identity"));
+                }
+                let cid_ref = edit.add(cid_dict);
+
+                let mut type0 = Dict::new();
+                type0.set("Type", PdfObject::name("Font"));
+                type0.set("Subtype", PdfObject::name("Type0"));
+                type0.set("BaseFont", PdfObject::name(&base_name));
+                let cmap_name = if vertical { "Identity-V" } else { "Identity-H" };
+                type0.set("Encoding", PdfObject::name(cmap_name));
+                type0.set("DescendantFonts", vec![PdfObject::Reference(cid_ref)]);
+                edit.add(type0)
+            };
+
+            let updated = edit.commit();
+            let stored = updated.object(font_ref);
+            commit_pdf_file(doc_handle, updated, "add font")?;
+            Ok(insert_pdf_object(Some(doc_handle), Some(font_ref), stored))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+fn match_standard_font(name: &str) -> Option<StandardFont> {
+    match name {
+        "Helvetica" | "Helv" => Some(StandardFont::Helvetica),
+        "Helvetica-Bold" | "HeBo" => Some(StandardFont::HelveticaBold),
+        "Helvetica-Oblique" => Some(StandardFont::HelveticaOblique),
+        "Helvetica-BoldOblique" => Some(StandardFont::HelveticaBoldOblique),
+        "Times-Roman" | "TiRo" => Some(StandardFont::TimesRoman),
+        "Times-Bold" => Some(StandardFont::TimesBold),
+        "Times-Italic" => Some(StandardFont::TimesItalic),
+        "Times-BoldItalic" => Some(StandardFont::TimesBoldItalic),
+        "Courier" | "Cour" => Some(StandardFont::Courier),
+        "Courier-Bold" => Some(StandardFont::CourierBold),
+        "Courier-Oblique" => Some(StandardFont::CourierOblique),
+        "Courier-BoldOblique" => Some(StandardFont::CourierBoldOblique),
+        "Symbol" => Some(StandardFont::Symbol),
+        "ZapfDingbats" | "ZaDb" => Some(StandardFont::ZapfDingbats),
+        _ => None,
+    }
+}
+
+/// Returns `[isEncrypted, wasRepaired, hasAcroForm, hasXfa, isJsEnabled, isJournalEnabled, undoSteps, redoSteps]`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfDocFlags<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+) -> JIntArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JIntArray<'local>> {
+            let doc = global_handles().document(doc_handle)?;
+            let guard = doc.lock().expect("document lock poisoned");
+            let file = guard
+                .document
+                .pdf_file()
+                .ok_or(JniBindingError::RuPdf(rupdf::Error::NotPdf))?;
+            let form = Form::new(file);
+            let (undo_steps, redo_steps) = guard
+                .history
+                .as_ref()
+                .map_or((0, 0), |h| (h.undo_steps(), h.redo_steps()));
+            let out = [
+                i32::from(file.is_encrypted()),
+                i32::from(file.was_repaired()),
+                i32::from(form.has_form()),
+                i32::from(form.has_xfa()),
+                i32::from(guard.js_enabled),
+                i32::from(guard.journal_enabled),
+                usize_to_jint(undo_steps),
+                usize_to_jint(redo_steps),
+            ];
+            new_int_array(env, &out)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Controls journal state (`0`=enableJournal, `1`=disableJournal, `2`=beginImplicitOp, `3`=endImplicitOp).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfJournalControl<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    op: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let doc = global_handles().document(doc_handle)?;
+            let mut guard = doc.lock().expect("document lock poisoned");
+            match op {
+                0 => {
+                    guard.journal_enabled = true;
+                    if guard.history.is_none()
+                        && let Some(file) = guard.document.pdf_file().cloned()
+                    {
+                        guard.history = Some(PdfSnapshotHistory::new(file));
+                    }
+                }
+                1 => {
+                    guard.journal_enabled = false;
+                    guard.implicit_operation = false;
+                    guard.pending_operation = None;
+                    if let Some(file) = guard.document.pdf_file().cloned() {
+                        guard.history = Some(PdfSnapshotHistory::new(file));
+                    }
+                }
+                2 => {
+                    guard.implicit_operation = true;
+                }
+                3 => {
+                    guard.implicit_operation = false;
+                    guard.pending_operation = None;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Returns the operation name of the next undo (`redo == false`) or redo (`redo == true`) step.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfJournalOpName<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    redo: jboolean,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JString<'local>> {
+            let doc = global_handles().document(doc_handle)?;
+            let guard = doc.lock().expect("document lock poisoned");
+            let name = guard
+                .history
+                .as_ref()
+                .and_then(|h| if redo { h.redo_name() } else { h.undo_name() })
+                .unwrap_or("");
+            new_jstring(env, name)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Runs `/AcroForm /CO` calculation scripts across all calculated fields and updates appearances.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfCalculate<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let file = pdf_file_of(doc_handle)?;
+            let mut config = ScriptConfig::default();
+            config.mode = ScriptMode::Enabled;
+            let mut engine = ScriptEngine::new(
+                &file,
+                Appearances::new(LoaderOptions::default()),
+                config,
+                RefusingFormHost,
+            )?;
+            let updated_names = engine.calculate_all()?;
+            if !updated_names.is_empty() {
+                let updated_file = engine.commit()?;
+                commit_pdf_file(doc_handle, updated_file, "calculate form")?;
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Applies `/Redact` annotations with custom options (`image_mode`: `0`=BlankPixels, `1`=Remove, `2`=Keep).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfRedactWithOptions<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    black_boxes: jboolean,
+    image_mode: jint,
+    overlay_text: JString<'local>,
+    repeat_overlay: jboolean,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let text_opt = read_opt_string(env, &overlay_text)?;
+            let doc = global_handles().document(doc_handle)?;
+            let pdf_doc = doc
+                .lock()
+                .expect("document lock poisoned")
+                .document
+                .as_pdf()
+                .cloned()
+                .ok_or(rupdf::Error::NotPdf)?;
+            let mut opts = RedactOptions::default();
+            opts.images = match image_mode {
+                1 => RedactImageMode::Remove,
+                2 => RedactImageMode::Keep,
+                _ => RedactImageMode::BlankPixels,
+            };
+            opts.default_overlay = if let Some(t) = text_opt.filter(|s| !s.is_empty()) {
+                let mut ov = RedactOverlay::with_text([0.0, 0.0, 0.0], t, [1.0, 1.0, 1.0]);
+                ov.repeat = repeat_overlay;
+                Some(ov)
+            } else if black_boxes {
+                Some(RedactOverlay::black())
+            } else {
+                None
+            };
+            let (updated, _) = apply_redact_annotations(
+                pdf_doc.file(),
+                pdf_doc.loader(),
+                &opts,
+                &CancelToken::new(),
+            )?;
+            commit_pdf_file(doc_handle, updated, "redact")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Rewrites and downsamples embedded images across a `PDFDocument`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfRewriteImages<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    target_dpi: jfloat,
+    threshold_dpi: jfloat,
+    jpeg_quality: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let doc = global_handles().document(doc_handle)?;
+            let pdf_doc = doc
+                .lock()
+                .expect("document lock poisoned")
+                .document
+                .as_pdf()
+                .cloned()
+                .ok_or(rupdf::Error::NotPdf)?;
+            let mut sub = ImageSubSettings::default();
+            if target_dpi > 0.0 {
+                let thresh = if threshold_dpi >= target_dpi {
+                    threshold_dpi
+                } else {
+                    target_dpi * 1.5
+                };
+                sub.target_dpi = Some(target_dpi);
+                sub.threshold_dpi = Some(thresh);
+            }
+            if jpeg_quality > 0 {
+                let q = u8::try_from(jpeg_quality.clamp(1, 100)).unwrap_or(75);
+                sub.compression = ImageCompression::Jpeg(q);
+            } else {
+                sub.compression = ImageCompression::Flate(6);
+            }
+            sub.keep_larger = KeepLarger::Never;
+            let mut opts = ImageRewriteOptions::default();
+            opts.color = ImageClassSettings::uniform(sub.clone());
+            opts.gray = ImageClassSettings::uniform(sub);
+            let (updated, _) =
+                rewrite_images(pdf_doc.file(), pdf_doc.loader(), &opts, &CancelToken::new())?;
+            commit_pdf_file(doc_handle, updated, "rewrite images")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Subsets all embedded `TrueType` and CFF fonts in `doc_handle` to used glyphs.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSubsetFonts<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    subset_form_fonts: jboolean,
+) -> JIntArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JIntArray<'local>> {
+            let doc = global_handles().document(doc_handle)?;
+            let pdf_doc = doc
+                .lock()
+                .expect("document lock poisoned")
+                .document
+                .as_pdf()
+                .cloned()
+                .ok_or(rupdf::Error::NotPdf)?;
+            let mut opts = ResubsetOptions::new();
+            if subset_form_fonts {
+                opts.form_fonts = FormFontPolicy::SubsetAll;
+            }
+            let (updated, report) =
+                resubset_fonts(pdf_doc.file(), pdf_doc.loader(), &opts, &CancelToken::new())?;
+            commit_pdf_file(doc_handle, updated, "subset fonts")?;
+            let saved = report.bytes_before.saturating_sub(report.bytes_after);
+            let out = [
+                usize_to_jint(report.fonts_inspected),
+                usize_to_jint(report.fonts_resubsetted),
+                usize_to_jint(saved),
+            ];
+            new_int_array(env, &out)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Deduplicates identical indirect objects and streams in `doc_handle`, returning `[mergedObjects, mergedStreams, savedBytes]`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfDeduplicate<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    include_streams: jboolean,
+) -> JIntArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JIntArray<'local>> {
+            let file = pdf_file_of(doc_handle)?;
+            let mut opts = DeduplicateOptions::default();
+            opts.streams = if include_streams {
+                StreamDeduplication::IncludeStreams
+            } else {
+                StreamDeduplication::NonStreamsOnly
+            };
+            let (updated, report) = deduplicate(&file, &opts, &CancelToken::new())?;
+            commit_pdf_file(doc_handle, updated, "deduplicate")?;
+            let out = [
+                usize_to_jint(report.merged_objects),
+                usize_to_jint(report.merged_streams),
+                usize_to_jint(report.saved_stream_bytes),
+            ];
+            new_int_array(env, &out)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Recolors all pages of `doc_handle` (`target_mode`: `0`=Gray, `1`=Rgb, `2`=Cmyk).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfRecolor<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    target_mode: jint,
+    strip_output_intents: jboolean,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let doc = global_handles().document(doc_handle)?;
+            let pdf_doc = doc
+                .lock()
+                .expect("document lock poisoned")
+                .document
+                .as_pdf()
+                .cloned()
+                .ok_or(rupdf::Error::NotPdf)?;
+            let target = match target_mode {
+                0 => TargetColors::Gray,
+                2 => TargetColors::Cmyk,
+                _ => TargetColors::Rgb,
+            };
+            let mut opts = RecolorOptions::new(target);
+            opts.strip_output_intents = strip_output_intents;
+            let updated = recolor(pdf_doc.file(), pdf_doc.loader(), &opts, &CancelToken::new())?;
+            commit_pdf_file(doc_handle, updated, "recolor")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Trims pages of `doc_handle` to `box_kind` (`0`=Media, `1`=Crop, `2`=Bleed, `3`=Trim, `4`=Art).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfTrim<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    box_kind: jint,
+    keep_outside_content: jboolean,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jint> {
+            let doc = global_handles().document(doc_handle)?;
+            let pdf_doc = doc
+                .lock()
+                .expect("document lock poisoned")
+                .document
+                .as_pdf()
+                .cloned()
+                .ok_or(rupdf::Error::NotPdf)?;
+            let mut opts = TrimOptions::default();
+            opts.box_kind = match box_kind {
+                0 => PageBox::Media,
+                2 => PageBox::Bleed,
+                3 => PageBox::Trim,
+                4 => PageBox::Art,
+                _ => PageBox::Crop,
+            };
+            if keep_outside_content {
+                opts.outside = TrimOutside::KeepContent;
+                opts.trim_annotations = TrimOutside::KeepContent;
+            }
+            let (updated, report) = rupdf_pdf::protect::trim(
+                pdf_doc.file(),
+                pdf_doc.loader(),
+                &opts,
+                &CancelToken::new(),
+            )?;
+            commit_pdf_file(doc_handle, updated, "trim")?;
+            Ok(usize_to_jint(report.pages_trimmed))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Splits pages of `doc_handle` into an `x_divs` by `y_divs` poster grid.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPoster<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    x_divs: jint,
+    y_divs: jint,
+    overlap: jfloat,
+    rtl: jboolean,
+    bottom_to_top: jboolean,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let x = u32::try_from(x_divs).map_err(|_| {
+                JniBindingError::InvalidArgument("xDivisions must be at least 1".into())
+            })?;
+            let y = u32::try_from(y_divs).map_err(|_| {
+                JniBindingError::InvalidArgument("yDivisions must be at least 1".into())
+            })?;
+            let file = pdf_file_of(doc_handle)?;
+            let mut opts = PosterOptions::new(x, y);
+            opts.overlap = overlap;
+            if rtl {
+                opts.horizontal = HorizontalOrder::RightToLeft;
+            }
+            if bottom_to_top {
+                opts.vertical = VerticalOrder::BottomToTop;
+            }
+            let updated = poster(&file, &opts, &CancelToken::new())?;
+            commit_pdf_file(doc_handle, updated, "poster")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Runs a structural byte-budget audit on `doc_handle` and returns JSON.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAuditJson<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    top_n: jint,
+) -> JString<'local> {
+    #[derive(Serialize)]
+    struct CategoryDto {
+        category: String,
+        object_count: usize,
+        total_bytes: usize,
+        share: f64,
+    }
+    #[derive(Serialize)]
+    struct AuditDto {
+        file_bytes: usize,
+        total_objects: usize,
+        reachable_objects: usize,
+        unused_objects: usize,
+        unused_bytes: usize,
+        xref_and_overhead_bytes: usize,
+        categories: Vec<CategoryDto>,
+    }
+
+    unowned_env
+        .with_env(|env| -> BindingResult<JString<'local>> {
+            let file = pdf_file_of(doc_handle)?;
+            let n = usize::try_from(top_n.max(0)).unwrap_or(10);
+            let rep = audit(&file, n, &CancelToken::new())?;
+            let dto = AuditDto {
+                file_bytes: rep.file_bytes,
+                total_objects: rep.total_objects,
+                reachable_objects: rep.reachable_objects,
+                unused_objects: rep.unused_objects,
+                unused_bytes: rep.unused_bytes,
+                xref_and_overhead_bytes: rep.xref_and_overhead_bytes,
+                categories: rep
+                    .categories
+                    .into_iter()
+                    .map(|c| CategoryDto {
+                        category: format!("{:?}", c.category),
+                        object_count: c.object_count,
+                        total_bytes: c.total_bytes,
+                        share: c.share,
+                    })
+                    .collect(),
+            };
+            to_json_jstring(env, &dto)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Exports form fields and annotations of `doc_handle` as FDF bytes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfExportFdf<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+) -> JByteArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JByteArray<'local>> {
+            let file = pdf_file_of(doc_handle)?;
+            let fdf = export_fdf(&file, &ExportOptions::default())?;
+            new_byte_array(env, &fdf)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Imports form fields and annotations from FDF bytes into `doc_handle`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfImportFdf<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    fdf_bytes: JByteArray<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let bytes = read_bytes(env, &fdf_bytes, "fdf")?;
+            let file = pdf_file_of(doc_handle)?;
+            let (updated, _) = import_fdf(&file, &bytes, &ImportOptions::default())?;
+            commit_pdf_file(doc_handle, updated, "import FDF")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Lists all embedded file attachments in `/Names /EmbeddedFiles` as JSON.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfListEmbeddedFilesJson<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+) -> JString<'local> {
+    #[derive(Serialize)]
+    struct EmbeddedFileDto {
+        key: String,
+        filename: String,
+        description: Option<String>,
+        mime_type: Option<String>,
+    }
+
+    unowned_env
+        .with_env(|env| -> BindingResult<JString<'local>> {
+            let file = pdf_file_of(doc_handle)?;
+            let items: Vec<EmbeddedFileDto> = list_attachments(&file)
+                .into_iter()
+                .map(|(key, spec)| EmbeddedFileDto {
+                    key,
+                    filename: spec.name,
+                    description: spec.description,
+                    mime_type: spec.mime_type,
+                })
+                .collect();
+            to_json_jstring(env, &items)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Extracts the raw payload bytes of an embedded file attachment by name.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfExtractEmbeddedFile<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    name: JString<'local>,
+) -> JByteArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JByteArray<'local>> {
+            let target = read_string(env, &name, "name")?;
+            let file = pdf_file_of(doc_handle)?;
+            let found = list_attachments(&file)
+                .into_iter()
+                .find(|(k, spec)| k == &target || spec.name == target)
+                .ok_or_else(|| {
+                    JniBindingError::InvalidArgument(format!("embedded file not found: {target}"))
+                })?;
+            let decoded = found.1.data(&file).ok_or_else(|| {
+                JniBindingError::InvalidArgument(format!("embedded file has no data: {target}"))
+            })?;
+            new_byte_array(env, &decoded.data)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Removes an embedded file attachment by name, returning `true` if removed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfDeleteEmbeddedFile<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    name: JString<'local>,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> BindingResult<jboolean> {
+            let target = read_string(env, &name, "name")?;
+            let file = pdf_file_of(doc_handle)?;
+            let (updated, removed) = remove_attachment(&file, &target);
+            if removed {
+                commit_pdf_file(doc_handle, updated, "delete embedded file")?;
+            }
+            Ok(removed)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Configures (`view_mode` `0..=3`) or removes (`view_mode < 0`) `/Catalog /Collection` portfolio view.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSetCollection<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    view_mode: jint,
+    initial_doc: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let initial = read_opt_string(env, &initial_doc)?;
+            let file = pdf_file_of(doc_handle)?;
+            let updated = if view_mode < 0 {
+                remove_collection(&file)
+            } else {
+                let mut col = Collection::default();
+                col.view = match view_mode {
+                    1 => CollectionView::Tile,
+                    2 => CollectionView::Hidden,
+                    3 => CollectionView::Custom,
+                    _ => CollectionView::Details,
+                };
+                col.initial_document = initial.filter(|s| !s.is_empty());
+                set_collection(&file, &col)
+            };
+            commit_pdf_file(doc_handle, updated, "set collection")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Embeds a `ZUGFeRD` / Factur-X / `XRechnung` / Order-X XML invoice (`standard_code`: `0`=FacturX, `1`=Zugferd2, `2`=Zugferd1, `3`=XRechnung, `4`=OrderX).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfEmbedInvoice<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    standard_code: jint,
+    profile_name: JString<'local>,
+    xml_bytes: JByteArray<'local>,
+    filename: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let xml = read_bytes(env, &xml_bytes, "xml")?;
+            let profile_opt = read_opt_string(env, &profile_name)?;
+            let fname_opt = read_opt_string(env, &filename)?;
+            let standard = match standard_code {
+                1 => InvoiceStandard::Zugferd2,
+                2 => InvoiceStandard::Zugferd1,
+                3 => InvoiceStandard::XRechnung,
+                4 => InvoiceStandard::OrderX,
+                _ => InvoiceStandard::FacturX,
+            };
+            let profile = match profile_opt.as_deref().filter(|s| !s.is_empty()) {
+                Some(p) => InvoiceProfile::from_guideline(p),
+                None => InvoiceProfile::En16931,
+            };
+            let mut opts = EmbedInvoiceOptions::new(standard, profile, xml);
+            opts.filename = fname_opt.filter(|s| !s.is_empty());
+            let file = pdf_file_of(doc_handle)?;
+            let updated = embed_invoice(&file, &opts)?;
+            commit_pdf_file(doc_handle, updated, "embed invoice")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Rasterizes `page_index`, runs OCR, and overlays an invisible searchable `3 Tr` OCR text layer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddOcrLayer<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    page_index: jint,
+    engine_handle: jlong,
+    dpi: jfloat,
+    language: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let idx = index_from_jint(page_index, "pageIndex")?;
+            let lang_opt = read_opt_string(env, &language)?;
+            let eff_dpi = if dpi.is_finite() && dpi >= 36.0 {
+                dpi
+            } else {
+                150.0
+            };
+            let scale = eff_dpi / 72.0;
+            let doc = global_handles()
+                .document(doc_handle)?
+                .lock()
+                .expect("document lock poisoned")
+                .document
+                .clone();
+            let page = doc.page(idx)?;
+            let bounds = page.bounds();
+            let list = page.display_list()?;
+            let w = ((bounds.width() * scale).ceil().max(1.0)) as i32;
+            let h = ((bounds.height() * scale).ceil().max(1.0)) as i32;
+            let mut pix = Pixmap::try_new(
+                IntRect::new(0, 0, w, h),
+                PixelFormat::new(ColorSpace::device_rgb()),
+            )?;
+            pix.fill(&[255, 255, 255]);
+            let mut dev = RasterDevice::new(pix, RenderOptions::default())?;
+            let mut replay = ReplayOptions::default();
+            replay.transform = Matrix::translate(-bounds.x0, -bounds.y0).scale(scale, scale);
+            list.replay(&mut dev, &replay)?;
+            let rendered = dev.finish()?;
+
+            let engine: Arc<dyn OcrEngine> = if engine_handle > 0 {
+                global_handles().ocr_engine(engine_handle)?
+            } else {
+                Arc::new(TemplateOcrEngine::builtin_latin())
+            };
+            let ocr_opts = match lang_opt.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(l) => OcrOptions::for_language(l)?,
+                None => OcrOptions::default(),
+            };
+            let recognized = engine.recognize_pixmap(&rendered, &ocr_opts)?;
+            let inv_scale = 1.0 / scale;
+            let map_rect = |r: Rect| {
+                Rect::new(
+                    bounds.x0 + r.x0 * inv_scale,
+                    bounds.y0 + r.y0 * inv_scale,
+                    bounds.x0 + r.x1 * inv_scale,
+                    bounds.y0 + r.y1 * inv_scale,
+                )
+            };
+            let lines: Vec<OcrLine> = recognized
+                .blocks
+                .iter()
+                .flat_map(|b| &b.lines)
+                .map(|line| OcrLine {
+                    words: line
+                        .words
+                        .iter()
+                        .map(|w| OcrWord {
+                            text: w.text.clone(),
+                            bounds: map_rect(w.bounds),
+                            baseline: None,
+                            confidence: Some(w.confidence),
+                        })
+                        .collect(),
+                    bounds: map_rect(line.bounds),
+                    language: lang_opt.clone(),
+                    writing_mode: WritingMode::Horizontal,
+                })
+                .collect();
+            let ocr_page = OcrPage {
+                lines,
+                bounds,
+                language: lang_opt,
+            };
+            let file = pdf_file_of(doc_handle)?;
+            let mut edit = Edit::new(&file);
+            add_ocr_layer_to_page(&mut edit, idx, &ocr_page, &OcrLayerOptions::new())?;
+            commit_pdf_file(doc_handle, edit.commit(), "add OCR layer")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Replaces the document `/Outlines` bookmark tree from a JSON array of [`OutlineDto`].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSetOutlineJson<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    outline_json: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let json = read_opt_string(env, &outline_json)?;
+            let items: Vec<OutlineItem> = match json.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(raw) => {
+                    let dtos: Vec<OutlineDto> = serde_json::from_str(raw)?;
+                    dtos.iter().map(OutlineDto::to_item).collect()
+                }
+                None => Vec::new(),
+            };
+            let file = pdf_file_of(doc_handle)?;
+            let updated = set_outline(&file, &items)?;
+            commit_pdf_file(doc_handle, updated, "set outline")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Lists all optional-content layers (`/OCProperties`) and their default visibility as JSON.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfLayersJson<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+) -> JString<'local> {
+    #[derive(Serialize)]
+    struct LayerDto {
+        index: usize,
+        obj_num: u32,
+        name: String,
+        visible: bool,
+    }
+
+    unowned_env
+        .with_env(|env| -> BindingResult<JString<'local>> {
+            let file = pdf_file_of(doc_handle)?;
+            let layers = Arc::new(Layers::read(&file));
+            let state = LayerState::new(Arc::clone(&layers));
+            let dtos: Vec<LayerDto> = layers
+                .layers()
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| LayerDto {
+                    index: idx,
+                    obj_num: l.id.number,
+                    name: l.name.clone(),
+                    visible: state.visibility(l.id) != Some(LayerVisibility::Hidden),
+                })
+                .collect();
+            to_json_jstring(env, &dtos)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Sets default visibility of an optional-content layer by 0-based `layer_index` (`>= 0`) or `layer_name`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSetLayerVisible<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    layer_index: jint,
+    layer_name: JString<'local>,
+    visible: jboolean,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let name_opt = read_opt_string(env, &layer_name)?;
+            let file = pdf_file_of(doc_handle)?;
+            let layers = Layers::read(&file);
+            let target = if layer_index >= 0 {
+                layers.layers().get(layer_index as usize)
+            } else if let Some(ref name) = name_opt {
+                layers.layers().iter().find(|l| &l.name == name)
+            } else {
+                None
+            };
+            let layer = target.ok_or_else(|| {
+                JniBindingError::InvalidArgument("optional content layer not found".into())
+            })?;
+            let id = layer.id;
+
+            let root = file.root();
+            let mut ocp = file
+                .get(&root, "OCProperties")
+                .as_dict()
+                .cloned()
+                .unwrap_or_default();
+            let mut d_dict = file.get(&ocp, "D").as_dict().cloned().unwrap_or_default();
+            let mut on_list: Vec<PdfObject> = file
+                .get(&d_dict, "ON")
+                .as_array()
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            let mut off_list: Vec<PdfObject> = file
+                .get(&d_dict, "OFF")
+                .as_array()
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            on_list.retain(|o| o.as_reference() != Some(id));
+            off_list.retain(|o| o.as_reference() != Some(id));
+            if visible {
+                on_list.push(PdfObject::Reference(id));
+            } else {
+                off_list.push(PdfObject::Reference(id));
+            }
+            d_dict.set("ON", on_list);
+            d_dict.set("OFF", off_list);
+            ocp.set("D", d_dict);
+            let mut edit = Edit::new(&file);
+            edit.update_root(|r| r.set("OCProperties", ocp));
+            commit_pdf_file(doc_handle, edit.commit(), "set layer visibility")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Counts signature fields (signed or unsigned) in `doc_handle`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfCountSignatures<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jint> {
+            let file = pdf_file_of(doc_handle)?;
+            let form_sigs = Form::new(&file)
+                .fields()
+                .into_iter()
+                .filter(|f| f.kind() == Some(FieldKind::Signature))
+                .count();
+            let verified_sigs =
+                verify(&file, &VerifyOptions::default()).map_or(0, |reports| reports.len());
+            Ok(usize_to_jint(form_sigs.max(verified_sigs)))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+// --- Extended PDFObject operations ---
+
+/// Returns `[kind, objNum, objGen, size]` for a `PDFObject`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectInfo<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JIntArray<'local>> {
+            let entry = global_handles()
+                .pdf_object(handle)?
+                .lock()
+                .expect("pdf object lock poisoned")
+                .clone();
+            let indirect = entry.obj_ref.or_else(|| entry.object.as_reference());
+            let (num, generation) = indirect.map_or((0, 0), |r| {
+                (
+                    i32::try_from(r.number).unwrap_or(i32::MAX),
+                    i32::from(r.generation),
+                )
+            });
+            let resolved = resolve_pdf_object(handle)?;
+            let (kind, size) = match &resolved {
+                PdfObject::Null => (0, 0),
+                PdfObject::Bool(_) => (1, 0),
+                PdfObject::Int(_) => (2, 0),
+                PdfObject::Real(_) => (3, 0),
+                PdfObject::String(s) => (4, s.as_bytes().len()),
+                PdfObject::Name(_) => (5, 0),
+                PdfObject::Array(items) => (6, items.len()),
+                PdfObject::Dict(dict) => (7, dict.len()),
+                PdfObject::Stream(stream) => (8, stream.dict.len()),
+                PdfObject::Reference(_) => (9, 0),
+            };
+            new_int_array(env, &[kind, num, generation, usize_to_jint(size)])
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Resolves an indirect `PDFObject` into a direct `PDFObject` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectResolve<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let owner = global_handles()
+                .pdf_object(handle)?
+                .lock()
+                .expect("pdf object lock poisoned")
+                .doc_handle;
+            let resolved = resolve_pdf_object(handle)?;
+            Ok(insert_pdf_object(owner, None, resolved))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Creates a `PDFObject` byte string from raw `byte[]`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectNewByteString<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    bytes: JByteArray<'local>,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> BindingResult<jlong> {
+            let raw = read_bytes(env, &bytes, "bytes")?;
+            let owner = (doc_handle > 0).then_some(doc_handle);
+            Ok(insert_pdf_object(
+                owner,
+                None,
+                PdfObject::String(PdfString::new(&raw)),
+            ))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns the raw byte slice of a string or name `PDFObject`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectAsBytes<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JByteArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JByteArray<'local>> {
+            let resolved = resolve_pdf_object(handle)?;
+            let bytes: Vec<u8> = match resolved {
+                PdfObject::String(s) => s.as_bytes().to_vec(),
+                PdfObject::Name(n) => n.as_bytes().to_vec(),
+                other => format!("{other:?}").into_bytes(),
+            };
+            new_byte_array(env, &bytes)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Lists all dictionary keys of a dictionary or stream `PDFObject`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectKeys<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JObjectArray<'local, JString<'local>> {
+    unowned_env
+        .with_env(
+            |env| -> BindingResult<JObjectArray<'local, JString<'local>>> {
+                let resolved = resolve_pdf_object(handle)?;
+                let keys: Vec<String> = match resolved {
+                    PdfObject::Dict(dict) => {
+                        dict.iter().map(|(k, _)| k.to_text().into_owned()).collect()
+                    }
+                    PdfObject::Stream(stream) => stream
+                        .dict
+                        .iter()
+                        .map(|(k, _)| k.to_text().into_owned())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                new_string_array(env, &keys)
+            },
+        )
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns `true` if a dictionary or stream `PDFObject` contains `key`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectContainsKey<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    key: JString<'local>,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> BindingResult<jboolean> {
+            let k = read_string(env, &key, "key")?;
+            let resolved = resolve_pdf_object(handle)?;
+            let has = match resolved {
+                PdfObject::Dict(dict) => dict.contains_key(&k),
+                PdfObject::Stream(stream) => stream.dict.contains_key(&k),
+                _ => false,
+            };
+            Ok(has)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Deletes `key` from a dictionary or stream `PDFObject` (persisting if indirect).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectDeleteKey<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    key: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let k = read_string(env, &key, "key")?;
+            mutate_pdf_object(handle, "delete PDF dictionary key", |obj| match obj {
+                PdfObject::Dict(dict) => {
+                    Arc::make_mut(dict).remove(&k);
+                    Ok(())
+                }
+                PdfObject::Stream(stream) => {
+                    Arc::make_mut(stream).dict.remove(&k);
+                    Ok(())
+                }
+                _ => Err(JniBindingError::InvalidArgument(
+                    "PDFObject is not a dictionary or stream".into(),
+                )),
+            })
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Replaces element at `index` in an array `PDFObject` (expanding with nulls if needed).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectPutIndex<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    index: jint,
+    val_handle: jlong,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let idx = index_from_jint(index, "index")?;
+            let val = object_value_to_store(val_handle)?;
+            mutate_pdf_object(handle, "put PDF array item", |obj| match obj {
+                PdfObject::Array(items) => {
+                    let vec = Arc::make_mut(items);
+                    if idx >= vec.len() {
+                        vec.resize(idx + 1, PdfObject::Null);
+                    }
+                    vec[idx] = val;
+                    Ok(())
+                }
+                _ => Err(JniBindingError::InvalidArgument(
+                    "PDFObject is not an array".into(),
+                )),
+            })
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Inserts element at `index` in an array `PDFObject`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectInsertIndex<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    index: jint,
+    val_handle: jlong,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let idx = index_from_jint(index, "index")?;
+            let val = object_value_to_store(val_handle)?;
+            mutate_pdf_object(handle, "insert PDF array item", |obj| match obj {
+                PdfObject::Array(items) => {
+                    let vec = Arc::make_mut(items);
+                    let pos = idx.min(vec.len());
+                    vec.insert(pos, val);
+                    Ok(())
+                }
+                _ => Err(JniBindingError::InvalidArgument(
+                    "PDFObject is not an array".into(),
+                )),
+            })
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Deletes element at `index` from an array `PDFObject`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectDeleteIndex<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    index: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let idx = index_from_jint(index, "index")?;
+            mutate_pdf_object(handle, "delete PDF array item", |obj| match obj {
+                PdfObject::Array(items) => {
+                    let vec = Arc::make_mut(items);
+                    if idx < vec.len() {
+                        vec.remove(idx);
+                    }
+                    Ok(())
+                }
+                _ => Err(JniBindingError::InvalidArgument(
+                    "PDFObject is not an array".into(),
+                )),
+            })
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Clears all entries from an array or dictionary `PDFObject`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectClear<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            mutate_pdf_object(handle, "clear PDFObject", |obj| match obj {
+                PdfObject::Array(items) => {
+                    Arc::make_mut(items).clear();
+                    Ok(())
+                }
+                PdfObject::Dict(dict) => {
+                    *Arc::make_mut(dict) = Dict::new();
+                    Ok(())
+                }
+                _ => Err(JniBindingError::InvalidArgument(
+                    "PDFObject is not an array or dictionary".into(),
+                )),
+            })
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Replaces the stream payload bytes of a stream `PDFObject` (`raw == false` strips existing `/Filter`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectWriteStream<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    data: JByteArray<'local>,
+    raw: jboolean,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let bytes = read_bytes(env, &data, "data")?;
+            mutate_pdf_object(handle, "write PDF stream", |obj| match obj {
+                PdfObject::Stream(stream) => {
+                    let mut dict = stream.dict.clone();
+                    if !raw {
+                        dict.remove("Filter");
+                        dict.remove("DecodeParms");
+                    }
+                    dict.set("Length", i64::try_from(bytes.len()).unwrap_or(i64::MAX));
+                    *obj = PdfObject::from(Stream::new(dict, bytes));
+                    Ok(())
+                }
+                PdfObject::Dict(dict) => {
+                    let mut d = (**dict).clone();
+                    if !raw {
+                        d.remove("Filter");
+                        d.remove("DecodeParms");
+                    }
+                    d.set("Length", i64::try_from(bytes.len()).unwrap_or(i64::MAX));
+                    *obj = PdfObject::from(Stream::new(d, bytes));
+                    Ok(())
+                }
+                _ => Err(JniBindingError::InvalidArgument(
+                    "PDFObject is not a stream or dictionary".into(),
+                )),
+            })
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+fn object_value_to_store(val_handle: jlong) -> BindingResult<PdfObject> {
+    let val_entry = global_handles()
+        .pdf_object(val_handle)?
+        .lock()
+        .expect("pdf object lock poisoned")
+        .clone();
+    Ok(match val_entry.obj_ref {
+        Some(r) => PdfObject::Reference(r),
+        None => val_entry.object,
+    })
+}
+
+fn mutate_pdf_object(
+    handle: jlong,
+    op_name: &str,
+    mutate: impl FnOnce(&mut PdfObject) -> BindingResult<()>,
+) -> BindingResult<()> {
+    let target_arc = global_handles().pdf_object(handle)?;
+    let mut guard = target_arc.lock().expect("pdf object lock poisoned");
+    if let (Some(dh), Some(id)) = (guard.doc_handle, guard.obj_ref) {
+        let file = pdf_file_of(dh)?;
+        guard.object = file.object(id);
+    }
+    mutate(&mut guard.object)?;
+    let updated_obj = guard.object.clone();
+    let owner = guard.doc_handle;
+    let obj_ref = guard.obj_ref;
+    drop(guard);
+    if let (Some(dh), Some(id)) = (owner, obj_ref) {
+        let file = pdf_file_of(dh)?;
+        let mut edit = Edit::new(&file);
+        edit.set(id, updated_obj);
+        commit_pdf_file(dh, edit.commit(), op_name)?;
+    }
+    Ok(())
+}
+
+// --- Extended PDFPage and PDFProcessor operations ---
+
+/// Returns the underlying page dictionary `PDFObject` handle of a `PDFPage`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageObject<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    page_handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let (page, doc_handle) = global_handles().page(page_handle)?;
+            let file = pdf_file_of(doc_handle)?;
+            let p = file.page(page.index())?;
+            Ok(insert_pdf_object(
+                Some(doc_handle),
+                p.id(),
+                PdfObject::from(p.to_standalone_dict()),
+            ))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns the clockwise `/Rotate` angle (`0`, `90`, `180`, `270`) of a `PDFPage`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageGetRotation<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    page_handle: jlong,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jint> {
+            let (page, doc_handle) = global_handles().page(page_handle)?;
+            let file = pdf_file_of(doc_handle)?;
+            let p = file.page(page.index())?;
+            Ok(p.geometry(&file).rotation().degrees())
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Sets the clockwise `/Rotate` angle (`0`, `90`, `180`, `270`) of a `PDFPage`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageSetRotation<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    page_handle: jlong,
+    rotation: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let (page, doc_handle) = global_handles().page(page_handle)?;
+            let file = pdf_file_of(doc_handle)?;
+            let p = file.page(page.index())?;
+            let id = p.id().ok_or_else(|| {
+                JniBindingError::InvalidArgument("page has no indirect dictionary".into())
+            })?;
+            let norm = rotation.rem_euclid(360);
+            let mut edit = Edit::new(&file);
+            edit.update_dict(id, |d| d.set("Rotate", i64::from(norm)))?;
+            commit_pdf_file(doc_handle, edit.commit(), "set page rotation")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Returns `[x0, y0, x1, y1]` of a named PDF page box (`MediaBox`, `CropBox`, `BleedBox`, `TrimBox`, `ArtBox`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageGetBox<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    page_handle: jlong,
+    box_name: JString<'local>,
+) -> JFloatArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JFloatArray<'local>> {
+            let key = read_string(env, &box_name, "boxName")?;
+            let (page, doc_handle) = global_handles().page(page_handle)?;
+            let file = pdf_file_of(doc_handle)?;
+            let p = file.page(page.index())?;
+            let rect = p
+                .attribute(&key)
+                .and_then(|obj| {
+                    let arr = file.resolve(obj).as_array()?.clone();
+                    if arr.len() < 4 {
+                        return None;
+                    }
+                    let c = |i: usize| file.resolve(&arr[i]).as_f64().map(|v| v as f32);
+                    Some(Rect::new(c(0)?, c(1)?, c(2)?, c(3)?))
+                })
+                .unwrap_or_else(|| {
+                    if key == "MediaBox" {
+                        p.media_box(&file)
+                    } else {
+                        p.crop_box(&file)
+                    }
+                });
+            new_float_array(env, &rect_to_array(rect))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Updates a named PDF page box (`MediaBox`, `CropBox`, `BleedBox`, `TrimBox`, `ArtBox`) on a `PDFPage`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageSetBox<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    page_handle: jlong,
+    box_name: JString<'local>,
+    x0: jfloat,
+    y0: jfloat,
+    x1: jfloat,
+    y1: jfloat,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let key = read_string(env, &box_name, "boxName")?;
+            let (page, doc_handle) = global_handles().page(page_handle)?;
+            let file = pdf_file_of(doc_handle)?;
+            let p = file.page(page.index())?;
+            let id = p.id().ok_or_else(|| {
+                JniBindingError::InvalidArgument("page has no indirect dictionary".into())
+            })?;
+            let mut edit = Edit::new(&file);
+            edit.update_dict(id, |d| {
+                d.set(
+                    &key,
+                    vec![
+                        PdfObject::from(f64::from(x0)),
+                        PdfObject::from(f64::from(y0)),
+                        PdfObject::from(f64::from(x1)),
+                        PdfObject::from(f64::from(y1)),
+                    ],
+                );
+            })?;
+            commit_pdf_file(doc_handle, edit.commit(), "set page box")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Creates a new form widget on `page_handle` (`kind_code`: `1`=PushButton, `2`=CheckBox, `3`=ComboBox, `4`=ListBox, `5`=RadioGroup, `6`=Signature, `7`=Text).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageCreateWidget<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    page_handle: jlong,
+    kind_code: jint,
+    field_name: JString<'local>,
+    x0: jfloat,
+    y0: jfloat,
+    x1: jfloat,
+    y1: jfloat,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> BindingResult<jlong> {
+            let name = read_string(env, &field_name, "fieldName")?;
+            let kind = match kind_code {
+                1 => FieldKind::PushButton,
+                2 => FieldKind::CheckBox,
+                3 => FieldKind::ComboBox,
+                4 => FieldKind::ListBox,
+                5 => FieldKind::RadioGroup,
+                6 => FieldKind::Signature,
+                _ => FieldKind::Text,
+            };
+            let (page, doc_handle) = global_handles().page(page_handle)?;
+            let file = pdf_file_of(doc_handle)?;
+            let mut edit = Edit::new(&file);
+            let mut looks = Appearances::new(LoaderOptions::default());
+            let id = FormEdit::new(&mut edit).create_field(
+                page.index(),
+                &name,
+                kind,
+                rect_from_coords(x0, y0, x1, y1),
+                &mut looks,
+            )?;
+            looks.finish(&mut edit)?;
+            let updated = edit.commit();
+            let list = annotations(&updated, page.index())?;
+            let annot_index = list
+                .iter()
+                .position(|a| a.id() == Some(id))
+                .unwrap_or_else(|| list.len().saturating_sub(1));
+            commit_pdf_file(doc_handle, updated, "create widget")?;
+            Ok(
+                global_handles().insert(HandleEntry::PdfAnnotation(Arc::new(Mutex::new(
+                    PdfAnnotationHandle {
+                        doc_handle,
+                        page_index: page.index(),
+                        annot_index,
+                        obj_ref: Some(id),
+                    },
+                )))),
+            )
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Creates a `/Link` annotation on `page_handle` targeting a URI (`target_page < 0`) or internal page (`target_page >= 0`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageCreateLink<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    page_handle: jlong,
+    x0: jfloat,
+    y0: jfloat,
+    x1: jfloat,
+    y1: jfloat,
+    uri: JString<'local>,
+    target_page: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> BindingResult<jlong> {
+            let uri_opt = read_opt_string(env, &uri)?;
+            let (page, doc_handle) = global_handles().page(page_handle)?;
+            let file = pdf_file_of(doc_handle)?;
+            let dest_page_ref = if target_page >= 0 {
+                file.page(target_page as usize)?.id()
+            } else {
+                None
+            };
+            let mut edit = Edit::new(&file);
+            let mut looks = Appearances::new(LoaderOptions::default());
+            let mut ae = AnnotationEdit::create(
+                &mut edit,
+                page.index(),
+                AnnotationKind::Link,
+                rect_from_coords(x0, y0, x1, y1),
+            )?;
+            ae.set_border(&Border::solid(0.0));
+            if let Some(pref) = dest_page_ref {
+                ae.set_entry(
+                    "Dest",
+                    Some(vec![PdfObject::Reference(pref), PdfObject::name("Fit")].into()),
+                );
+            } else if let Some(u) = uri_opt {
+                let mut act = Dict::new();
+                act.set("Type", PdfObject::name("Action"));
+                act.set("S", PdfObject::name("URI"));
+                act.set("URI", PdfString::from_text(&u));
+                ae.set_entry("A", Some(act.into()));
+            }
+            let id = ae.finish(&mut looks)?;
+            looks.finish(&mut edit)?;
+            let updated = edit.commit();
+            let list = annotations(&updated, page.index())?;
+            let annot_index = list
+                .iter()
+                .position(|a| a.id() == Some(id))
+                .unwrap_or_else(|| list.len().saturating_sub(1));
+            commit_pdf_file(doc_handle, updated, "create link")?;
+            Ok(
+                global_handles().insert(HandleEntry::PdfAnnotation(Arc::new(Mutex::new(
+                    PdfAnnotationHandle {
+                        doc_handle,
+                        page_index: page.index(),
+                        annot_index,
+                        obj_ref: Some(id),
+                    },
+                )))),
+            )
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Regenerates any missing or dirty annotation appearances on `page_handle`, returning `true` if updated.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageUpdate<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    page_handle: jlong,
+) -> jboolean {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jboolean> {
+            let (page, doc_handle) = global_handles().page(page_handle)?;
+            let file = pdf_file_of(doc_handle)?;
+            let list = annotations(&file, page.index())?;
+            if list.is_empty() {
+                return Ok(false);
+            }
+            let mut edit = Edit::new(&file);
+            let mut looks = Appearances::new(LoaderOptions::default());
+            let mut any = false;
+            for annot in &list {
+                if !annot.has_appearance()
+                    && let Some(id) = annot.id()
+                    && looks.update(&mut edit, id).is_ok()
+                {
+                    any = true;
+                }
+            }
+            if any {
+                looks.finish(&mut edit)?;
+                commit_pdf_file(doc_handle, edit.commit(), "update page appearances")?;
+            }
+            Ok(any)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Parses PDF content-stream operations from `page_index` (`>= 0`) or raw `stream_bytes` (`page_index < 0`) into JSON for `PDFProcessor`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfParseOperationsJson<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    page_index: jint,
+    stream_bytes: JByteArray<'local>,
+) -> JString<'local> {
+    #[derive(Serialize)]
+    struct OpDto {
+        op: &'static str,
+        nums: Vec<f32>,
+        strs: Vec<String>,
+        raw: String,
+    }
+
+    unowned_env
+        .with_env(|env| -> BindingResult<JString<'local>> {
+            let data: Vec<u8> = if page_index >= 0 {
+                let file = pdf_file_of(doc_handle)?;
+                let p = file.page(page_index as usize)?;
+                collect_page_content_bytes(&file, p.dict())
+            } else {
+                read_bytes(env, &stream_bytes, "streamBytes")?
+            };
+            let mut dtos = Vec::new();
+            for operation in OperationParser::new(&data, 64) {
+                let raw_bytes = write_operations(std::slice::from_ref(&operation));
+                let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
+                let (op, nums, strs) = describe_operation(&operation);
+                dtos.push(OpDto {
+                    op,
+                    nums,
+                    strs,
+                    raw,
+                });
+            }
+            to_json_jstring(env, &dtos)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Replaces the `/Contents` stream of `page_index` on `doc_handle` with `content_bytes`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSetPageContentBytes<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    doc_handle: jlong,
+    page_index: jint,
+    content_bytes: JByteArray<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let idx = index_from_jint(page_index, "pageIndex")?;
+            let bytes = read_bytes(env, &content_bytes, "contentBytes")?;
+            let file = pdf_file_of(doc_handle)?;
+            let page = file.page(idx)?;
+            let page_id = page.id().ok_or_else(|| {
+                JniBindingError::InvalidArgument("page has no indirect dictionary".into())
+            })?;
+            let mut edit = Edit::new(&file);
+            let stream_ref = edit.add(Stream::new(Dict::new(), bytes));
+            edit.update_dict(page_id, |d| d.set("Contents", stream_ref))?;
+            commit_pdf_file(doc_handle, edit.commit(), "rewrite page content")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+fn collect_page_content_bytes(file: &PdfFile, page_dict: &Dict) -> Vec<u8> {
+    let contents = file.get(page_dict, "Contents");
+    match contents {
+        PdfObject::Stream(s) => file.stream_bytes(&s).data,
+        PdfObject::Array(items) => {
+            let mut out = Vec::new();
+            for item in items.iter() {
+                if let PdfObject::Stream(s) = file.resolve(item) {
+                    if !out.is_empty() && !out.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                    out.extend_from_slice(&file.stream_bytes(&s).data);
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn describe_operation(operation: &Operation) -> (&'static str, Vec<f32>, Vec<String>) {
+    match operation {
+        Operation::Save => ("q", Vec::new(), Vec::new()),
+        Operation::Restore => ("Q", Vec::new(), Vec::new()),
+        Operation::Concat(m) => ("cm", vec![m.a, m.b, m.c, m.d, m.e, m.f], Vec::new()),
+        Operation::LineWidth(w) => ("w", vec![*w], Vec::new()),
+        Operation::LineCap(cap) => {
+            let code = match cap {
+                LineCap::Butt => 0.0,
+                LineCap::Round => 1.0,
+                LineCap::Square | LineCap::Triangle => 2.0,
+            };
+            ("J", vec![code], Vec::new())
+        }
+        Operation::LineJoin(join) => {
+            let code = match join {
+                LineJoin::Miter | LineJoin::MiterClip => 0.0,
+                LineJoin::Round => 1.0,
+                LineJoin::Bevel => 2.0,
+            };
+            ("j", vec![code], Vec::new())
+        }
+        Operation::MiterLimit(m) => ("M", vec![*m], Vec::new()),
+        Operation::Dash { lengths, phase } => {
+            let mut nums = Vec::with_capacity(lengths.len() + 1);
+            nums.push(*phase);
+            nums.extend_from_slice(lengths);
+            ("d", nums, Vec::new())
+        }
+        Operation::RenderingIntent(n) => ("ri", Vec::new(), vec![n.to_text().into_owned()]),
+        Operation::Flatness(i) => ("i", vec![*i], Vec::new()),
+        Operation::ExtGState(n) => ("gs", Vec::new(), vec![n.to_text().into_owned()]),
+        Operation::MoveTo(p) => ("m", vec![p.x, p.y], Vec::new()),
+        Operation::LineTo(p) => ("l", vec![p.x, p.y], Vec::new()),
+        Operation::CurveTo(p1, p2, p3) => {
+            ("c", vec![p1.x, p1.y, p2.x, p2.y, p3.x, p3.y], Vec::new())
+        }
+        Operation::CurveFromCurrent(p2, p3) => ("v", vec![p2.x, p2.y, p3.x, p3.y], Vec::new()),
+        Operation::CurveToFinal(p1, p3) => ("y", vec![p1.x, p1.y, p3.x, p3.y], Vec::new()),
+        Operation::ClosePath => ("h", Vec::new(), Vec::new()),
+        Operation::Rectangle {
+            origin,
+            width,
+            height,
+        } => ("re", vec![origin.x, origin.y, *width, *height], Vec::new()),
+        Operation::PaintPath(painting) => {
+            let op = match painting {
+                PathPainting::Stroke => "S",
+                PathPainting::CloseStroke => "s",
+                PathPainting::Fill(FillRule::NonZero) => "f",
+                PathPainting::Fill(FillRule::EvenOdd) => "f*",
+                PathPainting::FillStroke(FillRule::NonZero) => "B",
+                PathPainting::FillStroke(FillRule::EvenOdd) => "B*",
+                PathPainting::CloseFillStroke(FillRule::NonZero) => "b",
+                PathPainting::CloseFillStroke(FillRule::EvenOdd) => "b*",
+                PathPainting::Discard => "n",
+            };
+            (op, Vec::new(), Vec::new())
+        }
+        Operation::Clip(rule) => (
+            match rule {
+                FillRule::NonZero => "W",
+                FillRule::EvenOdd => "W*",
+            },
+            Vec::new(),
+            Vec::new(),
+        ),
+        Operation::BeginText => ("BT", Vec::new(), Vec::new()),
+        Operation::EndText => ("ET", Vec::new(), Vec::new()),
+        Operation::CharSpacing(v) => ("Tc", vec![*v], Vec::new()),
+        Operation::WordSpacing(v) => ("Tw", vec![*v], Vec::new()),
+        Operation::HorizontalScale(v) => ("Tz", vec![*v], Vec::new()),
+        Operation::Leading(v) => ("TL", vec![*v], Vec::new()),
+        Operation::Font { name, size } => ("Tf", vec![*size], vec![name.to_text().into_owned()]),
+        Operation::TextMode(mode) => ("Tr", vec![f32::from(mode.number())], Vec::new()),
+        Operation::Rise(v) => ("Ts", vec![*v], Vec::new()),
+        Operation::MoveText(p) => ("Td", vec![p.x, p.y], Vec::new()),
+        Operation::MoveTextSetLeading(p) => ("TD", vec![p.x, p.y], Vec::new()),
+        Operation::TextMatrix(m) => ("Tm", vec![m.a, m.b, m.c, m.d, m.e, m.f], Vec::new()),
+        Operation::NextLine => ("T*", Vec::new(), Vec::new()),
+        Operation::ShowText(s) => ("Tj", Vec::new(), vec![s.to_text()]),
+        Operation::ShowAdjusted(items) => {
+            let mut nums = Vec::with_capacity(items.len() * 2);
+            let mut strs = Vec::new();
+            for item in items.iter() {
+                match item {
+                    TextItem::Text(s) => {
+                        nums.push(0.0);
+                        nums.push(0.0);
+                        strs.push(s.to_text());
+                    }
+                    TextItem::Adjust(adj) => {
+                        nums.push(1.0);
+                        nums.push(*adj);
+                    }
+                }
+            }
+            ("TJ", nums, strs)
+        }
+        Operation::NextLineShow(s) => ("'", Vec::new(), vec![s.to_text()]),
+        Operation::NextLineShowSpaced {
+            word_spacing,
+            char_spacing,
+            text,
+        } => (
+            "\"",
+            vec![*word_spacing, *char_spacing],
+            vec![text.to_text()],
+        ),
+        Operation::GlyphWidth(p) => ("d0", vec![p.x, p.y], Vec::new()),
+        Operation::GlyphShape { advance, bbox } => (
+            "d1",
+            vec![advance.x, advance.y, bbox.x0, bbox.y0, bbox.x1, bbox.y1],
+            Vec::new(),
+        ),
+        Operation::ColorSpace(target, name) => (
+            match target {
+                PaintTarget::Stroke => "CS",
+                PaintTarget::Fill => "cs",
+            },
+            Vec::new(),
+            vec![name.to_text().into_owned()],
+        ),
+        Operation::Color {
+            target,
+            components,
+            pattern,
+        } => {
+            let op = match (target, pattern.is_some()) {
+                (PaintTarget::Stroke, true) => "SCN",
+                (PaintTarget::Stroke, false) => "SC",
+                (PaintTarget::Fill, true) => "scn",
+                (PaintTarget::Fill, false) => "sc",
+            };
+            let strs = pattern
+                .as_ref()
+                .map_or_else(Vec::new, |n| vec![n.to_text().into_owned()]);
+            (op, components.to_vec(), strs)
+        }
+        Operation::Gray(target, g) => (
+            match target {
+                PaintTarget::Stroke => "G",
+                PaintTarget::Fill => "g",
+            },
+            vec![*g],
+            Vec::new(),
+        ),
+        Operation::Rgb(target, [r, g, b]) => (
+            match target {
+                PaintTarget::Stroke => "RG",
+                PaintTarget::Fill => "rg",
+            },
+            vec![*r, *g, *b],
+            Vec::new(),
+        ),
+        Operation::Cmyk(target, [c, m, y, k]) => (
+            match target {
+                PaintTarget::Stroke => "K",
+                PaintTarget::Fill => "k",
+            },
+            vec![*c, *m, *y, *k],
+            Vec::new(),
+        ),
+        Operation::Shading(n) => ("sh", Vec::new(), vec![n.to_text().into_owned()]),
+        Operation::InlineImage(s) => ("BI", vec![s.data.len() as f32], Vec::new()),
+        Operation::XObject(n) => ("Do", Vec::new(), vec![n.to_text().into_owned()]),
+        Operation::MarkPoint { tag, properties } => {
+            let op = if properties.is_some() { "DP" } else { "MP" };
+            let mut strs = vec![tag.to_text().into_owned()];
+            if let Some(prop) = properties {
+                strs.push(format_properties(prop));
+            }
+            (op, Vec::new(), strs)
+        }
+        Operation::BeginMarked { tag, properties } => {
+            let op = if properties.is_some() { "BDC" } else { "BMC" };
+            let mut strs = vec![tag.to_text().into_owned()];
+            if let Some(prop) = properties {
+                strs.push(format_properties(prop));
+            }
+            (op, Vec::new(), strs)
+        }
+        Operation::EndMarked => ("EMC", Vec::new(), Vec::new()),
+        Operation::BeginCompatibility => ("BX", Vec::new(), Vec::new()),
+        Operation::EndCompatibility => ("EX", Vec::new(), Vec::new()),
+        Operation::Other { operator, .. } => {
+            ("?", Vec::new(), vec![operator.to_text().into_owned()])
+        }
+    }
+}
+
+fn format_properties(prop: &Properties) -> String {
+    match prop {
+        Properties::Named(n) => n.to_text().into_owned(),
+        Properties::Inline(d) => format!("{d:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Internal PDF helpers
 // ---------------------------------------------------------------------------
 
-fn pdf_file_of(doc_handle: i64) -> BindingResult<PdfFile> {
+pub(crate) fn pdf_file_of(doc_handle: i64) -> BindingResult<PdfFile> {
     let doc = global_handles().document(doc_handle)?;
     let guard = doc.lock().expect("document lock poisoned");
     guard
@@ -1913,13 +4316,17 @@ fn pdf_file_of(doc_handle: i64) -> BindingResult<PdfFile> {
         .ok_or_else(|| JniBindingError::RuPdf(rupdf::Error::NotPdf))
 }
 
-fn commit_pdf_file(doc_handle: i64, file: PdfFile, op_name: &str) -> BindingResult<()> {
+pub(crate) fn commit_pdf_file(doc_handle: i64, file: PdfFile, op_name: &str) -> BindingResult<()> {
     let doc = global_handles().document(doc_handle)?;
     let mut guard = doc.lock().expect("document lock poisoned");
     guard.push_pdf_file(file, op_name)
 }
 
-fn insert_pdf_object(doc_handle: Option<i64>, obj_ref: Option<ObjRef>, object: PdfObject) -> i64 {
+pub(crate) fn insert_pdf_object(
+    doc_handle: Option<i64>,
+    obj_ref: Option<ObjRef>,
+    object: PdfObject,
+) -> i64 {
     global_handles().insert(HandleEntry::PdfObject(Arc::new(Mutex::new(
         PdfObjectHandle {
             doc_handle,
@@ -1929,7 +4336,7 @@ fn insert_pdf_object(doc_handle: Option<i64>, obj_ref: Option<ObjRef>, object: P
     ))))
 }
 
-fn resolve_pdf_object(handle: i64) -> BindingResult<PdfObject> {
+pub(crate) fn resolve_pdf_object(handle: i64) -> BindingResult<PdfObject> {
     let entry = global_handles()
         .pdf_object(handle)?
         .lock()
@@ -1946,7 +4353,7 @@ fn resolve_pdf_object(handle: i64) -> BindingResult<PdfObject> {
     Ok(entry.object)
 }
 
-fn load_annotation(annot_handle: i64) -> BindingResult<(PdfFile, Annotation)> {
+pub(crate) fn load_annotation(annot_handle: i64) -> BindingResult<(PdfFile, Annotation)> {
     let info = global_handles()
         .pdf_annotation(annot_handle)?
         .lock()
@@ -2036,5 +4443,26 @@ mod tests {
         session.history.as_mut().expect("hist").undo();
         session.sync_from_history().expect("sync");
         assert_eq!(session.document.page_count(), 0);
+    }
+
+    #[test]
+    fn bake_options_wire_interactive_appearances_and_operation_parser_describes_ops() {
+        let mut opts = BakeOptions::default();
+        opts.appearance_builder = Some(Arc::new(InteractiveAppearances::new(
+            LoaderOptions::default(),
+        )));
+        let (baked, report) = bake(&PdfFile::empty(), &opts, &CancelToken::new()).expect("bake");
+        assert_eq!(baked.page_count(), 0);
+        assert_eq!(report.baked_annotations, 0);
+
+        let stream = b"q 2 w 1 0 0 rg 10 20 30 40 re f Q\n";
+        let ops: Vec<Operation> = OperationParser::new(stream, 64).collect();
+        assert_eq!(ops.len(), 6);
+        assert_eq!(describe_operation(&ops[0]).0, "q");
+        assert_eq!(describe_operation(&ops[1]).0, "w");
+        assert_eq!(describe_operation(&ops[2]).0, "rg");
+        assert_eq!(describe_operation(&ops[3]).0, "re");
+        assert_eq!(describe_operation(&ops[4]).0, "f");
+        assert_eq!(describe_operation(&ops[5]).0, "Q");
     }
 }

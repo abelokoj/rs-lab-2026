@@ -1,17 +1,17 @@
 //! Geometry, buffer, and colorspace JS host classes:
-//! `Buffer`, `Matrix`, `Rect`, `Quad`, and `ColorSpace`.
+//! `Buffer`, `Matrix`, `Rect`, `Quad`, `ColorSpace`, and `DefaultColorSpaces`.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use rupdf_color::{ColorSpace, ColorSpaceKind};
+use rupdf_color::{ColorSpace, ColorSpaceKind, DefaultColorSpaces};
 use rupdf_core::{Matrix, Point, Quad, Rect};
 use rupdf_js::{Class, Object, Runtime, Scope, ScriptError, Value};
 
 use crate::script::state::{
     SharedScriptState, arg, colorspace_from_name, matrix_to_js_array, quad_to_js_array,
-    rect_to_js_array, set_fn, val_to_bytes, val_to_f32, val_to_matrix, val_to_point, val_to_quad,
-    val_to_rect, val_to_string, val_to_usize,
+    rect_to_js_array, set_fn, val_to_bytes, val_to_colorspace, val_to_f32, val_to_i32,
+    val_to_matrix, val_to_point, val_to_quad, val_to_rect, val_to_string, val_to_usize,
 };
 
 /// Mutable byte buffer exposed to JS as `Buffer`.
@@ -96,13 +96,32 @@ impl JsColorSpace {
     }
 }
 
-/// Registers `Buffer`, `Matrix`, `Rect`, `Quad`, and `ColorSpace` on `runtime`.
+/// Default color spaces table exposed to JS as `DefaultColorSpaces`.
+#[derive(Debug, Clone)]
+pub(crate) struct JsDefaultColorSpaces {
+    pub(crate) inner: Rc<RefCell<DefaultColorSpaces>>,
+}
+
+impl JsDefaultColorSpaces {
+    pub(crate) fn new(defaults: DefaultColorSpaces) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(defaults)),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> DefaultColorSpaces {
+        self.inner.borrow().clone()
+    }
+}
+
+/// Registers `Buffer`, `Matrix`, `Rect`, `Quad`, `ColorSpace`, and `DefaultColorSpaces` on `runtime`.
 pub(crate) fn register(runtime: &mut Runtime, state: SharedScriptState) -> Result<(), ScriptError> {
     register_buffer(runtime, Rc::clone(&state))?;
     register_matrix(runtime)?;
     register_rect(runtime)?;
     register_quad(runtime)?;
     register_colorspace(runtime)?;
+    register_default_colorspaces(runtime)?;
     Ok(())
 }
 
@@ -236,6 +255,35 @@ fn register_buffer(runtime: &mut Runtime, state: SharedScriptState) -> Result<()
         .method("clear", 0, |this, _, _| {
             this.data.borrow_mut().clear();
             Ok(Value::Undefined)
+        })
+        .method("isEmpty", 0, |this, _, _| {
+            Ok(Value::Bool(this.data.borrow().is_empty()))
+        })
+        .method("truncate", 1, |this, scope, args| {
+            let new_len = val_to_usize(scope, arg(args, 0), 0)?;
+            this.data.borrow_mut().truncate(new_len);
+            Ok(Value::Undefined)
+        })
+        .method("writeUInt16", 1, |this, scope, args| {
+            let n = (val_to_i32(scope, arg(args, 0), 0)? as u32 & 0xFFFF) as u16;
+            scope.charge(2)?;
+            this.data.borrow_mut().extend_from_slice(&n.to_be_bytes());
+            Ok(Value::Undefined)
+        })
+        .method("writeInt32", 1, |this, scope, args| {
+            let n = val_to_i32(scope, arg(args, 0), 0)?;
+            scope.charge(4)?;
+            this.data.borrow_mut().extend_from_slice(&n.to_be_bytes());
+            Ok(Value::Undefined)
+        })
+        .method("readInt32", 1, |this, scope, args| {
+            let idx = val_to_usize(scope, arg(args, 0), 0)?;
+            let buf = this.data.borrow();
+            let Some(bytes) = buf.get(idx..idx + 4) else {
+                return Err(ScriptError::range_error("readInt32 out of bounds"));
+            };
+            let arr: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
+            Ok(Value::Number(f64::from(i32::from_be_bytes(arr))))
         })
         .method("clone", 0, |this, scope, _| {
             let bytes = this.bytes();
@@ -525,6 +573,48 @@ fn register_rect(runtime: &mut Runtime) -> Result<(), ScriptError> {
         .method("toQuad", 0, |this, _, _| {
             Ok(quad_to_js_array(Quad::from_rect(this.get())))
         })
+        .method("inflate", 2, |this, scope, args| {
+            let dx = val_to_f32(scope, arg(args, 0), 0.0)?;
+            let dy = val_to_f32(scope, arg(args, 1), dx)?;
+            let r = this.get();
+            Ok(rect_to_js_array(Rect::new(
+                r.x0 - dx,
+                r.y0 - dy,
+                r.x1 + dx,
+                r.y1 + dy,
+            )))
+        })
+        .method("inset", 2, |this, scope, args| {
+            let dx = val_to_f32(scope, arg(args, 0), 0.0)?;
+            let dy = val_to_f32(scope, arg(args, 1), dx)?;
+            let r = this.get();
+            Ok(rect_to_js_array(Rect::new(
+                r.x0 + dx,
+                r.y0 + dy,
+                r.x1 - dx,
+                r.y1 - dy,
+            )))
+        })
+        .method("translate", 2, |this, scope, args| {
+            let dx = val_to_f32(scope, arg(args, 0), 0.0)?;
+            let dy = val_to_f32(scope, arg(args, 1), 0.0)?;
+            Ok(rect_to_js_array(this.get().translate(dx, dy)))
+        })
+        .method("overlaps", 1, |this, scope, args| {
+            let other = val_to_rect(scope, arg(args, 0))?;
+            Ok(Value::Bool(!this.get().intersect(other).is_empty()))
+        })
+        .method("containsRect", 1, |this, scope, args| {
+            let other = val_to_rect(scope, arg(args, 0))?;
+            let r = this.get();
+            Ok(Value::Bool(
+                !other.is_empty()
+                    && other.x0 >= r.x0
+                    && other.y0 >= r.y0
+                    && other.x1 <= r.x1
+                    && other.y1 <= r.y1,
+            ))
+        })
         .method("toArray", 0, |this, _, _| Ok(rect_to_js_array(this.get())))
         .method("toString", 0, |this, _, _| {
             let r = this.get();
@@ -717,8 +807,26 @@ fn register_colorspace(runtime: &mut Runtime) -> Result<(), ScriptError> {
         .method("isSubtractive", 0, |this, _, _| {
             Ok(Value::Bool(matches!(
                 this.space().kind(),
-                ColorSpaceKind::Cmyk | ColorSpaceKind::Separation
+                ColorSpaceKind::Cmyk | ColorSpaceKind::Separation | ColorSpaceKind::DeviceN
             )))
+        })
+        .method("isIndexed", 0, |this, _, _| {
+            Ok(Value::Bool(this.space().kind() == ColorSpaceKind::Indexed))
+        })
+        .method("isSeparation", 0, |this, _, _| {
+            Ok(Value::Bool(
+                this.space().kind() == ColorSpaceKind::Separation,
+            ))
+        })
+        .method("isDeviceN", 0, |this, _, _| {
+            Ok(Value::Bool(this.space().kind() == ColorSpaceKind::DeviceN))
+        })
+        .method("isICC", 0, |this, _, _| {
+            Ok(Value::Bool(this.space().kind() == ColorSpaceKind::Icc))
+        })
+        .method("getDefaultColor", 0, |this, _, _| {
+            let n = this.space().components();
+            Ok(Value::Array(vec![Value::Number(0.0); n]))
         })
         .method("toString", 0, |this, _, _| {
             Ok(Value::String(colorspace_name(this.space()).to_owned()))
@@ -750,6 +858,116 @@ fn register_colorspace(runtime: &mut Runtime) -> Result<(), ScriptError> {
         })?;
         Ok(())
     })
+}
+
+fn register_default_colorspaces(runtime: &mut Runtime) -> Result<(), ScriptError> {
+    let class = Class::<JsDefaultColorSpaces>::new("DefaultColorSpaces")
+        .constructor(0, |_, _| {
+            Ok(JsDefaultColorSpaces::new(DefaultColorSpaces {
+                gray: Some(ColorSpace::device_gray()),
+                rgb: Some(ColorSpace::device_rgb()),
+                cmyk: Some(ColorSpace::device_cmyk()),
+                output_intent: None,
+            }))
+        })
+        .method("getDefaultGray", 0, |this, scope, _| {
+            let cs = this
+                .inner
+                .borrow()
+                .gray
+                .clone()
+                .unwrap_or_else(ColorSpace::device_gray);
+            Ok(Value::Object(scope.create(JsColorSpace::new(cs))?))
+        })
+        .method("setDefaultGray", 1, |this, scope, args| {
+            let first = arg(args, 0);
+            if first.is_nullish() {
+                this.inner.borrow_mut().gray = None;
+                return Ok(Value::Undefined);
+            }
+            let cs = val_to_colorspace(scope, first)?;
+            if cs.components() != 1 {
+                return Err(ScriptError::type_error(
+                    "setDefaultGray requires a 1-component color space",
+                ));
+            }
+            this.inner.borrow_mut().gray = Some(cs);
+            Ok(Value::Undefined)
+        })
+        .method("getDefaultRGB", 0, |this, scope, _| {
+            let cs = this
+                .inner
+                .borrow()
+                .rgb
+                .clone()
+                .unwrap_or_else(ColorSpace::device_rgb);
+            Ok(Value::Object(scope.create(JsColorSpace::new(cs))?))
+        })
+        .method("setDefaultRGB", 1, |this, scope, args| {
+            let first = arg(args, 0);
+            if first.is_nullish() {
+                this.inner.borrow_mut().rgb = None;
+                return Ok(Value::Undefined);
+            }
+            let cs = val_to_colorspace(scope, first)?;
+            if cs.components() != 3 {
+                return Err(ScriptError::type_error(
+                    "setDefaultRGB requires a 3-component color space",
+                ));
+            }
+            this.inner.borrow_mut().rgb = Some(cs);
+            Ok(Value::Undefined)
+        })
+        .method("getDefaultCMYK", 0, |this, scope, _| {
+            let cs = this
+                .inner
+                .borrow()
+                .cmyk
+                .clone()
+                .unwrap_or_else(ColorSpace::device_cmyk);
+            Ok(Value::Object(scope.create(JsColorSpace::new(cs))?))
+        })
+        .method("setDefaultCMYK", 1, |this, scope, args| {
+            let first = arg(args, 0);
+            if first.is_nullish() {
+                this.inner.borrow_mut().cmyk = None;
+                return Ok(Value::Undefined);
+            }
+            let cs = val_to_colorspace(scope, first)?;
+            if cs.components() != 4 {
+                return Err(ScriptError::type_error(
+                    "setDefaultCMYK requires a 4-component color space",
+                ));
+            }
+            this.inner.borrow_mut().cmyk = Some(cs);
+            Ok(Value::Undefined)
+        })
+        .method("getOutputIntent", 0, |this, scope, _| {
+            match this.inner.borrow().output_intent.clone() {
+                Some(cs) => Ok(Value::Object(scope.create(JsColorSpace::new(cs))?)),
+                None => Ok(Value::Null),
+            }
+        })
+        .method("setOutputIntent", 1, |this, scope, args| {
+            let first = arg(args, 0);
+            if first.is_nullish() {
+                this.inner.borrow_mut().output_intent = None;
+                return Ok(Value::Undefined);
+            }
+            let cs = val_to_colorspace(scope, first)?;
+            this.inner.borrow_mut().output_intent = Some(cs);
+            Ok(Value::Undefined)
+        })
+        .method("clone", 0, |this, scope, _| {
+            Ok(Value::Object(
+                scope.create(JsDefaultColorSpaces::new(this.snapshot()))?,
+            ))
+        })
+        .method("toString", 0, |_, _, _| {
+            Ok(Value::String("[object DefaultColorSpaces]".to_owned()))
+        });
+
+    runtime.register(&class)
 }
 
 fn attach_cs_const(

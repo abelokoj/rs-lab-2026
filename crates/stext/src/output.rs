@@ -93,6 +93,8 @@ pub struct TextWriter<W> {
     options: OutputOptions,
     has_pages: bool,
     has_tables: bool,
+    has_markdown_blocks: bool,
+    last_markdown_was_table: bool,
     joiner: TableJoiner,
 }
 
@@ -127,14 +129,16 @@ impl<W: Write> TextWriter<W> {
             options,
             has_pages: false,
             has_tables: false,
+            has_markdown_blocks: false,
+            last_markdown_was_table: false,
             joiner: TableJoiner::default(),
         })
     }
 
     /// Writes a page. `number` becomes part of its name in HTML and XML.
     ///
-    /// In CSV, a table that continues the last one of the page before is written as one table, and
-    /// a repeated header is left out.
+    /// In CSV and Markdown, a table that continues the last one of the page before is written as
+    /// one table, and a repeated header is left out.
     ///
     /// # Errors
     ///
@@ -143,9 +147,19 @@ impl<W: Write> TextWriter<W> {
         let is_first = !std::mem::replace(&mut self.has_pages, true);
         match self.format {
             OutputFormat::Csv => return self.write_tables(page),
+            OutputFormat::Markdown => {
+                let continued = self.joiner.next_page(page, &self.options.tuning);
+                return markdown::write_joined(
+                    &mut self.out,
+                    page,
+                    &self.options,
+                    &mut self.has_markdown_blocks,
+                    &mut self.last_markdown_was_table,
+                    continued,
+                );
+            }
             OutputFormat::Text if !is_first => self.out.write_all(b"\x0c")?,
             OutputFormat::Json if !is_first => self.out.write_all(b",")?,
-            OutputFormat::Markdown if !is_first => self.out.write_all(b"\n")?,
             _ => {}
         }
         page.write_to(&mut self.out, self.format, number, &self.options)

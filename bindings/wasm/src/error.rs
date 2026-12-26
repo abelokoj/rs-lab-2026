@@ -19,6 +19,7 @@ use rupdf_output::OutputError;
 use rupdf_pdf::interactive::InteractiveError;
 use rupdf_pdf::protect::ProtectError;
 use rupdf_pdf::syntax::SyntaxError;
+use rupdf_pdf::writer::WritePdfError;
 use rupdf_reflow::html::{DomError, StoryError};
 use rupdf_render::{PixmapError, RenderError};
 use rupdf_stext::SearchError;
@@ -43,6 +44,8 @@ pub enum WasmError {
     Interactive(InteractiveError),
     /// PDF protection, signature, redaction, or XFDF error.
     Protect(ProtectError),
+    /// PDF programmatic builder or OCR writer error.
+    WritePdf(WritePdfError),
     /// Rendering error.
     Render(RenderError),
     /// Pixmap creation or format conversion error.
@@ -97,6 +100,7 @@ impl fmt::Display for WasmError {
             Self::Syntax(err) => err.fmt(f),
             Self::Interactive(err) => err.fmt(f),
             Self::Protect(err) => err.fmt(f),
+            Self::WritePdf(err) => err.fmt(f),
             Self::Render(err) => err.fmt(f),
             Self::Pixmap(err) => err.fmt(f),
             Self::Device(err) => err.fmt(f),
@@ -123,6 +127,7 @@ impl StdError for WasmError {
             Self::Syntax(err) => Some(err),
             Self::Interactive(err) => Some(err),
             Self::Protect(err) => Some(err),
+            Self::WritePdf(err) => Some(err),
             Self::Render(err) => Some(err),
             Self::Pixmap(err) => Some(err),
             Self::Device(err) => Some(err),
@@ -183,6 +188,12 @@ impl From<InteractiveError> for WasmError {
 impl From<ProtectError> for WasmError {
     fn from(value: ProtectError) -> Self {
         Self::Protect(value)
+    }
+}
+
+impl From<WritePdfError> for WasmError {
+    fn from(value: WritePdfError) -> Self {
+        Self::WritePdf(value)
     }
 }
 

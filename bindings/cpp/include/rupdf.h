@@ -424,6 +424,10 @@ RUPDF_API rupdf_pixmap *rupdf_pixmap_crop(
     const rupdf_pixmap *pixmap, rupdf_irect area, rupdf_error **out_err);
 RUPDF_API rupdf_pixmap *rupdf_pixmap_subsample(
     const rupdf_pixmap *pixmap, uint8_t shift, rupdf_error **out_err);
+RUPDF_API rupdf_pixmap *rupdf_pixmap_deskew(
+    const rupdf_pixmap *pixmap, rupdf_error **out_err);
+RUPDF_API rupdf_pixmap *rupdf_pixmap_autowarp(
+    const rupdf_pixmap *pixmap, rupdf_error **out_err);
 RUPDF_API rupdf_error_code rupdf_pixmap_encode_png(
     const rupdf_pixmap *pixmap, uint8_t **out_data, size_t *out_len, rupdf_error **out_err);
 RUPDF_API rupdf_error_code rupdf_pixmap_encode_jpeg(
@@ -559,6 +563,10 @@ RUPDF_API rupdf_error_code rupdf_pdf_insert_blank_page(
     rupdf_pdf *pdf, size_t at, float width, float height, rupdf_error **out_err);
 RUPDF_API rupdf_error_code rupdf_pdf_delete_page(
     rupdf_pdf *pdf, size_t at, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_move_page(
+    rupdf_pdf *pdf, size_t from_index, size_t to_index, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_merge_from(
+    rupdf_pdf *dst, const rupdf_pdf *src, rupdf_error **out_err);
 RUPDF_API rupdf_error_code rupdf_pdf_graft_pages(
     rupdf_pdf *dst, const rupdf_pdf *src, const size_t *src_pages, size_t src_count,
     size_t at, rupdf_error **out_err);
@@ -573,6 +581,12 @@ RUPDF_API rupdf_error_code rupdf_pdf_save_to_path(
     const rupdf_pdf *pdf, const char *path, bool incremental, uint8_t garbage, bool compress,
     rupdf_error **out_err);
 RUPDF_API char *rupdf_pdf_export_xfdf(const rupdf_pdf *pdf, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_import_xfdf(
+    rupdf_pdf *pdf, const char *xfdf_xml, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_export_fdf(
+    const rupdf_pdf *pdf, uint8_t **out_data, size_t *out_len, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_import_fdf(
+    rupdf_pdf *pdf, const uint8_t *data, size_t len, rupdf_error **out_err);
 RUPDF_API void rupdf_pdf_free(rupdf_pdf *pdf);
 
 RUPDF_API size_t rupdf_pdf_annot_count(
@@ -584,6 +598,30 @@ RUPDF_API rupdf_annot *rupdf_pdf_annot_create(
     const char *contents, const char *author, rupdf_error **out_err);
 RUPDF_API rupdf_error_code rupdf_pdf_annot_set_contents(
     rupdf_pdf *pdf, rupdf_annot *annot, const char *contents, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_annot_set_author(
+    rupdf_pdf *pdf, rupdf_annot *annot, const char *author, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_annot_set_rect(
+    rupdf_pdf *pdf, rupdf_annot *annot, rupdf_rect rect, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_annot_set_color(
+    rupdf_pdf *pdf, rupdf_annot *annot, const float *components, size_t count,
+    rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_annot_set_interior_color(
+    rupdf_pdf *pdf, rupdf_annot *annot, const float *components, size_t count,
+    rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_annot_set_opacity(
+    rupdf_pdf *pdf, rupdf_annot *annot, float opacity, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_annot_set_flags(
+    rupdf_pdf *pdf, rupdf_annot *annot, uint32_t flags, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_annot_set_border_width(
+    rupdf_pdf *pdf, rupdf_annot *annot, float width, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_annot_set_quad_points(
+    rupdf_pdf *pdf, rupdf_annot *annot, const rupdf_quad *quads, size_t count,
+    rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_annot_set_vertices(
+    rupdf_pdf *pdf, rupdf_annot *annot, const rupdf_point *points, size_t count,
+    rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_annot_update(
+    rupdf_pdf *pdf, rupdf_annot *annot, rupdf_error **out_err);
 RUPDF_API rupdf_error_code rupdf_pdf_annot_delete(
     rupdf_pdf *pdf, const rupdf_annot *annot, rupdf_error **out_err);
 RUPDF_API char *rupdf_annot_subtype(const rupdf_annot *annot, rupdf_error **out_err);
@@ -592,6 +630,13 @@ RUPDF_API char *rupdf_annot_contents(const rupdf_annot *annot, rupdf_error **out
 RUPDF_API char *rupdf_annot_author(const rupdf_annot *annot, rupdf_error **out_err);
 RUPDF_API float rupdf_annot_opacity(const rupdf_annot *annot);
 RUPDF_API size_t rupdf_annot_page(const rupdf_annot *annot);
+RUPDF_API uint32_t rupdf_annot_flags(const rupdf_annot *annot);
+RUPDF_API float rupdf_annot_border_width(const rupdf_annot *annot);
+RUPDF_API size_t rupdf_annot_color(const rupdf_annot *annot, float *out_components);
+RUPDF_API size_t rupdf_annot_quad_count(const rupdf_annot *annot);
+RUPDF_API rupdf_quad rupdf_annot_quad(const rupdf_annot *annot, size_t index);
+RUPDF_API size_t rupdf_annot_vertex_count(const rupdf_annot *annot);
+RUPDF_API rupdf_point rupdf_annot_vertex(const rupdf_annot *annot, size_t index);
 RUPDF_API void rupdf_annot_free(rupdf_annot *annot);
 
 RUPDF_API size_t rupdf_pdf_widget_count(const rupdf_pdf *pdf);
@@ -623,6 +668,60 @@ RUPDF_API char *rupdf_signature_report_field_name(
 RUPDF_API char *rupdf_signature_report_signer_name(
     const rupdf_signature_report *report, size_t index, rupdf_error **out_err);
 RUPDF_API void rupdf_signature_report_free(rupdf_signature_report *report);
+
+RUPDF_API rupdf_error_code rupdf_pdf_sign_pkcs12(
+    rupdf_pdf *pdf, const uint8_t *pkcs12_data, size_t pkcs12_len, const char *password,
+    const char *field_name, const char *reason, const char *location, rupdf_error **out_err);
+RUPDF_API char *rupdf_pdf_verify_signatures_json(const rupdf_pdf *pdf, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_clear_signatures(
+    rupdf_pdf *pdf, const char *field_name, rupdf_error **out_err);
+
+RUPDF_API rupdf_error_code rupdf_pdf_bake(
+    rupdf_pdf *pdf, bool annotations, bool forms, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_redact_rects(
+    rupdf_pdf *pdf, size_t page_index, const rupdf_rect *rects, size_t rect_count,
+    const char *overlay_text, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_rewrite_images(
+    rupdf_pdf *pdf, float target_dpi, uint8_t jpeg_quality, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_subset_fonts(rupdf_pdf *pdf, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_deduplicate(rupdf_pdf *pdf, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_recolor(
+    rupdf_pdf *pdf, const char *target_colors, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_trim(
+    rupdf_pdf *pdf, const char *box_name, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_poster(
+    rupdf_pdf *pdf, uint32_t cols, uint32_t rows, rupdf_error **out_err);
+RUPDF_API char *rupdf_pdf_audit_json(const rupdf_pdf *pdf, size_t top_n, rupdf_error **out_err);
+
+RUPDF_API size_t rupdf_pdf_layer_count(const rupdf_pdf *pdf);
+RUPDF_API char *rupdf_pdf_layer_name(
+    const rupdf_pdf *pdf, size_t index, rupdf_error **out_err);
+RUPDF_API bool rupdf_pdf_layer_is_visible(const rupdf_pdf *pdf, size_t index);
+RUPDF_API rupdf_error_code rupdf_pdf_layer_set_visible(
+    rupdf_pdf *pdf, size_t index, bool visible, rupdf_error **out_err);
+
+RUPDF_API size_t rupdf_pdf_embedded_file_count(const rupdf_pdf *pdf);
+RUPDF_API char *rupdf_pdf_embedded_file_name(
+    const rupdf_pdf *pdf, size_t index, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_embedded_file_extract(
+    const rupdf_pdf *pdf, const char *name, uint8_t **out_data, size_t *out_len,
+    rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_embedded_file_add(
+    rupdf_pdf *pdf, const char *name, const uint8_t *data, size_t len,
+    const char *mime_type, const char *description, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_embedded_file_delete(
+    rupdf_pdf *pdf, const char *name, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_set_collection(
+    rupdf_pdf *pdf, const char *view_mode, const char *initial_doc, rupdf_error **out_err);
+
+RUPDF_API char *rupdf_pdf_extract_invoice(const rupdf_pdf *pdf, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_embed_invoice(
+    rupdf_pdf *pdf, const uint8_t *xml_data, size_t xml_len,
+    const char *standard, const char *profile, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_set_outline_json(
+    rupdf_pdf *pdf, const char *outline_json, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_add_ocr_layer_json(
+    rupdf_pdf *pdf, size_t page_index, const char *words_json, rupdf_error **out_err);
 
 /* =========================================================================
  * Barcodes & OCR

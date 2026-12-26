@@ -156,6 +156,9 @@ internal static partial class NativeMethods
     [LibraryImport(LibName)]
     internal static partial nint rupdf_last_error_message();
 
+    [LibraryImport(LibName)]
+    internal static partial void rupdf_clear_error();
+
     // =========================================================================
     // Context, CancelToken, ColorSpace, Archive
     // =========================================================================
@@ -253,6 +256,10 @@ internal static partial class NativeMethods
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static unsafe partial nint rupdf_document_open_bytes(
         nint ctx, byte* data, nuint len, string? hint, NativeOpenOptions* opts, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static unsafe partial nint rupdf_document_open_bytes_as(
+        nint ctx, byte* data, nuint len, int format, NativeOpenOptions* opts, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial nint rupdf_document_clone(nint doc);
@@ -449,6 +456,10 @@ internal static partial class NativeMethods
     internal static partial nint rupdf_pixmap_samples(nint pixmap, out nuint outLen);
 
     [LibraryImport(LibName)]
+    internal static partial void rupdf_pixmap_resolution(
+        nint pixmap, out float outXDpi, out float outYDpi);
+
+    [LibraryImport(LibName)]
     internal static partial void rupdf_pixmap_clear(nint pixmap, [MarshalAs(UnmanagedType.U1)] bool transparent);
 
     [LibraryImport(LibName)]
@@ -475,6 +486,12 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibName)]
     internal static partial nint rupdf_pixmap_subsample(nint pixmap, byte shift, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial nint rupdf_pixmap_deskew(nint pixmap, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial nint rupdf_pixmap_autowarp(nint pixmap, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pixmap_encode_png(
@@ -599,6 +616,9 @@ internal static partial class NativeMethods
     internal static partial bool rupdf_story_is_finished(nint story);
 
     [LibraryImport(LibName)]
+    internal static partial nint rupdf_story_cancel_token(nint story, out nint outErr);
+
+    [LibraryImport(LibName)]
     internal static partial int rupdf_story_write_pdf_bytes(
         nint story, NativeRect pageBounds, NativeRect contentRect,
         out nint outData, out nuint outLen, out nint outErr);
@@ -706,6 +726,13 @@ internal static partial class NativeMethods
     internal static partial int rupdf_pdf_delete_page(nint pdf, nuint at, out nint outErr);
 
     [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_move_page(
+        nint pdf, nuint fromIndex, nuint toIndex, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_merge_from(nint dst, nint src, out nint outErr);
+
+    [LibraryImport(LibName)]
     internal static unsafe partial int rupdf_pdf_graft_pages(
         nint dst, nint src, nuint* srcPages, nuint srcCount, nuint at, out nint outErr);
 
@@ -738,6 +765,17 @@ internal static partial class NativeMethods
     [LibraryImport(LibName)]
     internal static partial nint rupdf_pdf_export_xfdf(nint pdf, out nint outErr);
 
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_import_xfdf(nint pdf, string xfdfXml, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_export_fdf(
+        nint pdf, out nint outData, out nuint outLen, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static unsafe partial int rupdf_pdf_import_fdf(
+        nint pdf, byte* data, nuint len, out nint outErr);
+
     [LibraryImport(LibName)]
     internal static partial void rupdf_pdf_free(nint pdf);
 
@@ -756,6 +794,45 @@ internal static partial class NativeMethods
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_annot_set_contents(
         nint pdf, nint annot, string contents, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_annot_set_author(
+        nint pdf, nint annot, string author, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_annot_set_rect(
+        nint pdf, nint annot, NativeRect rect, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static unsafe partial int rupdf_pdf_annot_set_color(
+        nint pdf, nint annot, float* components, nuint count, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static unsafe partial int rupdf_pdf_annot_set_interior_color(
+        nint pdf, nint annot, float* components, nuint count, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_annot_set_opacity(
+        nint pdf, nint annot, float opacity, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_annot_set_flags(
+        nint pdf, nint annot, uint flags, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_annot_set_border_width(
+        nint pdf, nint annot, float width, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static unsafe partial int rupdf_pdf_annot_set_quad_points(
+        nint pdf, nint annot, NativeQuad* quads, nuint count, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static unsafe partial int rupdf_pdf_annot_set_vertices(
+        nint pdf, nint annot, NativePoint* points, nuint count, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_annot_update(nint pdf, nint annot, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_annot_delete(nint pdf, nint annot, out nint outErr);
@@ -777,6 +854,27 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibName)]
     internal static partial nuint rupdf_annot_page(nint annot);
+
+    [LibraryImport(LibName)]
+    internal static partial uint rupdf_annot_flags(nint annot);
+
+    [LibraryImport(LibName)]
+    internal static partial float rupdf_annot_border_width(nint annot);
+
+    [LibraryImport(LibName)]
+    internal static unsafe partial nuint rupdf_annot_color(nint annot, float* outComponents);
+
+    [LibraryImport(LibName)]
+    internal static partial nuint rupdf_annot_quad_count(nint annot);
+
+    [LibraryImport(LibName)]
+    internal static partial NativeQuad rupdf_annot_quad(nint annot, nuint index);
+
+    [LibraryImport(LibName)]
+    internal static partial nuint rupdf_annot_vertex_count(nint annot);
+
+    [LibraryImport(LibName)]
+    internal static partial NativePoint rupdf_annot_vertex(nint annot, nuint index);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_annot_free(nint annot);
@@ -819,6 +917,9 @@ internal static partial class NativeMethods
     internal static partial bool rupdf_widget_is_checked(nint widget);
 
     [LibraryImport(LibName)]
+    internal static partial uint rupdf_widget_object_number(nint widget);
+
+    [LibraryImport(LibName)]
     internal static partial void rupdf_widget_free(nint widget);
 
     [LibraryImport(LibName)]
@@ -839,6 +940,102 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_signature_report_free(nint report);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static unsafe partial int rupdf_pdf_sign_pkcs12(
+        nint pdf, byte* pkcs12Data, nuint pkcs12Len, string password,
+        string? fieldName, string? reason, string? location, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial nint rupdf_pdf_verify_signatures_json(nint pdf, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_clear_signatures(
+        nint pdf, string? fieldName, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_bake(
+        nint pdf, [MarshalAs(UnmanagedType.U1)] bool annotations,
+        [MarshalAs(UnmanagedType.U1)] bool forms, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static unsafe partial int rupdf_pdf_redact_rects(
+        nint pdf, nuint pageIndex, NativeRect* rects, nuint rectCount,
+        string? overlayText, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_rewrite_images(
+        nint pdf, float targetDpi, byte jpegQuality, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_subset_fonts(nint pdf, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_deduplicate(nint pdf, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_recolor(nint pdf, string targetColors, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_trim(nint pdf, string? boxName, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_poster(nint pdf, uint cols, uint rows, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial nint rupdf_pdf_audit_json(nint pdf, nuint topN, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial nuint rupdf_pdf_layer_count(nint pdf);
+
+    [LibraryImport(LibName)]
+    internal static partial nint rupdf_pdf_layer_name(nint pdf, nuint index, out nint outErr);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool rupdf_pdf_layer_is_visible(nint pdf, nuint index);
+
+    [LibraryImport(LibName)]
+    internal static partial int rupdf_pdf_layer_set_visible(
+        nint pdf, nuint index, [MarshalAs(UnmanagedType.U1)] bool visible, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial nuint rupdf_pdf_embedded_file_count(nint pdf);
+
+    [LibraryImport(LibName)]
+    internal static partial nint rupdf_pdf_embedded_file_name(nint pdf, nuint index, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_embedded_file_extract(
+        nint pdf, string name, out nint outData, out nuint outLen, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static unsafe partial int rupdf_pdf_embedded_file_add(
+        nint pdf, string name, byte* data, nuint len,
+        string? mimeType, string? description, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_embedded_file_delete(
+        nint pdf, string name, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_set_collection(
+        nint pdf, string? viewMode, string? initialDoc, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial nint rupdf_pdf_extract_invoice(nint pdf, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static unsafe partial int rupdf_pdf_embed_invoice(
+        nint pdf, byte* xmlData, nuint xmlLen, string? standard, string? profile, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_set_outline_json(
+        nint pdf, string outlineJson, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_add_ocr_layer_json(
+        nint pdf, nuint pageIndex, string wordsJson, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nint rupdf_barcode_encode(string formatName, string payload, out nint outErr);

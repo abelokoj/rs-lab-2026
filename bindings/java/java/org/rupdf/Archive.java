@@ -1,6 +1,8 @@
 package org.rupdf;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.Arrays;
 import java.util.List;
 
@@ -16,12 +18,21 @@ public class Archive extends NativeHandle {
         super(NativeBridge.archiveOpenBytes(bytes));
     }
 
+    public Archive(Buffer buffer) {
+        this(buffer.getBytes());
+    }
+
     public Archive(SeekableInputStream stream) throws IOException {
         this(stream.readAllBytes());
     }
 
     protected Archive(long handle) {
         super(handle);
+    }
+
+    /** Returns the number of entries stored in this archive. */
+    public int countEntries() {
+        return NativeBridge.archiveCountEntries(requireHandle());
     }
 
     /** Returns {@code true} if the archive contains an entry named {@code name}. */
@@ -39,6 +50,11 @@ public class Archive extends NativeHandle {
         Buffer buf = new Buffer();
         buf.writeBytes(readEntryBytes(name));
         return buf;
+    }
+
+    /** Opens an {@link InputStream} reading the contents of entry {@code name}. */
+    public InputStream openEntryStream(String name) {
+        return new ByteArrayInputStream(readEntryBytes(name));
     }
 
     /** Lists all entry names stored in this archive. */

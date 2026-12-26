@@ -34,6 +34,19 @@ public class Story extends NativeHandle {
         this(html, "", null, 12.0f);
     }
 
+    public Story(Buffer htmlBuffer, String userCss, Archive archive, float em) {
+        this(htmlBuffer.asString(), userCss, archive, em);
+    }
+
+    public Story(Buffer htmlBuffer, String userCss, float em) {
+        this(htmlBuffer.asString(), userCss, null, em);
+    }
+
+    /** Returns an editable {@link DOM} snapshot of this story's parsed HTML document tree. */
+    public DOM document() {
+        return new DOM(NativeBridge.storyGetDom(requireHandle()));
+    }
+
     /** Places the next unlaid slice of the story into {@code where}. */
     public PlaceResult place(Rect where) {
         float[] res = NativeBridge.storyPlace(requireHandle(), where.x0, where.y0, where.x1, where.y1);
@@ -53,9 +66,18 @@ public class Story extends NativeHandle {
         NativeBridge.storyDraw(requireHandle(), dev.requireHandle(), m.a, m.b, m.c, m.d, m.e, m.f);
     }
 
+    public void draw(Device dev) {
+        draw(dev, Matrix.Identity());
+    }
+
     /** Advances past the currently placed slice; returns {@code true} if the story is finished. */
     public boolean advance() {
         return NativeBridge.storyStep(requireHandle(), 0);
+    }
+
+    /** Returns {@code true} if all content of the story has been placed and advanced past. */
+    public boolean isFinished() {
+        return NativeBridge.storyStep(requireHandle(), -1);
     }
 
     /** Resets layout back to the beginning of the story. */

@@ -177,6 +177,7 @@ impl PptxWriter {
                         block.bbox,
                         bounds,
                         links,
+                        self.context.page_map(),
                         &lang,
                         out,
                         rels,
@@ -206,6 +207,7 @@ impl PptxWriter {
                         block.bbox,
                         bounds,
                         links,
+                        self.context.page_map(),
                         &lang,
                         out,
                         rels,
@@ -390,6 +392,7 @@ fn write_text_box(
     bbox: Rect,
     bounds: Rect,
     links: &[Link],
+    page_map: Option<&[usize]>,
     lang: &str,
     out: &mut String,
     rels: &mut Vec<SlideRel>,
@@ -407,7 +410,7 @@ fn write_text_box(
     let cy = pt_to_emu(bbox.height().max(12.0) + 2.0);
     let chars = running_chars(page, lines);
     let rtl = is_rtl_chars(&chars);
-    let runs = build_runs(page, &chars, links);
+    let runs = build_runs(page, &chars, links, page_map);
 
     let _ = write!(
         out,
@@ -493,8 +496,8 @@ fn write_drawingml_runs(runs: &[Run], lang: &str, out: &mut String, rels: &mut V
             out,
             "<a:r><a:rPr lang=\"{lang_attr}\" sz=\"{sz}\" b=\"{b}\" i=\"{i}\"{u}{strike}{baseline}>\
              <a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill>{highlight}\
-             <a:latin typeface=\"{font}\"/><a:cs typeface=\"{font}\"/>{hlink}\
-             </a:rPr><a:t>{}</a:t></a:r>",
+             <a:latin typeface=\"{font}\"/><a:ea typeface=\"{font}\"/><a:cs typeface=\"{font}\"/>\
+             {hlink}</a:rPr><a:t>{}</a:t></a:r>",
             escape_text(&run.text),
         );
     }
@@ -545,6 +548,7 @@ fn write_slide_table(
     bbox: Rect,
     bounds: Rect,
     links: &[Link],
+    page_map: Option<&[usize]>,
     lang: &str,
     out: &mut String,
     rels: &mut Vec<SlideRel>,
@@ -647,7 +651,7 @@ fn write_slide_table(
                     for block in &cell.blocks {
                         if let BlockContent::Text(tb) = &block.content {
                             let chars = running_chars(page, page.block_lines(tb));
-                            let runs = build_runs(page, &chars, links);
+                            let runs = build_runs(page, &chars, links, page_map);
                             out.push_str("<a:p>");
                             write_drawingml_runs(&runs, lang, out, rels);
                             out.push_str("</a:p>");
@@ -953,6 +957,7 @@ mod tests {
                 .expect("UTF-8");
             if options.contains("editable") {
                 assert!(s1.contains("Slide One"), "{s1}");
+                assert!(s1.contains("<a:ea typeface=\"SlideFont\"/>"), "{s1}");
                 assert!(s1.contains("<p:pic>"), "{s1}");
             } else {
                 assert!(s1.contains("<p:pic>"), "{s1}");

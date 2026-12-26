@@ -1,5 +1,6 @@
 package org.rupdf;
 
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -8,6 +9,11 @@ import java.util.List;
 public class Page extends NativeHandle {
     Page(long handle) {
         super(handle);
+    }
+
+    /** Returns this page as a {@link PDFPage}, or {@code null} if not backed by a PDF document. */
+    public PDFPage asPDFPage() {
+        return this instanceof PDFPage p ? p : null;
     }
 
     /** Returns the page bounding rectangle in points (origin top-left). */
@@ -38,6 +44,10 @@ public class Page extends NativeHandle {
 
     public Pixmap toPixmap(Matrix ctm, ColorSpace cs, boolean alpha) {
         return toPixmap(ctm, cs, alpha, true, null);
+    }
+
+    public Pixmap toPixmap() {
+        return toPixmap(Matrix.Identity(), ColorSpace.DeviceRGB, false, true, null);
     }
 
     /** Records this page into a thread-safe shareable {@link DisplayList}. */
@@ -87,8 +97,34 @@ public class Page extends NativeHandle {
         run(dev, ctm, true, cookie);
     }
 
+    public void run(Device dev, Matrix ctm) {
+        run(dev, ctm, true, null);
+    }
+
     public void runPageContents(Device dev, Matrix ctm, Cookie cookie) {
         run(dev, ctm, false, cookie);
+    }
+
+    public void runPageAnnots(Device dev, Matrix ctm, Cookie cookie) {
+        if (this instanceof PDFPage pdfPage) {
+            for (PDFAnnotation annot : pdfPage.getAnnotations()) {
+                try (annot) {
+                    if (!annot.isWidget()) {
+                        annot.run(dev, ctm, cookie);
+                    }
+                }
+            }
+        }
+    }
+
+    public void runPageWidgets(Device dev, Matrix ctm, Cookie cookie) {
+        if (this instanceof PDFPage pdfPage) {
+            for (PDFWidget widget : pdfPage.getWidgets()) {
+                try (widget) {
+                    widget.run(dev, ctm, cookie);
+                }
+            }
+        }
     }
 
     /** Returns all interactive links on this page. */
@@ -113,5 +149,18 @@ public class Page extends NativeHandle {
             }
         }
         return out;
+    }
+
+    public Quad[][] search(String needle, int maxHits) {
+        Quad[][] all = search(needle);
+        if (maxHits > 0 && all.length > maxHits) {
+            return Arrays.copyOf(all, maxHits);
+        }
+        return all;
+    }
+
+    /** Decodes all 1D and 2D barcodes present on this page. */
+    public List<BarcodeInfo> decodeBarcodes() {
+        return BarcodeInfo.decode(this);
     }
 }

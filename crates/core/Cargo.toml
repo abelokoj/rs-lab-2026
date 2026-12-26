@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
+default = ["sevenz"]
 # Reading 7z archives.
 sevenz = ["dep:sevenz-rust2"]
 

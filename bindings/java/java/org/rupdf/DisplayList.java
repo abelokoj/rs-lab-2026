@@ -1,5 +1,7 @@
 package org.rupdf;
 
+import java.util.List;
+
 /**
  * Thread-safe recorded drawing list for one page, replayable across concurrent threads.
  */
@@ -64,5 +66,25 @@ public class DisplayList extends NativeHandle {
 
     public StructuredText toStructuredText() {
         return toStructuredText(null, null);
+    }
+
+    /** Searches text inside this display list for {@code needle}. */
+    public Quad[][] search(String needle) {
+        List<Object> groups = JsonMini.asArray(
+                JsonMini.parse(NativeBridge.displayListSearchJson(requireHandle(), needle)));
+        Quad[][] out = new Quad[groups.size()][];
+        for (int i = 0; i < groups.size(); i++) {
+            List<Object> quads = JsonMini.asArray(groups.get(i));
+            out[i] = new Quad[quads.size()];
+            for (int j = 0; j < quads.size(); j++) {
+                out[i][j] = JsonMini.asQuad(quads.get(j));
+            }
+        }
+        return out;
+    }
+
+    /** Decodes all 1D and 2D barcodes present in this display list. */
+    public List<BarcodeInfo> decodeBarcodes() {
+        return BarcodeInfo.decode(this);
     }
 }

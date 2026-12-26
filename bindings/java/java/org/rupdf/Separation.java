@@ -13,14 +13,19 @@ public class Separation extends NativeHandle {
     public final int cmyk;
 
     public Separation(String name, int rgba, int cmyk) {
-        super(NativeBridge.separationsNew());
+        super(createWithSpot(name, rgba));
         this.name = name;
         this.rgba = rgba;
         this.cmyk = cmyk;
+    }
+
+    private static long createWithSpot(String name, int rgba) {
+        long h = NativeBridge.separationsNew();
         float r = ((rgba >>> 16) & 0xFF) / 255.0f;
         float g = ((rgba >>> 8) & 0xFF) / 255.0f;
         float b = (rgba & 0xFF) / 255.0f;
-        NativeBridge.separationsAdd(requireHandle(), name, r, g, b, SPOT);
+        NativeBridge.separationsAdd(h, name, r, g, b, SPOT);
+        return h;
     }
 
     /** Registers an additional spot ink with RGB fallback and separation behavior. */

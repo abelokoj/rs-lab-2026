@@ -16,7 +16,7 @@ use rupdf_display::{
     Layout, Mask, Raster, RasterSamples, Tile,
 };
 use rupdf_output::{OutputFormat, WriterOptions};
-use rupdf_render::{AntiAliasing, RenderOptions, Renderer};
+use rupdf_render::{AntiAliasing, OverprintMode, RenderOptions, Renderer};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
@@ -339,13 +339,13 @@ impl<W: Write> Write for CountingHashWriter<W> {
     }
 }
 
-/// On-demand band image source that rasterizes only a single horizontal band of `list` and
-/// applies a 256-entry `sample.powf(1.0 / gamma)` LUT in-place to the rendered band pixels.
+/// On-demand band image source that rasterizes only a single horizontal band of `list` with
+/// configured overprint behavior and optional 256-entry `sample.powf(1.0 / gamma)` LUT.
 struct GammaBandSource {
     list: Arc<DisplayList>,
     renderer: Renderer,
     band_area: IntRect,
-    lut: Arc<[u8; 256]>,
+    lut: Option<Arc<[u8; 256]>>,
 }
 
 impl ImageSource for GammaBandSource {
@@ -371,13 +371,17 @@ impl ImageSource for GammaBandSource {
         let mut samples = Vec::with_capacity(w as usize * h as usize * usize::from(comps));
         for y in area.y0..area.y1 {
             if let Some(row) = pixmap.row_8(y) {
-                for pixel in row.chunks_exact(usize::from(comps)) {
-                    for &c in &pixel[..colorants] {
-                        samples.push(self.lut[usize::from(c)]);
+                if let Some(ref lut) = self.lut {
+                    for pixel in row.chunks_exact(usize::from(comps)) {
+                        for &c in &pixel[..colorants] {
+                            samples.push(lut[usize::from(c)]);
+                        }
+                        if has_alpha {
+                            samples.push(pixel[colorants]);
+                        }
                     }
-                    if has_alpha {
-                        samples.push(pixel[colorants]);
-                    }
+                } else {
+                    samples.extend_from_slice(row);
                 }
             }
         }
@@ -444,7 +448,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
 
     let (xdpi, ydpi) = parse_dpi_pair(parsed.value('r').unwrap_or("300"))?;
     let rotation_spec = parse_rotation_spec(parsed.value('R'))?;
-    let gamma = parse_gamma(parsed.parse_f32('G')?)?;
+    let raw_gamma = parsed.parse_f32('G')?;
+    let gamma = parse_gamma(raw_gamma)?;
 
     let width_in = parse_positive_inches(parsed.value('w'), "media width")?;
     let height_in = parse_positive_inches(parsed.value('h'), "media height")?;
@@ -547,6 +552,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             opt_parts.push(format!("text={text_level}"));
         }
     }
+    if let Some(g_val) = raw_gamma {
+        opt_parts.push(format!("gamma={g_val}"));
+    }
     if let Some(op) = parsed.long_value("overprint") {
         let mode = match op.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "no" => "off",
@@ -560,11 +568,39 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         };
         opt_parts.push(format!("overprint={mode}"));
     }
+    if pipeline_pages {
+        opt_parts.push("parallel=yes".to_owned());
+    }
 
     let combined_opts = opt_parts.join(",");
     let mut writer_opts = WriterOptions::from(Options::parse(&combined_opts)?);
     writer_opts.limits = doc.limits();
     writer_opts.cancel = cancel.clone();
+
+    // Extract muraster-level raster pipeline options (`gamma`, `overprint`, `parallel`) from
+    // `writer_opts.options` so both CLI flags (`-G`, `--overprint`, `-P`) and `-O` equivalents are
+    // honored while `Options::finish()` still reports genuine unknown options to `diagnostics`.
+    let effective_gamma = match writer_opts.options.take_number("gamma")? {
+        Some(g) => parse_gamma(Some(g as f32))?,
+        None => gamma,
+    };
+    let effective_overprint = match writer_opts.options.take_string("overprint") {
+        None => OverprintMode::Follow,
+        Some(mode) => match mode.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "no" | "false" => OverprintMode::Ignore,
+            "1" | "on" | "yes" | "true" | "2" | "simulate" | "sim" => OverprintMode::Follow,
+            other => {
+                return Err(CliError::usage(format!(
+                    "invalid overprint option {other:?}; expected off, on, or simulate"
+                )));
+            }
+        },
+    };
+    let effective_parallel = writer_opts
+        .options
+        .take_bool("parallel")?
+        .unwrap_or(pipeline_pages);
+    let writer_diagnostics = writer_opts.diagnostics.clone();
 
     let stats_flags = parsed.values('s').join("");
     let want_time = stats_flags.contains('t');
@@ -576,6 +612,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         Some(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(num_threads)
+                .build()
+                .map_err(|err| CliError::runtime(format!("thread pool error: {err}")))?,
+        )
+    } else if effective_parallel {
+        Some(
+            rayon::ThreadPoolBuilder::new()
                 .build()
                 .map_err(|err| CliError::runtime(format!("thread pool error: {err}")))?,
         )
@@ -639,7 +681,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         }
     };
 
-    let gamma_lut: Option<Arc<[u8; 256]>> = gamma.map(|g| Arc::new(build_gamma_lut(g)));
+    let gamma_lut: Option<Arc<[u8; 256]>> = effective_gamma.map(|g| Arc::new(build_gamma_lut(g)));
 
     let started = Instant::now();
     let mut writer = create_writer(format, writer_opts, sink)?;
@@ -671,6 +713,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
                 (xdpi, ydpi),
                 color_mode,
                 aa_level_for_gamma,
+                effective_overprint,
                 band_height,
                 gamma_lut.as_ref(),
                 doc.limits(),
@@ -719,7 +762,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             }
         };
 
-    if pipeline_pages && pages.len() > 1 {
+    if effective_parallel && pages.len() > 1 {
         // Bounded 1-page lookahead channel: producer interprets page `i + 1` while the main
         // thread rasterizes and streams bands of page `i`, holding at most 2 DisplayLists.
         std::thread::scope(|scope| -> CliResult<()> {
@@ -755,6 +798,11 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     writer.finish()?;
     if let Some(ref stage) = stdout_stage {
         stage.drain_to(io.stdout)?;
+    }
+    if !quiet {
+        for warning in writer_diagnostics.take() {
+            writeln!(io.stderr, "warning: {warning}")?;
+        }
     }
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -941,6 +989,7 @@ fn prepare_page_display_list(
     dpi: (f64, f64),
     color_mode: EffectiveColorMode,
     aa: AntiAliasing,
+    overprint: OverprintMode,
     band_height: Option<u32>,
     gamma_lut: Option<&Arc<[u8; 256]>>,
     limits: Limits,
@@ -1025,17 +1074,18 @@ fn prepare_page_display_list(
         list
     };
 
-    let Some(lut) = gamma_lut else {
+    if gamma_lut.is_none() && overprint == OverprintMode::Follow {
         return transformed;
-    };
+    }
 
     wrap_display_list_with_gamma_bands(
         transformed,
         dpi,
         color_mode,
         aa,
+        overprint,
         band_height,
-        Arc::clone(lut),
+        gamma_lut.cloned(),
         limits,
     )
 }
@@ -1200,13 +1250,18 @@ fn transform_display_list(list: &DisplayList, new_bounds: Rect, outer: Matrix) -
     builder.finish()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "banded raster pipeline configuration"
+)]
 fn wrap_display_list_with_gamma_bands(
     list: Arc<DisplayList>,
     dpi: (f64, f64),
     color_mode: EffectiveColorMode,
     aa: AntiAliasing,
+    overprint: OverprintMode,
     band_height: Option<u32>,
-    lut: Arc<[u8; 256]>,
+    lut: Option<Arc<[u8; 256]>>,
     limits: Limits,
 ) -> Arc<DisplayList> {
     let bounds = list.bounds();
@@ -1226,6 +1281,7 @@ fn wrap_display_list_with_gamma_bands(
     base_opts.space = space.clone();
     base_opts.anti_aliasing = aa;
     base_opts.text_anti_aliasing = aa;
+    base_opts.overprint = overprint;
     base_opts.limits = limits;
     base_opts.resolution = (dpi.0 as f32, dpi.1 as f32);
     base_opts.transform = Matrix::translate(-bounds.x0, -bounds.y0)
@@ -1244,7 +1300,7 @@ fn wrap_display_list_with_gamma_bands(
             list: Arc::clone(&list),
             renderer: base_renderer.clone(),
             band_area,
-            lut: Arc::clone(&lut),
+            lut: lut.clone(),
         };
         let image = Image::new(
             (px_w, band_h),
@@ -1282,7 +1338,12 @@ pub(crate) fn parse_muraster_aa(raw: &str) -> CliResult<(String, Option<String>)
                 let bits: u32 = digits.parse().map_err(|_| {
                     CliError::usage(format!("invalid anti-aliasing level {raw:?} for '-A'"))
                 })?;
-                Ok(format!("aa{}", bits.min(8)))
+                Ok(match bits {
+                    0..=8 => format!("aa{bits}"),
+                    9 => "cop".to_owned(),
+                    10 => "app".to_owned(),
+                    _ => "aa8".to_owned(),
+                })
             }
         }
     };
@@ -1487,6 +1548,7 @@ mod tests {
             (72.0, 72.0),
             EffectiveColorMode::Rgb,
             AntiAliasing::Full,
+            OverprintMode::Follow,
             Some(64),
             None,
             Limits::default(),

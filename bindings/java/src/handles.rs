@@ -6,12 +6,12 @@
 //! and guarantees type safety when a caller passes an unexpected handle ID.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use rupdf::{Document, DocumentWriter, Page, SharedBuffer};
 use rupdf_color::{ColorSpace, DefaultColorSpaces, Separations};
-use rupdf_core::archive::{Archive, MemoryArchive};
+use rupdf_core::archive::{Archive, ArchiveError, MemoryArchive, MultiArchive};
 use rupdf_core::{CancelToken, Path};
 use rupdf_display::{
     BoundsDevice, Device, DisplayList, DisplayListBuilder, Image, OutlineItem, Shading,
@@ -21,11 +21,216 @@ use rupdf_font::Font;
 use rupdf_ocr::OcrEngine;
 use rupdf_pdf::protect::{KeySigner, VerifyOptions};
 use rupdf_pdf::syntax::{File as PdfFile, Graft, ObjRef, Object as PdfObject};
-use rupdf_reflow::html::Story;
+use rupdf_reflow::html::{Dom, DomError, NodeId as DomNodeId, Story};
 use rupdf_render::{Bitmap, Pixmap, RasterDevice};
 use rupdf_stext::TextPage;
 
 use crate::error::{BindingResult, JniBindingError};
+
+/// Cooperative cancellation token and progress counters backing `Cookie` and `CancelToken`.
+#[derive(Debug, Default)]
+pub struct CookieState {
+    /// Cooperative cancellation token shared with `RuPDF` tasks.
+    pub token: CancelToken,
+    /// Whether an operation finished with incomplete results.
+    pub incomplete: AtomicBool,
+    /// Current progress counter.
+    pub progress: AtomicI32,
+    /// Total expected progress steps (`0` or `-1` when unknown).
+    pub progress_max: AtomicI32,
+    /// Non-fatal error count accumulated during the operation.
+    pub errors: AtomicI32,
+}
+
+impl CookieState {
+    /// Creates a fresh uncancelled [`CookieState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            token: CancelToken::new(),
+            incomplete: AtomicBool::new(false),
+            progress: AtomicI32::new(0),
+            progress_max: AtomicI32::new(0),
+            errors: AtomicI32::new(0),
+        }
+    }
+}
+
+/// Bidirectional graft session supporting both `src.newPDFGraftMap()` and `dst.newGraftMap()`.
+#[derive(Debug, Default)]
+pub struct GraftSession {
+    /// Owning document handle on which the graft map was created.
+    pub owner_doc: i64,
+    /// Deduplicating [`Graft`] maps keyed by `(src_doc_handle, dst_doc_handle)`.
+    pub maps: HashMap<(i64, i64), Graft>,
+}
+
+impl GraftSession {
+    /// Creates a new graft session bound to `owner_doc`.
+    #[must_use]
+    pub fn new(owner_doc: i64) -> Self {
+        Self {
+            owner_doc,
+            maps: HashMap::new(),
+        }
+    }
+
+    /// Returns a mutable reference to the [`Graft`] for `(src_doc, dst_doc)`.
+    pub fn get_or_create<'a>(
+        &'a mut self,
+        src_doc: i64,
+        src_file: &PdfFile,
+        dst_doc: i64,
+    ) -> &'a mut Graft {
+        self.maps
+            .entry((src_doc, dst_doc))
+            .or_insert_with(|| Graft::new(src_file))
+    }
+}
+
+/// Editable [`Dom`] paired with a stable `i32 -> NodeId` table and attribute name registry.
+#[derive(Debug, Clone)]
+pub struct DomSession {
+    /// Underlying editable DOM tree.
+    pub dom: Dom,
+    /// Registered `NodeId` slots indexed by Java `int` node identifier (`0` = document node).
+    pub nodes: Vec<DomNodeId>,
+    /// Reverse lookup from `NodeId` to Java `int` identifier.
+    pub index_of: HashMap<DomNodeId, i32>,
+    /// Known attribute names per node (used during XML/HTML serialization).
+    pub attr_names: HashMap<DomNodeId, Vec<String>>,
+    /// Preserved mixed-case element tag names for XML nodes (since `Dom` lowercases HTML tag names).
+    pub original_tags: HashMap<DomNodeId, String>,
+}
+
+impl DomSession {
+    /// Wraps an existing [`Dom`], pre-registering all reachable nodes.
+    #[must_use]
+    pub fn from_dom(dom: Dom, candidate_attrs: &[String]) -> Self {
+        let mut session = Self {
+            dom,
+            nodes: Vec::new(),
+            index_of: HashMap::new(),
+            attr_names: HashMap::new(),
+            original_tags: HashMap::new(),
+        };
+        let doc_root = session.dom.root();
+        let _ = session.intern(doc_root);
+        let all: Vec<DomNodeId> = session.dom.descendants(doc_root).collect();
+        for nid in all {
+            let _ = session.intern(nid);
+            if session.dom.name(nid).is_some() {
+                let mut found = Vec::new();
+                for attr in candidate_attrs {
+                    if session.dom.attribute(nid, attr).is_some() && !found.contains(attr) {
+                        found.push(attr.clone());
+                    }
+                }
+                if !found.is_empty() {
+                    session.attr_names.insert(nid, found);
+                }
+            }
+        }
+        session
+    }
+
+    /// Interns `node` and returns its non-negative Java `i32` node ID.
+    pub fn intern(&mut self, node: DomNodeId) -> i32 {
+        if let Some(&existing) = self.index_of.get(&node) {
+            return existing;
+        }
+        let id = i32::try_from(self.nodes.len()).unwrap_or(i32::MAX);
+        self.nodes.push(node);
+        self.index_of.insert(node, id);
+        id
+    }
+
+    /// Resolves a Java `i32` node ID back to its [`DomNodeId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomError::UnknownNode`] if `id` is negative or out of range.
+    pub fn resolve(&self, id: i32) -> Result<DomNodeId, DomError> {
+        let idx = usize::try_from(id).map_err(|_| DomError::UnknownNode)?;
+        self.nodes.get(idx).copied().ok_or(DomError::UnknownNode)
+    }
+
+    /// Records that `node` has an attribute named `name`.
+    pub fn record_attr(&mut self, node: DomNodeId, name: &str) {
+        let list = self.attr_names.entry(node).or_default();
+        if !list.iter().any(|existing| existing == name) {
+            list.push(name.to_owned());
+        }
+    }
+
+    /// Removes `name` from the recorded attribute list of `node`.
+    pub fn forget_attr(&mut self, node: DomNodeId, name: &str) {
+        if let Some(list) = self.attr_names.get_mut(&node) {
+            list.retain(|existing| existing != name);
+        }
+    }
+}
+
+struct SharedTreeArchive(Arc<Mutex<MemoryArchive>>);
+
+impl Archive for SharedTreeArchive {
+    fn names(&self) -> Vec<String> {
+        self.0.lock().expect("tree archive lock poisoned").names()
+    }
+
+    fn read(&self, name: &str, limit: usize) -> Result<Vec<u8>, ArchiveError> {
+        self.0
+            .lock()
+            .expect("tree archive lock poisoned")
+            .read(name, limit)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.0
+            .lock()
+            .expect("tree archive lock poisoned")
+            .contains(name)
+    }
+}
+
+struct SharedMultiArchive(Arc<Mutex<MultiArchive>>);
+
+impl Archive for SharedMultiArchive {
+    fn names(&self) -> Vec<String> {
+        self.0.lock().expect("multi archive lock poisoned").names()
+    }
+
+    fn read(&self, name: &str, limit: usize) -> Result<Vec<u8>, ArchiveError> {
+        self.0
+            .lock()
+            .expect("multi archive lock poisoned")
+            .read(name, limit)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.0
+            .lock()
+            .expect("multi archive lock poisoned")
+            .contains(name)
+    }
+}
+
+/// Adapter allowing an `Arc<dyn Archive>` to be mounted inside [`MultiArchive`].
+pub(crate) struct ArcArchiveAdapter(pub(crate) Arc<dyn Archive>);
+
+impl Archive for ArcArchiveAdapter {
+    fn names(&self) -> Vec<String> {
+        self.0.names()
+    }
+
+    fn read(&self, name: &str, limit: usize) -> Result<Vec<u8>, ArchiveError> {
+        self.0.read(name, limit)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+}
 
 /// Snapshot-based undo/redo history for mutable PDF sessions.
 #[derive(Debug, Clone)]
@@ -58,6 +263,16 @@ impl PdfSnapshotHistory {
         self.steps.push((name.into(), file));
         self.position += 1;
         if self.saved_position > self.position {
+            self.saved_position = usize::MAX;
+        }
+    }
+
+    /// Replaces the current snapshot in-place without creating a new undo step or discarding redo steps.
+    pub fn replace_current(&mut self, file: PdfFile) {
+        if let Some(slot) = self.steps.get_mut(self.position) {
+            slot.1 = file;
+        }
+        if self.saved_position == self.position {
             self.saved_position = usize::MAX;
         }
     }
@@ -137,7 +352,11 @@ pub struct DocumentSession {
     pub history: Option<PdfSnapshotHistory>,
     /// Optional open named edit batch label (`beginOperation` / `endOperation`).
     pub pending_operation: Option<String>,
-    /// Whether JavaScript execution has been enabled on this document.
+    /// Whether the currently open operation is implicit (`beginImplicitOperation`).
+    pub implicit_operation: bool,
+    /// Whether undo/redo journaling is active on this document.
+    pub journal_enabled: bool,
+    /// Whether `JavaScript` execution has been enabled on this document.
     pub js_enabled: bool,
 }
 
@@ -150,6 +369,8 @@ impl DocumentSession {
             document,
             history,
             pending_operation: None,
+            implicit_operation: false,
+            journal_enabled: true,
             js_enabled: false,
         }
     }
@@ -165,10 +386,18 @@ impl DocumentSession {
             .as_deref()
             .unwrap_or(operation_name)
             .to_owned();
-        if let Some(history) = &mut self.history {
-            history.push(label, file.clone());
-        } else {
-            self.history = Some(PdfSnapshotHistory::new(file.clone()));
+        if self.journal_enabled {
+            if let Some(history) = &mut self.history {
+                if self.implicit_operation {
+                    history.replace_current(file.clone());
+                } else {
+                    history.push(label, file.clone());
+                }
+            } else {
+                self.history = Some(PdfSnapshotHistory::new(file.clone()));
+            }
+        } else if let Some(history) = &mut self.history {
+            history.replace_current(file.clone());
         }
         self.document = self.document.with_pdf_file(file)?;
         Ok(())
@@ -398,13 +627,17 @@ pub enum HandleEntry {
     /// Extracted structured text page.
     StructuredText(Arc<TextPage>),
     /// Cooperative cancellation token (`Cookie` / `CancelToken`).
-    CancelToken(Arc<CancelToken>),
+    CancelToken(Arc<CookieState>),
     /// Native byte buffer.
     Buffer(Arc<Mutex<Vec<u8>>>),
     /// Read-only archive container.
     Archive(Arc<dyn Archive>),
     /// Mutable in-memory tree archive.
     TreeArchive(Arc<Mutex<MemoryArchive>>),
+    /// Multi-mount composite archive.
+    MultiArchive(Arc<Mutex<MultiArchive>>),
+    /// Editable XML/HTML `DOM` tree.
+    Dom(Arc<Mutex<DomSession>>),
     /// Streaming document writer.
     DocumentWriter(Arc<Mutex<WriterSession>>),
     /// Native drawing device (`DrawDevice`, `DisplayListDevice`, `BBoxDevice`, `WriterPage`).
@@ -418,7 +651,7 @@ pub enum HandleEntry {
     /// PDF annotation or widget handle.
     PdfAnnotation(Arc<Mutex<PdfAnnotationHandle>>),
     /// PDF graft map for cross-document copying.
-    PdfGraftMap(Arc<Mutex<Graft>>),
+    PdfGraftMap(Arc<Mutex<GraftSession>>),
     /// PKCS#7 / PAdES digital signer.
     Pkcs7Signer(Arc<KeySigner>),
     /// PKCS#7 / PAdES signature verifier configuration.
@@ -797,7 +1030,26 @@ impl HandleTable {
             .read()
             .expect("handle table read lock poisoned");
         match map.get(&handle) {
-            Some(HandleEntry::CancelToken(tok)) => Ok((**tok).clone()),
+            Some(HandleEntry::CancelToken(state)) => Ok(state.token.clone()),
+            _ => Err(JniBindingError::InvalidHandle {
+                expected: "CancelToken",
+                handle,
+            }),
+        }
+    }
+
+    /// Looks up a [`CookieState`] handle strictly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JniBindingError::InvalidHandle`] if missing or of another type.
+    pub fn cookie(&self, handle: i64) -> BindingResult<Arc<CookieState>> {
+        let map = self
+            .entries
+            .read()
+            .expect("handle table read lock poisoned");
+        match map.get(&handle) {
+            Some(HandleEntry::CancelToken(state)) => Ok(Arc::clone(state)),
             _ => Err(JniBindingError::InvalidHandle {
                 expected: "CancelToken",
                 handle,
@@ -810,18 +1062,8 @@ impl HandleTable {
     /// # Errors
     ///
     /// Returns [`JniBindingError::InvalidHandle`] if missing or of another type.
-    pub fn cancel_token(&self, handle: i64) -> BindingResult<Arc<CancelToken>> {
-        let map = self
-            .entries
-            .read()
-            .expect("handle table read lock poisoned");
-        match map.get(&handle) {
-            Some(HandleEntry::CancelToken(tok)) => Ok(Arc::clone(tok)),
-            _ => Err(JniBindingError::InvalidHandle {
-                expected: "CancelToken",
-                handle,
-            }),
-        }
+    pub fn cancel_token(&self, handle: i64) -> BindingResult<CancelToken> {
+        Ok(self.cookie(handle)?.token.clone())
     }
 
     /// Looks up a byte [`Buffer`](HandleEntry::Buffer) handle.
@@ -843,7 +1085,8 @@ impl HandleTable {
         }
     }
 
-    /// Looks up an [`Archive`] (or snapshots a [`TreeArchive`](HandleEntry::TreeArchive)).
+    /// Looks up an [`Archive`] (including [`TreeArchive`](HandleEntry::TreeArchive) and
+    /// [`MultiArchive`](HandleEntry::MultiArchive)).
     ///
     /// # Errors
     ///
@@ -856,17 +1099,51 @@ impl HandleTable {
         match map.get(&handle) {
             Some(HandleEntry::Archive(arch)) => Ok(Arc::clone(arch)),
             Some(HandleEntry::TreeArchive(tree)) => {
-                let guard = tree.lock().expect("tree archive lock poisoned");
-                let mut copy = MemoryArchive::new();
-                for name in guard.names() {
-                    if let Ok(bytes) = guard.read(&name, usize::MAX) {
-                        copy.insert(&name, bytes);
-                    }
-                }
-                Ok(Arc::new(copy))
+                Ok(Arc::new(SharedTreeArchive(Arc::clone(tree))))
+            }
+            Some(HandleEntry::MultiArchive(multi)) => {
+                Ok(Arc::new(SharedMultiArchive(Arc::clone(multi))))
             }
             _ => Err(JniBindingError::InvalidHandle {
                 expected: "Archive",
+                handle,
+            }),
+        }
+    }
+
+    /// Looks up a mutable [`MultiArchive`] handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JniBindingError::InvalidHandle`] if missing or of another type.
+    pub fn multi_archive(&self, handle: i64) -> BindingResult<Arc<Mutex<MultiArchive>>> {
+        let map = self
+            .entries
+            .read()
+            .expect("handle table read lock poisoned");
+        match map.get(&handle) {
+            Some(HandleEntry::MultiArchive(multi)) => Ok(Arc::clone(multi)),
+            _ => Err(JniBindingError::InvalidHandle {
+                expected: "MultiArchive",
+                handle,
+            }),
+        }
+    }
+
+    /// Looks up an editable [`DomSession`] handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JniBindingError::InvalidHandle`] if missing or of another type.
+    pub fn dom(&self, handle: i64) -> BindingResult<Arc<Mutex<DomSession>>> {
+        let map = self
+            .entries
+            .read()
+            .expect("handle table read lock poisoned");
+        match map.get(&handle) {
+            Some(HandleEntry::Dom(dom)) => Ok(Arc::clone(dom)),
+            _ => Err(JniBindingError::InvalidHandle {
+                expected: "DOM",
                 handle,
             }),
         }
@@ -1005,12 +1282,12 @@ impl HandleTable {
         }
     }
 
-    /// Looks up a [`Graft`] handle.
+    /// Looks up a [`GraftSession`] handle.
     ///
     /// # Errors
     ///
     /// Returns [`JniBindingError::InvalidHandle`] if missing or of another type.
-    pub fn graft_map(&self, handle: i64) -> BindingResult<Arc<Mutex<Graft>>> {
+    pub fn graft_map(&self, handle: i64) -> BindingResult<Arc<Mutex<GraftSession>>> {
         let map = self
             .entries
             .read()
@@ -1099,6 +1376,9 @@ const _: () = {
     assert_send_sync::<OutlineCursor>();
     assert_send_sync::<PdfObjectHandle>();
     assert_send_sync::<PdfAnnotationHandle>();
+    assert_send_sync::<CookieState>();
+    assert_send_sync::<GraftSession>();
+    assert_send_sync::<DomSession>();
 };
 
 #[cfg(test)]
@@ -1110,7 +1390,7 @@ mod tests {
         let table = HandleTable::new();
         assert!(table.is_empty());
 
-        let token_id = table.insert(HandleEntry::CancelToken(Arc::new(CancelToken::new())));
+        let token_id = table.insert(HandleEntry::CancelToken(Arc::new(CookieState::new())));
         assert!(token_id > 0);
         assert_eq!(table.len(), 1);
         assert!(table.cancel_token(token_id).is_ok());

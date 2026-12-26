@@ -27,7 +27,11 @@ public class RectI {
     }
 
     public RectI(Rect r) {
-        this((int) Math.floor(r.x0), (int) Math.floor(r.y0), (int) Math.ceil(r.x1), (int) Math.ceil(r.y1));
+        this(
+                (int) Math.floor(r.x0),
+                (int) Math.floor(r.y0),
+                (int) Math.ceil(r.x1),
+                (int) Math.ceil(r.y1));
     }
 
     public int width() {
@@ -42,8 +46,26 @@ public class RectI {
         return x0 >= x1 || y0 >= y1;
     }
 
+    public boolean isValid() {
+        return x0 <= x1 && y0 <= y1;
+    }
+
+    public boolean contains(int x, int y) {
+        return !isEmpty() && x >= x0 && x < x1 && y >= y0 && y < y1;
+    }
+
+    public boolean contains(RectI r) {
+        return r != null && !isEmpty() && !r.isEmpty()
+                && r.x0 >= x0 && r.x1 <= x1 && r.y0 >= y0 && r.y1 <= y1;
+    }
+
+    public boolean intersects(RectI r) {
+        return r != null && !isEmpty() && !r.isEmpty()
+                && x0 < r.x1 && x1 > r.x0 && y0 < r.y1 && y1 > r.y0;
+    }
+
     public RectI union(RectI r) {
-        if (r.isEmpty()) return this;
+        if (r == null || r.isEmpty()) return this;
         if (isEmpty()) {
             x0 = r.x0;
             y0 = r.y0;
@@ -56,6 +78,41 @@ public class RectI {
         if (r.x1 > x1) x1 = r.x1;
         if (r.y1 > y1) y1 = r.y1;
         return this;
+    }
+
+    public RectI intersect(RectI r) {
+        if (r == null || isEmpty() || r.isEmpty()) {
+            x0 = 0;
+            y0 = 0;
+            x1 = 0;
+            y1 = 0;
+            return this;
+        }
+        x0 = Math.max(x0, r.x0);
+        y0 = Math.max(y0, r.y0);
+        x1 = Math.min(x1, r.x1);
+        y1 = Math.min(y1, r.y1);
+        if (x0 >= x1 || y0 >= y1) {
+            x0 = 0;
+            y0 = 0;
+            x1 = 0;
+            y1 = 0;
+        }
+        return this;
+    }
+
+    public RectI translate(int dx, int dy) {
+        if (!isEmpty()) {
+            x0 += dx;
+            y0 += dy;
+            x1 += dx;
+            y1 += dy;
+        }
+        return this;
+    }
+
+    public Rect toRect() {
+        return new Rect(this);
     }
 
     @Override

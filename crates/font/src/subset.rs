@@ -10,6 +10,13 @@ mod truetype;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use read_fonts::model::Font as ModelFont;
+use read_fonts::model::glyph::outline::{DrawMemory, DrawOptions, PathSink};
+use read_fonts::types::{GlyphId as RawGlyphId, NameId, Tag as RawTag};
+use rupdf_core::{Path, Point};
+use skrifa::ScalerFont;
 
 use crate::FontError;
 use crate::type1::EmbeddedType1;
@@ -154,41 +161,69 @@ pub fn subset_truetype_with(
     truetype::subset(&Sfnt::parse(data, index)?, glyphs, cmap)
 }
 
-/// Reduces a CFF font to `glyphs` and the subroutines they call.
+/// Reduces a CFF or `CFF2` font to `glyphs` and the subroutines they call.
 ///
-/// Glyph IDs, names, and CIDs stay the same. `data` is a bare CFF font or an OpenType font that
-/// contains one; the result is bare.
+/// Glyph IDs, names, and CIDs stay the same. `data` is a bare CFF/`CFF2` font or an OpenType font
+/// that contains one; `CFF2` outlines are evaluated at their default variation instance and
+/// emitted as a standalone Version 1 CFF program.
 ///
 /// # Errors
 ///
-/// Returns [`FontError::Corrupt`] if the font is damaged and [`FontError::Unsupported`] for CFF2.
+/// Returns [`FontError::Corrupt`] if the font is damaged.
 pub fn subset_cff(data: &[u8], glyphs: &BTreeSet<u32>) -> Result<Vec<u8>, FontError> {
-    subset_cff_with(data, 0, glyphs, CffKeying::Preserve)
+    subset_cff_variations(data, 0, glyphs, CffKeying::Preserve, &[])
 }
 
 /// Like [`subset_cff`], for one font of a collection and with a choice of glyph identifiers.
 ///
 /// # Errors
 ///
-/// Returns [`FontError::Corrupt`] if the font is damaged and [`FontError::Unsupported`] for CFF2.
+/// Returns [`FontError::Corrupt`] if the font is damaged.
 pub fn subset_cff_with(
     data: &[u8],
     index: u32,
     glyphs: &BTreeSet<u32>,
     keying: CffKeying,
 ) -> Result<Vec<u8>, FontError> {
-    let table = if is_bare_cff(data) {
-        data
-    } else {
-        cff_table(&Sfnt::parse(data, index)?)?
-    };
-    cff::subset(table, glyphs, keying).map(|subset| subset.data)
+    subset_cff_variations(data, index, glyphs, keying, &[])
+}
+
+/// Reduces a CFF or variable `CFF2` font to `glyphs` at the requested `variations` coordinates.
+///
+/// Each entry in `variations` pairs a 4-byte OpenType axis tag (such as `*b"wght"`) with its
+/// design-space value. Variable `CFF2` outlines and `HVAR` widths are evaluated via `skrifa` and
+/// converted into a standalone Version 1 CFF program.
+///
+/// # Errors
+///
+/// Returns [`FontError::Corrupt`] if the font is damaged or [`FontError::LimitExceeded`] if glyph
+/// counts exceed format bounds.
+pub fn subset_cff_variations(
+    data: &[u8],
+    index: u32,
+    glyphs: &BTreeSet<u32>,
+    keying: CffKeying,
+    variations: &[([u8; 4], f32)],
+) -> Result<Vec<u8>, FontError> {
+    if is_bare_cff(data) {
+        return cff::subset(data, glyphs, keying).map(|subset| subset.data);
+    }
+    let font = Sfnt::parse(data, index)?;
+    if let Some(table) = font.table(*b"CFF ") {
+        return cff::subset(table, glyphs, keying).map(|subset| subset.data);
+    }
+    if font.table(*b"CFF2").is_some() {
+        return subset_opentype_cff2(data, index, glyphs, keying, variations)
+            .map(|(subset, _)| subset.data);
+    }
+    Err(FontError::Corrupt("the font has no outlines"))
 }
 
 /// Turns a font into the smallest stream that lets a PDF file show `glyphs`.
 ///
 /// `index` selects a font of a collection and is ignored for other files. Type 1 fonts are
-/// embedded whole. WOFF fonts must be unpacked first.
+/// embedded whole, and `CFF2` fonts are converted to Version 1 CFF at their default instance.
+/// WOFF fonts must be unpacked first.
 ///
 /// # Errors
 ///
@@ -199,6 +234,22 @@ pub fn font_file(
     index: u32,
     glyphs: &BTreeSet<u32>,
     options: &EmbedOptions,
+) -> Result<FontFile, FontError> {
+    font_file_with_variations(data, index, glyphs, options, &[])
+}
+
+/// Like [`font_file`], evaluating variable `CFF2` fonts at the requested `variations` coordinates.
+///
+/// # Errors
+///
+/// Returns [`FontError::Unsupported`] for formats that PDF cannot embed and
+/// [`FontError::Corrupt`] if the font is damaged.
+pub fn font_file_with_variations(
+    data: &[u8],
+    index: u32,
+    glyphs: &BTreeSet<u32>,
+    options: &EmbedOptions,
+    variations: &[([u8; 4], f32)],
 ) -> Result<FontFile, FontError> {
     if data.starts_with(b"%!") || data.starts_with(&[0x80, 1]) {
         let font = EmbeddedType1::from_font(data)?;
@@ -229,11 +280,24 @@ pub fn font_file(
         CffContainer::Bare => Cow::Borrowed(glyphs),
         CffContainer::OpenType => Cow::Owned(options.cmap.add_glyphs(glyphs)),
     };
-    let subset = cff::subset(cff_table(&font)?, &glyphs, options.keying)?;
-    match options.container {
-        CffContainer::Bare => Ok(bare_cff_file(subset)),
-        CffContainer::OpenType => open_type_file(&font, subset, &options.cmap),
+    if let Some(table) = font.table(*b"CFF ") {
+        let subset = cff::subset(table, &glyphs, options.keying)?;
+        return match options.container {
+            CffContainer::Bare => Ok(bare_cff_file(subset)),
+            CffContainer::OpenType => open_type_file(&font, subset, &options.cmap, None),
+        };
     }
+    if font.table(*b"CFF2").is_some() {
+        let (subset, varied_metrics) =
+            subset_opentype_cff2(data, index, &glyphs, options.keying, variations)?;
+        return match options.container {
+            CffContainer::Bare => Ok(bare_cff_file(subset)),
+            CffContainer::OpenType => {
+                open_type_file(&font, subset, &options.cmap, Some(&varied_metrics))
+            }
+        };
+    }
+    Err(FontError::Corrupt("the font has no outlines"))
 }
 
 fn bare_cff_file(subset: cff::Subset) -> FontFile {
@@ -252,10 +316,15 @@ fn open_type_file(
     font: &Sfnt<'_>,
     subset: cff::Subset,
     cmap: &CmapPolicy,
+    varied_metrics: Option<&BTreeMap<u32, (u16, i16)>>,
 ) -> Result<FontFile, FontError> {
     let head = font.required(*b"head")?;
     let mut tables: Vec<Table<'_>> = vec![(*b"head", head.into()), (*b"CFF ", subset.data.into())];
-    tables.extend(truetype::metrics(font, &subset.kept, subset.glyph_count)?);
+    if let Some(metrics_map) = varied_metrics {
+        tables.extend(synthesized_metrics(font, subset.glyph_count, metrics_map)?);
+    } else {
+        tables.extend(truetype::metrics(font, &subset.kept, subset.glyph_count)?);
+    }
     tables.extend(truetype::character_map(font, cmap)?);
     for tag in [*b"OS/2", *b"name"] {
         if let Some(table) = font.table(tag) {
@@ -269,19 +338,152 @@ fn open_type_file(
     })
 }
 
+fn synthesized_metrics(
+    font: &Sfnt<'_>,
+    glyph_count: u32,
+    metrics_map: &BTreeMap<u32, (u16, i16)>,
+) -> Result<[Table<'static>; 3], FontError> {
+    let count = u16::try_from(glyph_count).map_err(|_| FontError::LimitExceeded)?;
+    let mut maxp = font
+        .table(*b"maxp")
+        .map_or_else(|| vec![0, 0, 0x50, 0, 0, 0], <[u8]>::to_vec);
+    if maxp.len() < 6 {
+        maxp.resize(6, 0);
+    }
+    put_u16(&mut maxp, 4, count);
+
+    let mut hhea = font
+        .table(*b"hhea")
+        .map_or_else(|| vec![0; 36], <[u8]>::to_vec);
+    if hhea.len() < 36 {
+        hhea.resize(36, 0);
+        hhea[..4].copy_from_slice(&[0, 1, 0, 0]);
+    }
+    put_u16(&mut hhea, 34, count);
+
+    let mut hmtx = Vec::with_capacity(usize::from(count) * 4);
+    for gid in 0..glyph_count {
+        let (advance, lsb) = metrics_map.get(&gid).copied().unwrap_or((0, 0));
+        hmtx.extend(advance.to_be_bytes());
+        hmtx.extend(lsb.to_be_bytes());
+    }
+
+    Ok([
+        (*b"hhea", hhea.into()),
+        (*b"hmtx", hmtx.into()),
+        (*b"maxp", maxp.into()),
+    ])
+}
+
+#[derive(Default)]
+struct FontUnitSink {
+    path: Path,
+}
+
+impl PathSink for FontUnitSink {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.path.move_to(Point::new(x, y));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.path.line_to(Point::new(x, y));
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.path.quad_to(Point::new(cx0, cy0), Point::new(x, y));
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.path
+            .curve_to(Point::new(cx0, cy0), Point::new(cx1, cy1), Point::new(x, y));
+    }
+
+    fn close(&mut self) {
+        self.path.close();
+    }
+}
+
+/// Evaluates an OpenType `CFF2` font via `skrifa` at `variations` and converts it to Version 1 CFF.
+#[expect(
+    clippy::type_complexity,
+    reason = "returns synthesized CFF subset alongside per-glyph (advance, lsb) metrics"
+)]
+fn subset_opentype_cff2(
+    data: &[u8],
+    index: u32,
+    glyphs: &BTreeSet<u32>,
+    keying: CffKeying,
+    variations: &[([u8; 4], f32)],
+) -> Result<(cff::Subset, BTreeMap<u32, (u16, i16)>), FontError> {
+    let shared: Arc<[u8]> = Arc::from(data);
+    let repaired = Arc::new(crate::sfnt::Sfnt::read(&shared, index)?);
+    let mut model = ModelFont::new(repaired.table_function(), 0)
+        .ok_or(FontError::Corrupt("unreadable CFF2 font tables"))?;
+
+    if !variations.is_empty() && !model.axes().is_empty() {
+        let settings = variations
+            .iter()
+            .filter(|(_, value)| value.is_finite())
+            .map(|&(tag, value)| (RawTag::from_be_bytes(tag), value));
+        model = model.instance_builder().variations(settings).build();
+    }
+
+    let glyph_count = model.num_glyphs();
+    if glyph_count == 0 {
+        return Err(FontError::Corrupt("the CFF2 font has no glyphs"));
+    }
+    let units = model.units_per_em().max(1);
+    let scaler = ScalerFont::unhinted(model.clone(), None);
+    let outlines = model.outline_glyphs();
+    let glyph_metrics = model.glyph_metrics();
+
+    let ps_name = model
+        .names()
+        .get(NameId::POSTSCRIPT_NAME)
+        .or_else(|| model.names().get(NameId::FAMILY_NAME))
+        .and_then(|entry| entry.english_or_first())
+        .map(|s| s.name().to_string())
+        .unwrap_or_else(|| "CFF2Subset".to_owned());
+
+    let mut kept_glyphs = BTreeMap::new();
+    let mut metrics_map = BTreeMap::new();
+    for gid in std::iter::once(0).chain(glyphs.range(..glyph_count).copied()) {
+        if kept_glyphs.contains_key(&gid) {
+            continue;
+        }
+        let raw = RawGlyphId::new(gid);
+        let mut sink = FontUnitSink::default();
+        let drew_via_scaler = scaler
+            .outline(raw)
+            .is_some_and(|outline| outline.draw(DrawMemory::Scratch, &mut sink).is_ok());
+        if !drew_via_scaler {
+            sink.path = Path::new();
+            if let Some(outline) = outlines.get(raw) {
+                outline
+                    .draw(&DrawOptions::new(), DrawMemory::Scratch, &mut sink)
+                    .map_err(|_| FontError::Corrupt("damaged CFF2 charstring"))?;
+            }
+        }
+        let raw_adv = glyph_metrics.h_advance(raw).round();
+        let adv_i16 = raw_adv.clamp(-32_000.0, 32_000.0) as i16;
+        let adv_u16 = raw_adv.clamp(0.0, f32::from(u16::MAX)) as u16;
+        let bounds = sink.path.bounds();
+        let lsb = if !sink.path.is_empty() && bounds.is_valid() {
+            bounds.x0.floor().clamp(-32_000.0, 32_000.0) as i16
+        } else {
+            0
+        };
+        kept_glyphs.insert(gid, (sink.path, Some(adv_i16)));
+        metrics_map.insert(gid, (adv_u16, lsb));
+    }
+
+    let subset = cff::synthesize_v1(ps_name.as_bytes(), units, glyph_count, &kept_glyphs, keying)?;
+    Ok((subset, metrics_map))
+}
+
 /// A CFF header has a size where the version of an sfnt file has a zero.
 fn is_bare_cff(data: &[u8]) -> bool {
     matches!(data, [1 | 2, _, size, ..] if *size != 0)
-}
-
-fn cff_table<'a>(font: &Sfnt<'a>) -> Result<&'a [u8], FontError> {
-    match font.table(*b"CFF ") {
-        Some(table) => Ok(table),
-        None if font.table(*b"CFF2").is_some() => {
-            Err(FontError::Unsupported("CFF2 outlines in a PDF file"))
-        }
-        None => Err(FontError::Corrupt("the font has no outlines")),
-    }
 }
 
 fn u16_at(data: &[u8], offset: usize) -> Option<u16> {
@@ -389,5 +591,183 @@ mod tests {
             subset_cff(&font, &BTreeSet::from([1, 3])).unwrap()
         );
         assert!(subset_truetype(&font, &glyphs).is_err());
+    }
+
+    fn cff2_index(items: &[&[u8]]) -> Vec<u8> {
+        let count = u32::try_from(items.len()).expect("small CFF2 index");
+        let mut out = count.to_be_bytes().to_vec();
+        if items.is_empty() {
+            return out;
+        }
+        out.push(2);
+        let mut offset = 1_u16;
+        out.extend(offset.to_be_bytes());
+        for item in items {
+            offset += u16::try_from(item.len()).expect("item fits u16");
+            out.extend(offset.to_be_bytes());
+        }
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    fn push_dict_i32(out: &mut Vec<u8>, op: &[u8], values: &[i32]) {
+        for &v in values {
+            out.push(29);
+            out.extend(v.to_be_bytes());
+        }
+        out.extend_from_slice(op);
+    }
+
+    fn build_variable_cff2_table() -> Vec<u8> {
+        // VariationStore: 2-byte length (30) + 30-byte ItemVariationStore with 1 axis, 1 region
+        // [0.0, 1.0, 1.0].
+        let mut vstore = Vec::with_capacity(32);
+        vstore.extend(30_u16.to_be_bytes());
+        vstore.extend(1_u16.to_be_bytes());
+        vstore.extend(12_u32.to_be_bytes());
+        vstore.extend(1_u16.to_be_bytes());
+        vstore.extend(22_u32.to_be_bytes());
+        vstore.extend(1_u16.to_be_bytes());
+        vstore.extend(1_u16.to_be_bytes());
+        vstore.extend(0_i16.to_be_bytes());
+        vstore.extend(0x4000_i16.to_be_bytes());
+        vstore.extend(0x4000_i16.to_be_bytes());
+        vstore.extend(0_u16.to_be_bytes());
+        vstore.extend(0_u16.to_be_bytes());
+        vstore.extend(1_u16.to_be_bytes());
+        vstore.extend(0_u16.to_be_bytes());
+        assert_eq!(vstore.len(), 32);
+
+        // Glyph 0: empty.
+        let g0: &[u8] = &[];
+        // Glyph 1: rectangle from (100, 0) with width (300 + 200 * wght) and height 400.
+        let mut g1 = Vec::new();
+        g1.extend([28, 0, 100, 139, 21]);
+        g1.extend([28, 1, 44, 28, 0, 200, 140, 16, 6]);
+        g1.extend([28, 1, 144, 7]);
+        g1.extend([28, 0xFE, 0xD4, 28, 0xFF, 0x38, 140, 16, 6]);
+        // Glyph 2: static 250x250 square at (50, 0).
+        let g2: &[u8] = &[
+            28, 0, 50, 139, 21, 28, 0, 250, 6, 28, 0, 250, 7, 28, 0xFF, 0x06, 6,
+        ];
+        let charstrings = cff2_index(&[g0, &g1, g2]);
+        let private = [159_u8, 10]; // StdHW = 20
+
+        let top_len = 6 + 6 + 7;
+        let vstore_at = 5 + top_len + 4;
+        let charstrings_at = vstore_at + vstore.len();
+        let private_at = charstrings_at + charstrings.len();
+        let fdarray_at = private_at + private.len();
+
+        let mut fd0 = Vec::new();
+        push_dict_i32(&mut fd0, &[18], &[private.len() as i32, private_at as i32]);
+        let fdarray = cff2_index(&[&fd0]);
+
+        let mut top = Vec::new();
+        push_dict_i32(&mut top, &[24], &[vstore_at as i32]);
+        push_dict_i32(&mut top, &[17], &[charstrings_at as i32]);
+        push_dict_i32(&mut top, &[12, 36], &[fdarray_at as i32]);
+        assert_eq!(top.len(), top_len);
+
+        let mut table = vec![2, 0, 5];
+        table.extend((top_len as u16).to_be_bytes());
+        table.extend(top);
+        table.extend(0_u32.to_be_bytes()); // Empty Global Subr INDEX
+        table.extend(vstore);
+        table.extend(charstrings);
+        table.extend(private);
+        table.extend(fdarray);
+        table
+    }
+
+    fn build_variable_cff2_opentype() -> Vec<u8> {
+        let mut fvar = Vec::new();
+        for value in [1_u16, 0, 16, 2, 1, 20, 1, 8] {
+            fvar.extend(value.to_be_bytes());
+        }
+        fvar.extend(b"wght");
+        for value in [100_u16, 0, 400, 0, 900, 0, 0, 1] {
+            fvar.extend(value.to_be_bytes());
+        }
+        for value in [1_u16, 0, 900, 0] {
+            fvar.extend(value.to_be_bytes());
+        }
+
+        let mut base = crate::testing::TestFont::squares("VarCff2", "ab");
+        base.omit = vec![*b"glyf", *b"loca"];
+        base.extra = vec![
+            (*b"CFF2", build_variable_cff2_table()),
+            (*b"fvar", fvar),
+            (*b"maxp", vec![0, 0, 0x50, 0, 0, 3]),
+        ];
+        let mut sfnt_bytes = base.build();
+        sfnt_bytes[..4].copy_from_slice(b"OTTO");
+        sfnt_bytes
+    }
+
+    #[test]
+    fn variable_cff2_subsets_to_v1_cff_and_opentype_at_variation_coords() {
+        let bare_cff2 = build_variable_cff2_table();
+        let kept = BTreeSet::from([1]);
+        let bare_v1 = subset_cff(&bare_cff2, &kept).expect("bare CFF2 subsets to v1 CFF");
+        assert_eq!(bare_v1.first(), Some(&1));
+        let parsed_bare = crate::Font::from_bytes(bare_v1.into(), 0).expect("valid v1 CFF");
+        assert_eq!(parsed_bare.glyph_count(), 3);
+        let b1 = parsed_bare.glyph_bounds(crate::GlyphId(1));
+        assert!((b1.x0 - 0.1).abs() < 1e-3 && (b1.x1 - 0.4).abs() < 1e-3);
+        assert!(
+            parsed_bare
+                .outline(crate::GlyphId(2))
+                .is_some_and(|p| p.is_empty())
+        );
+
+        let otf_cff2 = build_variable_cff2_opentype();
+        let default_file = font_file(
+            &otf_cff2,
+            0,
+            &kept,
+            &EmbedOptions {
+                keying: CffKeying::Identity,
+                container: CffContainer::Bare,
+                ..EmbedOptions::default()
+            },
+        )
+        .expect("OpenType CFF2 embeds as CidFontType0C");
+        assert_eq!(default_file.kind, FontFileKind::CidFontType0C);
+        let default_loaded =
+            crate::Font::from_bytes(default_file.data.into(), 0).expect("valid CID CFF");
+        assert!((default_loaded.glyph_bounds(crate::GlyphId(1)).x1 - 0.4).abs() < 1e-3);
+
+        let bold_file = font_file_with_variations(
+            &otf_cff2,
+            0,
+            &kept,
+            &EmbedOptions {
+                cmap: CmapPolicy::Keep,
+                keying: CffKeying::Preserve,
+                container: CffContainer::OpenType,
+            },
+            &[(*b"wght", 900.0)],
+        )
+        .expect("OpenType CFF2 subsets at wght=900 into OpenType v1 CFF");
+        assert_eq!(bold_file.kind, FontFileKind::OpenType);
+        let bold_sfnt = Sfnt::parse(&bold_file.data, 0).expect("valid OTTO sfnt");
+        assert!(bold_sfnt.table(*b"CFF ").is_some());
+        assert!(bold_sfnt.table(*b"CFF2").is_none());
+
+        let bold_loaded =
+            crate::Font::from_bytes(bold_file.data.into(), 0).expect("valid OpenType CFF");
+        let bold_bounds = bold_loaded.glyph_bounds(crate::GlyphId(1));
+        assert!(
+            (bold_bounds.x0 - 0.1).abs() < 1e-3 && (bold_bounds.x1 - 0.6).abs() < 1e-3,
+            "expected blended width 500 -> x1=0.6, got {bold_bounds:?}"
+        );
+        assert!(
+            bold_loaded
+                .outline(crate::GlyphId(2))
+                .is_some_and(|p| p.is_empty())
+        );
     }
 }

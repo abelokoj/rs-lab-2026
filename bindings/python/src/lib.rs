@@ -33,7 +33,7 @@ use crate::graphics::{
     PyShade, PyStrokeState, PyText,
 };
 use crate::pdf::{
-    PyAnnotation, PyPdfDocument, PyPdfGraftMap, PyPdfObject, PySignatureReport, PyWidget,
+    PyAnnotation, PyPdfDocument, PyPdfGraftMap, PyPdfObject, PyPdfPage, PySignatureReport, PyWidget,
 };
 use crate::story_writer::{
     PyBarcode, PyBarcodeResult, PyDocumentWriter, PyOcrEngine, PyOcrResult, PyPlacement, PyStory,
@@ -235,6 +235,7 @@ fn _rupdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBarcodeResult>()?;
     m.add_class::<PyOcrEngine>()?;
     m.add_class::<PyOcrResult>()?;
+    m.add_class::<PyPdfPage>()?;
     m.add_class::<PySignatureReport>()?;
 
     // Top-level functions:

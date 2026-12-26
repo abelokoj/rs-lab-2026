@@ -26,7 +26,7 @@ use rupdf_display::{
 
 use self::text::{FontCollector, TextPaint};
 use crate::error::invalid;
-use crate::pages::{Context, DocumentInfo, PageExtras, PageWriter};
+use crate::pages::{Context, DocumentInfo, PageExtras, PageWriter, remap_page};
 use crate::params::take_choice;
 use crate::picture::{self, Picture};
 use crate::sink::{PageFiles, Repeat};
@@ -677,8 +677,9 @@ impl SvgBuilder {
     }
 
     fn write_links(&mut self, links: &[Link], resolve: impl Fn(usize) -> Option<String>) {
+        let page_map = self.context.page_map();
         for link in links {
-            let Some(href) = resolve_link_href(&link.target, &resolve) else {
+            let Some(href) = resolve_link_href(&link.target, page_map, &resolve) else {
                 continue;
             };
             let title = link
@@ -1244,11 +1245,12 @@ fn write_svg_header(
 
 fn resolve_link_href(
     target: &LinkTarget,
+    page_map: Option<&[usize]>,
     resolve_page: &impl Fn(usize) -> Option<String>,
 ) -> Option<String> {
     match target {
         LinkTarget::Uri(uri) if !uri.is_empty() => Some(uri.clone()),
-        LinkTarget::Internal(dest) => resolve_page(dest.page),
+        LinkTarget::Internal(dest) => remap_page(page_map, dest.page).and_then(resolve_page),
         LinkTarget::File { path, .. } if !path.is_empty() => Some(path.clone()),
         LinkTarget::Named(name) if !name.is_empty() => Some(format!("#{name}")),
         _ => None,
@@ -1704,5 +1706,37 @@ mod tests {
         assert!(Document::parse(svg.as_bytes()).is_ok(), "{svg}");
         assert_eq!(svg.matches("<image ").count(), 2);
         assert!(!svg.contains("<use "));
+    }
+
+    #[test]
+    fn svg_remaps_internal_links_with_page_map_and_drops_excluded_pages() {
+        let page = DisplayList::builder(Rect::new(0.0, 0.0, 100.0, 100.0)).finish();
+        let extras = PageExtras {
+            links: vec![
+                Link {
+                    areas: vec![Quad::from_rect(Rect::new(10.0, 10.0, 40.0, 30.0))],
+                    target: LinkTarget::Internal(Destination::page_top(9)),
+                    description: None,
+                },
+                Link {
+                    areas: vec![Quad::from_rect(Rect::new(10.0, 50.0, 40.0, 70.0))],
+                    target: LinkTarget::Internal(Destination::page_top(1)),
+                    description: None,
+                },
+            ],
+        };
+        let mut map = [usize::MAX; 12];
+        for (out_idx, src_idx) in (4..10).enumerate() {
+            map[src_idx] = out_idx;
+        }
+        let (sink, buffer) = Sink::memory();
+        let options = WriterOptions::default().with_page_map(Some(&map));
+        let mut writer = create_writer(OutputFormat::Svg, options, sink).expect("writer");
+        writer.add_page_with(&page, &extras).expect("page");
+        writer.finish().expect("finish");
+        let svg = String::from_utf8(buffer.take()).expect("UTF-8");
+        assert!(svg.contains("href=\"#page6\""), "{svg}");
+        assert!(!svg.contains("href=\"#page2\""), "{svg}");
+        assert!(!svg.contains("href=\"#page10\""), "{svg}");
     }
 }

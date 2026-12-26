@@ -14,11 +14,12 @@ use rupdf_codec::image::encode::{
     BandFormat, Jpeg2000Quality, band_encoder, jpeg, jpeg2000, png, tiff,
 };
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
-use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile};
+use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile, SeparationBehavior, Separations};
 use rupdf_core::options::Options;
-use rupdf_core::{CancelToken, ColorRgba8, Limits, Matrix, Rect};
+use rupdf_core::{CancelToken, ColorRgba8, Limits, Matrix, Point, Quad, Rect};
 use rupdf_display::{
-    Device, DisplayList, Event, PageOptions, PageParts, PagedDocument, ReplayOptions, Usage,
+    Device, DisplayList, Event, Group, Link, PageOptions, PageParts, PagedDocument, Paint,
+    ReplayOptions, Tile, Usage,
 };
 use rupdf_font::Font;
 use rupdf_ocr::{
@@ -30,14 +31,13 @@ use rupdf_output::{OutputFormat, PageExtras, PagePattern, Sink, WriterOptions, c
 use rupdf_pdf::content::{LayerState, LayerVisibility};
 use rupdf_pdf::{ObjRef, PdfDocument};
 use rupdf_render::{
-    AlphaChannel, AntiAliasing, Background, Depth, OverprintMode, PixelFormat, Pixmap,
-    RasterDevice, RenderOptions, Renderer, Samples, Splitting,
+    AlphaChannel, AntiAliasing, Background, Depth, Dithering, Halftone, OverprintMode, PixelFormat,
+    Pixmap, RasterDevice, RenderOptions, Renderer, Samples, Screen, Splitting, autowarp, deskew,
 };
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
-use crate::muraster::parse_muraster_aa;
 use crate::output_fmt::{
     OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options, hex_lower,
     is_null_output, parse_byte_size, parse_colorspace, parse_hex_rgb, pixmap_to_image_data,
@@ -163,9 +163,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let (aa_graphics, aa_text) = parse_aa(parsed.value('A'))?;
     let threads = parsed.parse_u32('T')?.map(|n| n as usize);
+    let mut spot_rendering = false;
     let mut overprint_mode = match parsed.value('M') {
         Some("0") => OverprintMode::Ignore,
-        Some("1" | "2") | None => OverprintMode::Follow,
+        Some("2") => {
+            spot_rendering = true;
+            OverprintMode::Follow
+        }
+        Some("1") | None => OverprintMode::Follow,
         Some(other) => {
             return Err(CliError::usage(format!(
                 "invalid overprint mode {other:?} for '-M'; expected 0, 1, or 2"
@@ -177,8 +182,18 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     for group in parsed.values('O') {
         for tok in group.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             match tok {
-                "0" => overprint_mode = OverprintMode::Ignore,
-                "1" | "2" => overprint_mode = OverprintMode::Follow,
+                "0" => {
+                    spot_rendering = false;
+                    overprint_mode = OverprintMode::Ignore;
+                }
+                "1" => {
+                    spot_rendering = false;
+                    overprint_mode = OverprintMode::Follow;
+                }
+                "2" => {
+                    spot_rendering = true;
+                    overprint_mode = OverprintMode::Follow;
+                }
                 other => filtered_extra_opts.push(other),
             }
         }
@@ -193,6 +208,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             mono: false,
         },
     };
+    if disable_icc && colorspace.space.kind() == ColorSpaceKind::Icc {
+        colorspace.space = device_fallback_space(&colorspace.space);
+    }
     if save_alpha && !colorspace.mono {
         colorspace.alpha = AlphaChannel::Premultiplied;
     }
@@ -217,10 +235,37 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let page_box_name = parsed.value('b');
 
+    if let TargetFormat::Standard(fmt) = target
+        && !is_direct_raster_format(fmt)
+    {
+        validate_non_raster_flags(
+            fmt,
+            tint.is_some(),
+            invert,
+            gamma.is_some(),
+            parsed.value('e').is_some(),
+            parsed.value('c').is_some(),
+            explicit_band.is_some(),
+            save_alpha,
+        )?;
+    }
+
+    let has_photo_post_opts = matches!(target, TargetFormat::Standard(fmt) if is_direct_raster_format(fmt))
+        && has_direct_only_raster_opts(&extra_writer_opts);
+
     let started_total = Instant::now();
     let mut page_reports: Vec<Value> = Vec::with_capacity(selected_pages.len());
-    let use_streaming_raster_writer = (band_height.is_some() || !extra_writer_opts.is_empty())
-        && !no_display_list
+    let use_streaming_raster_writer = matches!(
+        target,
+        TargetFormat::Standard(fmt)
+            if is_direct_raster_format(fmt)
+                && (band_height.is_some()
+                    || !extra_writer_opts.is_empty()
+                    || colorspace.mono
+                    || matches!(fmt, OutputFormat::Pbm | OutputFormat::Pgm | OutputFormat::Pkm))
+                && !has_photo_post_opts
+                && (!spot_rendering || can_stream_spots(fmt, &colorspace))
+    ) && !no_display_list
         && gamma.is_none()
         && !invert
         && tint.is_none()
@@ -288,6 +333,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             page_idx,
                             page_box_name,
                             clip_filter,
+                            disable_icc,
                         )?;
                         ocr_display_list(
                             page_idx,
@@ -325,6 +371,50 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         TargetFormat::Standard(fmt)
             if is_direct_raster_format(fmt) && !use_streaming_raster_writer =>
         {
+            let (direct_opts, direct_warnings) =
+                DirectRasterExtraOpts::parse(&extra_writer_opts, fmt, colorspace.mono)?;
+            if !quiet {
+                for warning in direct_warnings {
+                    writeln!(io.stderr, "warning: {warning}")?;
+                }
+            }
+            let effective_cs = if let Some(ref override_cs) = direct_opts.colorspace {
+                override_cs.clone()
+            } else if parsed.value('c').is_none() {
+                match fmt {
+                    OutputFormat::Pgm => ParsedColorSpace {
+                        space: ColorSpace::device_gray(),
+                        alpha: AlphaChannel::None,
+                        mono: false,
+                    },
+                    OutputFormat::Pbm => ParsedColorSpace {
+                        space: ColorSpace::device_gray(),
+                        alpha: AlphaChannel::None,
+                        mono: true,
+                    },
+                    OutputFormat::Pkm => ParsedColorSpace {
+                        space: ColorSpace::device_cmyk(),
+                        alpha: AlphaChannel::None,
+                        mono: false,
+                    },
+                    _ => colorspace.clone(),
+                }
+            } else {
+                colorspace.clone()
+            };
+            let eff_dpi_x = direct_opts.dpi_x.unwrap_or(dpi_x);
+            let eff_dpi_y = direct_opts.dpi_y.unwrap_or(dpi_y);
+            let eff_rotation = direct_opts.rotation.unwrap_or(rotation);
+            let eff_width = direct_opts.width.or(fit_width);
+            let eff_height = direct_opts.height.or(fit_height);
+            let eff_band = direct_opts.band_height.or(band_height);
+            let eff_spots = spot_rendering || direct_opts.spots;
+            let eff_alpha = if direct_opts.alpha == Some(true) && !effective_cs.mono {
+                AlphaChannel::Premultiplied
+            } else {
+                effective_cs.alpha
+            };
+
             let pattern = output_path
                 .filter(|p| *p != "-" && !is_null_output(p))
                 .map(PagePattern::new);
@@ -337,44 +427,55 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
              -> CliResult<(usize, PageRenderOutcome)> {
                 let transform = compute_transform(
                     list.bounds(),
-                    dpi_x,
-                    dpi_y,
-                    rotation,
-                    fit_width,
-                    fit_height,
+                    eff_dpi_x,
+                    eff_dpi_y,
+                    eff_rotation,
+                    eff_width,
+                    eff_height,
                     fit_exact,
                 )
                 .unwrap_or_else(|| {
-                    let s = dpi_x / 72.0;
+                    let s = eff_dpi_x / 72.0;
                     Matrix::scale(s, s)
                 });
 
                 let mut render_opts = RenderOptions::default();
                 render_opts.transform = transform;
-                render_opts.space = colorspace.space.clone();
+                render_opts.space = effective_cs.space.clone();
                 render_opts.proof_space = proof_space.clone();
                 render_opts.overprint = overprint_mode;
-                render_opts.alpha = colorspace.alpha;
-                render_opts.background = if colorspace.alpha == AlphaChannel::Premultiplied {
+                render_opts.alpha = eff_alpha;
+                render_opts.depth = direct_opts.depth;
+                render_opts.dithering = direct_opts.dithering;
+                render_opts.background = if eff_alpha == AlphaChannel::Premultiplied {
                     Background::Transparent
                 } else {
                     Background::Paper
                 };
-                render_opts.anti_aliasing = aa_graphics;
-                render_opts.text_anti_aliasing = aa_text;
+                render_opts.anti_aliasing = direct_opts.aa_graphics.unwrap_or(aa_graphics);
+                render_opts.text_anti_aliasing = direct_opts.aa_text.unwrap_or(aa_text);
                 if low_memory {
                     render_opts.splitting = Splitting::Whole;
                 }
-                render_opts.resolution = (dpi_x, dpi_y);
+                render_opts.resolution = (eff_dpi_x, eff_dpi_y);
                 render_opts.limits = doc.limits();
+                if eff_spots {
+                    render_opts.separations = collect_spot_separations(&list);
+                }
 
                 let renderer = Renderer::new(render_opts.clone());
 
-                // Stream bands directly into band encoders when -B is requested without MD5.
-                if let Some(bh) = band_height
+                // Stream bands directly into band encoders when -B is requested without MD5 or
+                // full-page photo/spot post-processing.
+                if let Some(bh) = eff_band
                     && !show_md5
                     && !json_mode
-                    && let Some(band_fmt) = band_format_for(fmt, colorspace.mono)
+                    && !direct_opts.autowarp
+                    && !direct_opts.deskew
+                    && !eff_spots
+                    && !effective_cs.mono
+                    && !matches!(fmt, OutputFormat::Pbm | OutputFormat::Pkm)
+                    && let Some(band_fmt) = band_format_for(fmt, effective_cs.mono)
                 {
                     let mut written_path: Option<String> = None;
                     let mut stdout_bytes: Vec<u8> = Vec::new();
@@ -433,11 +534,25 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
                 let mut pixmap = if no_display_list {
                     render_direct_to_device(&render_opts, &list)?
-                } else if let Some(bh) = band_height {
+                } else if let Some(bh) = eff_band {
                     render_banded_into_pixmap(&renderer, &list, bh)?
                 } else {
                     renderer.render(&list)?
                 };
+                if eff_spots
+                    && !pixmap.format().spots.is_empty()
+                    && !can_stream_spots(fmt, &effective_cs)
+                {
+                    pixmap = pixmap.flatten_spots(&render_opts.separations)?;
+                }
+                if direct_opts.deskew {
+                    pixmap = deskew(&pixmap)?;
+                }
+                if direct_opts.autowarp
+                    && let Some(warped) = autowarp(&pixmap)?
+                {
+                    pixmap = warped;
+                }
                 if let Some(g) = gamma {
                     pixmap.gamma(g);
                 }
@@ -468,7 +583,13 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 let mut written_path: Option<String> = None;
                 let mut stdout_bytes: Vec<u8> = Vec::new();
                 if !discard_output {
-                    let encoded = encode_pixmap_format(&pixmap, fmt, colorspace.mono)?;
+                    let encoded = encode_pixmap_format(
+                        &pixmap,
+                        fmt,
+                        effective_cs.mono,
+                        &direct_opts,
+                        eff_dpi_x,
+                    )?;
                     drop(pixmap);
                     if let Some(ref pat) = pattern {
                         let dest = pat.page(seq + 1);
@@ -510,6 +631,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         page_idx,
                         page_box_name,
                         clip_filter,
+                        disable_icc,
                     )?;
                     render_with_list((seq, page_idx), list, t0)
                 };
@@ -617,6 +739,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                 idx,
                                 page_box_name,
                                 clip_filter,
+                                disable_icc,
                             );
                             if tx.send(((seq, idx), res)).is_err() {
                                 break;
@@ -644,9 +767,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             // PWG, URF, PS, CBZ, Text, HTML, XHTML, StextXml, StextJson, Markdown, CSV, Trace,
             // DOCX, ODT, XLSX, ODS, PPTX, EPUB.
             let mut opt_parts: Vec<String> = Vec::new();
-            if !extra_writer_opts.is_empty() {
-                opt_parts.push(extra_writer_opts);
-            }
             if is_printer_or_cbz_format(fmt) || is_direct_raster_format(fmt) {
                 if parsed.value('r').is_some() {
                     opt_parts.push(format!("x-resolution={dpi_x},y-resolution={dpi_y}"));
@@ -666,16 +786,25 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 if is_direct_raster_format(fmt) && colorspace.alpha == AlphaChannel::Premultiplied {
                     opt_parts.push("alpha=yes".to_owned());
                 }
-                if let Some(aa_raw) = parsed.value('A') {
-                    let (g_aa, t_aa) = parse_muraster_aa(aa_raw)?;
-                    opt_parts.push(format!("graphics={g_aa}"));
-                    if let Some(t_level) = t_aa {
-                        opt_parts.push(format!("text={t_level}"));
+                if spot_rendering && can_stream_spots(fmt, &colorspace) {
+                    opt_parts.push("spots=yes".to_owned());
+                }
+                if parsed.value('A').is_some() {
+                    let g_tok = aa_writer_token(aa_graphics);
+                    let t_tok = aa_writer_token(aa_text);
+                    opt_parts.push(format!("graphics={g_tok}"));
+                    if t_tok != g_tok {
+                        opt_parts.push(format!("text={t_tok}"));
                     }
                 }
                 if rotation != 0.0 {
                     opt_parts.push(format!("rotate={rotation}"));
                 }
+            } else if fmt == OutputFormat::Svg && parsed.value('r').is_some() {
+                opt_parts.push(format!("resolution={dpi_x}"));
+            }
+            if !extra_writer_opts.is_empty() {
+                opt_parts.push(extra_writer_opts);
             }
             let merged_opts = opt_parts.join(",");
             let mut writer_opts = if merged_opts.is_empty() {
@@ -684,6 +813,20 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 WriterOptions::from(Options::parse(&merged_opts)?)
             };
             writer_opts.limits = doc.limits();
+            let writer_diagnostics = writer_opts.diagnostics.clone();
+
+            let apply_vector_page_transform =
+                matches!(
+                    fmt,
+                    OutputFormat::Svg
+                        | OutputFormat::Pdf
+                        | OutputFormat::Docx
+                        | OutputFormat::Odt
+                        | OutputFormat::Xlsx
+                        | OutputFormat::Ods
+                        | OutputFormat::Pptx
+                        | OutputFormat::Epub
+                ) && (fit_width.is_some() || fit_height.is_some() || rotation != 0.0);
 
             let discard_raster = is_direct_raster_format(fmt)
                 && output_path.is_none()
@@ -724,7 +867,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                            list_res: CliResult<Arc<DisplayList>>,
                                            t0: Instant|
              -> CliResult<()> {
-                let list = match list_res {
+                let raw_list = match list_res {
                     Ok(list) => list,
                     Err(err) if ignore_errors => {
                         if !quiet {
@@ -741,6 +884,18 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         .and_then(|p| p.links())
                         .unwrap_or_default();
                 }
+                let list = if apply_vector_page_transform {
+                    transform_vector_page(
+                        &raw_list,
+                        &mut extras.links,
+                        fit_width,
+                        fit_height,
+                        fit_exact,
+                        rotation,
+                    )
+                } else {
+                    raw_list
+                };
                 if let Err(err) = writer.add_page_with(&list, &extras) {
                     if ignore_errors {
                         if !quiet {
@@ -786,6 +941,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                 page_idx,
                                 page_box_name,
                                 clip_filter,
+                                disable_icc,
                             );
                             if tx.send((page_idx, res)).is_err() {
                                 break;
@@ -806,11 +962,17 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         page_idx,
                         page_box_name,
                         clip_filter,
+                        disable_icc,
                     );
                     consume_stream_page(page_idx, res, t0)?;
                 }
             }
             writer.finish()?;
+            if !quiet {
+                for warning in writer_diagnostics.take() {
+                    writeln!(io.stderr, "warning: {warning}")?;
+                }
+            }
 
             if let Some(buf) = mem_buf {
                 let data = match buf {
@@ -976,6 +1138,7 @@ fn load_page_list(
     page_idx: usize,
     page_box_name: Option<&str>,
     clip_filter: ClipFilter,
+    disable_icc: bool,
 ) -> CliResult<Arc<DisplayList>> {
     let mut page_opts = PageOptions::default();
     page_opts.usage = Usage::View;
@@ -997,10 +1160,384 @@ fn load_page_list(
         raw
     };
 
+    let icc_stripped = if disable_icc {
+        strip_display_list_icc(&cropped)
+    } else {
+        cropped
+    };
+
     if clip_filter == ClipFilter::None {
-        return Ok(cropped);
+        return Ok(icc_stripped);
     }
-    Ok(filter_display_list_clips(&cropped, clip_filter))
+    Ok(filter_display_list_clips(&icc_stripped, clip_filter))
+}
+
+fn device_fallback_space(space: &ColorSpace) -> ColorSpace {
+    match space.components() {
+        1 => ColorSpace::device_gray(),
+        4 => ColorSpace::device_cmyk(),
+        _ => ColorSpace::device_rgb(),
+    }
+}
+
+fn strip_paint_icc(paint: &Paint) -> Paint {
+    if paint.space.kind() == ColorSpaceKind::Icc {
+        let mut out = paint.clone();
+        out.space = device_fallback_space(&paint.space);
+        out
+    } else {
+        paint.clone()
+    }
+}
+
+/// Replaces ICC color spaces and drops `SetDefaultColorSpaces` events when `-N` is requested.
+fn strip_display_list_icc(list: &DisplayList) -> Arc<DisplayList> {
+    let mut builder = DisplayList::builder(list.bounds());
+    for event in list.events() {
+        match event {
+            Event::SetDefaultColorSpaces(_) => {}
+            Event::FillPath {
+                path,
+                rule,
+                transform,
+                paint,
+            } => builder.push(Event::FillPath {
+                path: Arc::clone(path),
+                rule: *rule,
+                transform: *transform,
+                paint: strip_paint_icc(paint),
+            }),
+            Event::StrokePath {
+                path,
+                style,
+                transform,
+                paint,
+            } => builder.push(Event::StrokePath {
+                path: Arc::clone(path),
+                style: Arc::clone(style),
+                transform: *transform,
+                paint: strip_paint_icc(paint),
+            }),
+            Event::FillText {
+                text,
+                transform,
+                paint,
+            } => builder.push(Event::FillText {
+                text: Arc::clone(text),
+                transform: *transform,
+                paint: strip_paint_icc(paint),
+            }),
+            Event::StrokeText {
+                text,
+                style,
+                transform,
+                paint,
+            } => builder.push(Event::StrokeText {
+                text: Arc::clone(text),
+                style: Arc::clone(style),
+                transform: *transform,
+                paint: strip_paint_icc(paint),
+            }),
+            Event::FillStencil {
+                image,
+                transform,
+                paint,
+            } => builder.push(Event::FillStencil {
+                image: image.clone(),
+                transform: *transform,
+                paint: strip_paint_icc(paint),
+            }),
+            Event::BeginGroup(group)
+                if group
+                    .space
+                    .as_ref()
+                    .is_some_and(|s| s.kind() == ColorSpaceKind::Icc) =>
+            {
+                let mut g = (**group).clone();
+                g.space = g.space.as_ref().map(device_fallback_space);
+                builder.push(Event::BeginGroup(Arc::new(g)));
+            }
+            other => builder.push(other.clone()),
+        }
+    }
+    Arc::new(builder.finish())
+}
+
+fn collect_spot_separations(list: &DisplayList) -> Separations {
+    let mut spots = Separations::new();
+    let mut add = |space: &ColorSpace| spots.add_space(space, SeparationBehavior::Spot);
+    for event in list.events() {
+        match event {
+            Event::FillPath { paint, .. }
+            | Event::StrokePath { paint, .. }
+            | Event::FillText { paint, .. }
+            | Event::StrokeText { paint, .. }
+            | Event::FillStencil { paint, .. } => add(&paint.space),
+            Event::FillShading { shading, .. } => add(&shading.space),
+            Event::FillImage { image, .. } => {
+                if let Some(space) = image.color_space() {
+                    add(space);
+                }
+            }
+            _ => {}
+        }
+    }
+    spots
+}
+
+fn can_stream_spots(fmt: OutputFormat, colorspace: &ParsedColorSpace) -> bool {
+    matches!(
+        fmt,
+        OutputFormat::Pam | OutputFormat::Psd | OutputFormat::Tiff
+    ) && colorspace.space.kind() == ColorSpaceKind::Cmyk
+        && !colorspace.mono
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "format compatibility check across raster-only CLI flags"
+)]
+fn validate_non_raster_flags(
+    fmt: OutputFormat,
+    has_tint: bool,
+    has_invert: bool,
+    has_gamma: bool,
+    has_proof: bool,
+    has_colorspace: bool,
+    has_band: bool,
+    has_alpha: bool,
+) -> CliResult<()> {
+    let name = fmt.name();
+    if has_tint {
+        return Err(CliError::usage(format!(
+            "--tint is not supported for {name} output"
+        )));
+    }
+    if has_invert {
+        return Err(CliError::usage(format!(
+            "-I (invert) is not supported for {name} output"
+        )));
+    }
+    if has_gamma {
+        return Err(CliError::usage(format!(
+            "-G (gamma) is not supported for {name} output"
+        )));
+    }
+    if has_proof {
+        return Err(CliError::usage(format!(
+            "-e (proof ICC profile) is not supported for {name} output"
+        )));
+    }
+    if !is_printer_or_cbz_format(fmt) {
+        if has_colorspace {
+            return Err(CliError::usage(format!(
+                "-c (colorspace) is not supported for {name} output"
+            )));
+        }
+        if has_band {
+            return Err(CliError::usage(format!(
+                "-B (band height) is not supported for {name} output"
+            )));
+        }
+        if has_alpha {
+            return Err(CliError::usage(format!(
+                "-a/--alpha is not supported for {name} output"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn transform_vector_page(
+    list: &Arc<DisplayList>,
+    links: &mut [Link],
+    fit_width: Option<u32>,
+    fit_height: Option<u32>,
+    fit_exact: bool,
+    rotation: f32,
+) -> Arc<DisplayList> {
+    let bounds = list.bounds();
+    if !bounds.is_valid() || bounds.is_infinite() || bounds.is_empty() {
+        return Arc::clone(list);
+    }
+    let Some(matrix) = compute_transform(
+        bounds, 72.0, 72.0, rotation, fit_width, fit_height, fit_exact,
+    ) else {
+        return Arc::clone(list);
+    };
+    let out_rect = matrix.transform_rect(bounds);
+    let new_bounds = Rect::new(
+        0.0,
+        0.0,
+        out_rect.width().max(1.0),
+        out_rect.height().max(1.0),
+    );
+    for link in links {
+        for quad in &mut link.areas {
+            let map_pt = |p: Point| matrix.transform_point(p);
+            *quad = Quad {
+                ul: map_pt(quad.ul),
+                ur: map_pt(quad.ur),
+                ll: map_pt(quad.ll),
+                lr: map_pt(quad.lr),
+            };
+        }
+    }
+    let mut builder = DisplayList::builder(new_bounds);
+    let mut tile_depth = 0_usize;
+    for event in list.events() {
+        if tile_depth > 0 {
+            match event {
+                Event::BeginTile(_) => tile_depth += 1,
+                Event::EndTile => tile_depth -= 1,
+                _ => {}
+            }
+            builder.push(event.clone());
+            continue;
+        }
+        let mapped = match event {
+            Event::FillPath {
+                path,
+                rule,
+                transform,
+                paint,
+            } => Event::FillPath {
+                path: Arc::clone(path),
+                rule: *rule,
+                transform: transform.concat(matrix),
+                paint: paint.clone(),
+            },
+            Event::StrokePath {
+                path,
+                style,
+                transform,
+                paint,
+            } => Event::StrokePath {
+                path: Arc::clone(path),
+                style: Arc::clone(style),
+                transform: transform.concat(matrix),
+                paint: paint.clone(),
+            },
+            Event::ClipPath {
+                path,
+                rule,
+                transform,
+            } => Event::ClipPath {
+                path: Arc::clone(path),
+                rule: *rule,
+                transform: transform.concat(matrix),
+            },
+            Event::ClipStrokePath {
+                path,
+                style,
+                transform,
+            } => Event::ClipStrokePath {
+                path: Arc::clone(path),
+                style: Arc::clone(style),
+                transform: transform.concat(matrix),
+            },
+            Event::FillText {
+                text,
+                transform,
+                paint,
+            } => Event::FillText {
+                text: Arc::clone(text),
+                transform: transform.concat(matrix),
+                paint: paint.clone(),
+            },
+            Event::StrokeText {
+                text,
+                style,
+                transform,
+                paint,
+            } => Event::StrokeText {
+                text: Arc::clone(text),
+                style: Arc::clone(style),
+                transform: transform.concat(matrix),
+                paint: paint.clone(),
+            },
+            Event::ClipText { text, transform } => Event::ClipText {
+                text: Arc::clone(text),
+                transform: transform.concat(matrix),
+            },
+            Event::ClipStrokeText {
+                text,
+                style,
+                transform,
+            } => Event::ClipStrokeText {
+                text: Arc::clone(text),
+                style: Arc::clone(style),
+                transform: transform.concat(matrix),
+            },
+            Event::IgnoreText { text, transform } => Event::IgnoreText {
+                text: Arc::clone(text),
+                transform: transform.concat(matrix),
+            },
+            Event::FillShading {
+                shading,
+                transform,
+                alpha,
+                params,
+            } => Event::FillShading {
+                shading: Arc::clone(shading),
+                transform: transform.concat(matrix),
+                alpha: *alpha,
+                params: *params,
+            },
+            Event::FillImage {
+                image,
+                transform,
+                alpha,
+                params,
+            } => Event::FillImage {
+                image: image.clone(),
+                transform: transform.concat(matrix),
+                alpha: *alpha,
+                params: *params,
+            },
+            Event::FillStencil {
+                image,
+                transform,
+                paint,
+            } => Event::FillStencil {
+                image: image.clone(),
+                transform: transform.concat(matrix),
+                paint: paint.clone(),
+            },
+            Event::ClipStencil { image, transform } => Event::ClipStencil {
+                image: image.clone(),
+                transform: transform.concat(matrix),
+            },
+            Event::BeginMask(mask) => {
+                let mut m = (**mask).clone();
+                m.transform = m.transform.concat(matrix);
+                Event::BeginMask(Arc::new(m))
+            }
+            Event::BeginGroup(group) => Event::BeginGroup(Arc::new(Group {
+                area: group.area,
+                transform: group.transform.concat(matrix),
+                space: group.space.clone(),
+                isolated: group.isolated,
+                knockout: group.knockout,
+                blend_mode: group.blend_mode,
+                alpha: group.alpha,
+            })),
+            Event::BeginTile(tile) => {
+                tile_depth = 1;
+                Event::BeginTile(Arc::new(Tile {
+                    area: tile.area,
+                    cell: tile.cell,
+                    x_step: tile.x_step,
+                    y_step: tile.y_step,
+                    transform: tile.transform.concat(matrix),
+                    id: tile.id,
+                }))
+            }
+            other => other.clone(),
+        };
+        builder.push(mapped);
+    }
+    Arc::new(builder.finish())
 }
 
 /// Filters clips/masks from `list` while maintaining an exact clip/mask depth stack so only the
@@ -1183,13 +1720,16 @@ fn parse_aa(raw: Option<&str>) -> CliResult<(AntiAliasing, AntiAliasing)> {
         let bits: u32 = digits
             .parse()
             .map_err(|_| CliError::usage(format!("invalid anti-aliasing level {spec:?}")))?;
-        Ok(match bits {
-            0 => AntiAliasing::Off,
-            1..=7 => AntiAliasing::Bits(bits as u8),
-            9 => AntiAliasing::CenterOfPixel,
-            10 => AntiAliasing::AnyPartOfPixel,
-            _ => AntiAliasing::Full,
-        })
+        match bits {
+            0 => Ok(AntiAliasing::Off),
+            1..=7 => Ok(AntiAliasing::Bits(bits as u8)),
+            8 => Ok(AntiAliasing::Full),
+            9 => Ok(AntiAliasing::CenterOfPixel),
+            10 => Ok(AntiAliasing::AnyPartOfPixel),
+            _ => Err(CliError::usage(format!(
+                "invalid anti-aliasing level {spec:?}; expected 0..=10, cop, or app"
+            ))),
+        }
     };
     if let Some((g, t)) = spec.split_once('/') {
         if t.contains('/') {
@@ -1201,6 +1741,22 @@ fn parse_aa(raw: Option<&str>) -> CliResult<(AntiAliasing, AntiAliasing)> {
     } else {
         let aa = to_aa(spec)?;
         Ok((aa, aa))
+    }
+}
+
+const fn aa_writer_token(aa: AntiAliasing) -> &'static str {
+    match aa {
+        AntiAliasing::Off => "aa0",
+        AntiAliasing::Bits(1) => "aa1",
+        AntiAliasing::Bits(2) => "aa2",
+        AntiAliasing::Bits(3) => "aa3",
+        AntiAliasing::Bits(4) => "aa4",
+        AntiAliasing::Bits(5) => "aa5",
+        AntiAliasing::Bits(6) => "aa6",
+        AntiAliasing::Bits(_) => "aa7",
+        AntiAliasing::Full => "aa8",
+        AntiAliasing::CenterOfPixel => "cop",
+        AntiAliasing::AnyPartOfPixel => "app",
     }
 }
 
@@ -1311,24 +1867,324 @@ fn pixmap_raw_bytes(pixmap: &Pixmap) -> Vec<u8> {
     }
 }
 
-fn encode_pixmap_format(pixmap: &Pixmap, fmt: OutputFormat, mono: bool) -> CliResult<Vec<u8>> {
-    let img = pixmap_to_image_data(pixmap)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HalftoneMode {
+    Ordered,
+    Screen,
+    Diffuse,
+}
+
+#[derive(Debug, Clone)]
+struct DirectRasterExtraOpts {
+    quality: Option<u8>,
+    lossless: bool,
+    depth: Depth,
+    dithering: Dithering,
+    halftone: HalftoneMode,
+    spots: bool,
+    autowarp: bool,
+    deskew: bool,
+    alpha: Option<bool>,
+    colorspace: Option<ParsedColorSpace>,
+    dpi_x: Option<f32>,
+    dpi_y: Option<f32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    rotation: Option<f32>,
+    band_height: Option<u32>,
+    aa_graphics: Option<AntiAliasing>,
+    aa_text: Option<AntiAliasing>,
+}
+
+impl Default for DirectRasterExtraOpts {
+    fn default() -> Self {
+        Self {
+            quality: None,
+            lossless: false,
+            depth: Depth::Eight,
+            dithering: Dithering::Off,
+            halftone: HalftoneMode::Ordered,
+            spots: false,
+            autowarp: false,
+            deskew: false,
+            alpha: None,
+            colorspace: None,
+            dpi_x: None,
+            dpi_y: None,
+            width: None,
+            height: None,
+            rotation: None,
+            band_height: None,
+            aa_graphics: None,
+            aa_text: None,
+        }
+    }
+}
+
+fn has_direct_only_raster_opts(extra: &str) -> bool {
+    if extra.is_empty() {
+        return false;
+    }
+    let Ok(opts) = Options::parse(extra) else {
+        return false;
+    };
+    opts.get("autowarp").is_some() || opts.get("deskew").is_some()
+}
+
+impl DirectRasterExtraOpts {
+    fn parse(extra: &str, fmt: OutputFormat, mono: bool) -> CliResult<(Self, Vec<String>)> {
+        if extra.is_empty() {
+            return Ok((Self::default(), Vec::new()));
+        }
+        let mut options = Options::parse(extra)?;
+        let mut out = Self::default();
+        if matches!(fmt, OutputFormat::Jpeg | OutputFormat::Jpeg2000)
+            && let Some(q) = options.take_number("quality")?
+        {
+            let rounded = q.round();
+            if !(1.0..=100.0).contains(&rounded) {
+                return Err(CliError::usage(format!(
+                    "invalid quality {q}; expected 1..=100"
+                )));
+            }
+            out.quality = Some(rounded as u8);
+        }
+        if fmt == OutputFormat::Jpeg2000
+            && let Some(l) = options.take_bool("lossless")?
+        {
+            out.lossless = l;
+        }
+        if let Some(d_str) = options.take_string("depth") {
+            out.depth = match d_str.trim() {
+                "8" => Depth::Eight,
+                "16" if fmt != OutputFormat::Jpeg && !mono && fmt != OutputFormat::Pbm => {
+                    Depth::Sixteen
+                }
+                _ => {
+                    return Err(CliError::usage(format!(
+                        "invalid depth {d_str:?} for {} output",
+                        fmt.name()
+                    )));
+                }
+            };
+        }
+        if options.take_bool("dither")? == Some(true) {
+            out.dithering = Dithering::On;
+        }
+        if let Some(ht) = options.take_string("halftone") {
+            out.halftone = match ht.trim().to_ascii_lowercase().as_str() {
+                "ordered" => HalftoneMode::Ordered,
+                "screen" => HalftoneMode::Screen,
+                "diffuse" => HalftoneMode::Diffuse,
+                _ => {
+                    return Err(CliError::usage(format!(
+                        "invalid halftone {ht:?}; expected ordered, screen, or diffuse"
+                    )));
+                }
+            };
+        }
+        out.spots = options.take_bool("spots")?.unwrap_or(false);
+        out.autowarp = options.take_bool("autowarp")?.unwrap_or(false);
+        out.deskew = options.take_bool("deskew")?.unwrap_or(false);
+        out.alpha = options.take_bool("alpha")?;
+        if let Some(cs_str) = options.take_string("colorspace") {
+            out.colorspace = Some(parse_colorspace(&cs_str)?);
+        }
+        let both_res = options.take_number("resolution")?.map(|v| v as f32);
+        out.dpi_x = options
+            .take_number("x-resolution")?
+            .map(|v| v as f32)
+            .or(both_res);
+        out.dpi_y = options
+            .take_number("y-resolution")?
+            .map(|v| v as f32)
+            .or(both_res);
+        if let Some(w) = options.take_number("width")? {
+            if !(1.0..=16_777_216.0).contains(&w) {
+                return Err(CliError::usage(format!("invalid width {w}")));
+            }
+            out.width = Some(w as u32);
+        }
+        if let Some(h) = options.take_number("height")? {
+            if !(1.0..=16_777_216.0).contains(&h) {
+                return Err(CliError::usage(format!("invalid height {h}")));
+            }
+            out.height = Some(h as u32);
+        }
+        if let Some(rot) = options.take_number("rotate")? {
+            out.rotation = Some(rot.rem_euclid(360.0) as f32);
+        }
+        if let Some(bh) = options.take_number("band-height")? {
+            if bh < 1.0 {
+                return Err(CliError::usage(format!("invalid band-height {bh}")));
+            }
+            out.band_height = Some(bh as u32);
+        }
+        if let Some(g_str) = options.take_string("graphics") {
+            let (g_aa, _) = parse_aa(Some(&g_str))?;
+            out.aa_graphics = Some(g_aa);
+            out.aa_text = Some(g_aa);
+        }
+        if let Some(t_str) = options.take_string("text") {
+            let (t_aa, _) = parse_aa(Some(&t_str))?;
+            out.aa_text = Some(t_aa);
+        }
+        Ok((out, options.finish()))
+    }
+}
+
+fn halftone_bitmap(
+    pixmap: &Pixmap,
+    mode: HalftoneMode,
+    dpi: f32,
+    cmyk_inks: bool,
+) -> CliResult<rupdf_render::Bitmap> {
+    match mode {
+        HalftoneMode::Diffuse => Ok(pixmap.to_diffused_bitmap()?),
+        HalftoneMode::Ordered => Ok(pixmap.to_bitmap(&Halftone::ordered())?),
+        HalftoneMode::Screen => {
+            let lpi = (dpi / 6.0).clamp(20.0, 150.0);
+            let screens: Vec<Screen> = if cmyk_inks {
+                [15.0, 75.0, 0.0, 45.0]
+                    .into_iter()
+                    .map(|angle| Screen {
+                        lines_per_inch: lpi,
+                        angle,
+                    })
+                    .collect()
+            } else {
+                vec![Screen {
+                    lines_per_inch: lpi,
+                    angle: 45.0,
+                }]
+            };
+            Ok(pixmap.to_bitmap(&Halftone::screens(dpi, &screens))?)
+        }
+    }
+}
+
+fn encode_pixmap_format(
+    pixmap: &Pixmap,
+    fmt: OutputFormat,
+    mono: bool,
+    opts: &DirectRasterExtraOpts,
+    dpi: f32,
+) -> CliResult<Vec<u8>> {
+    if fmt == OutputFormat::Pkm {
+        let mut cmyk_pm = if pixmap.has_alpha() {
+            pixmap.to_opaque()?
+        } else {
+            pixmap.clone()
+        };
+        if cmyk_pm.color_space().kind() != ColorSpaceKind::Cmyk {
+            cmyk_pm = cmyk_pm.convert(
+                &ColorSpace::device_cmyk(),
+                rupdf_color::ColorParams::default(),
+            )?;
+        }
+        let bitmap = halftone_bitmap(&cmyk_pm, opts.halftone, dpi, true)?;
+        let samples = bitmap.width() as usize * bitmap.colorants();
+        let mut data = Vec::with_capacity(samples * bitmap.height() as usize);
+        for row in bitmap.data().chunks_exact(bitmap.stride()) {
+            let bits = row
+                .iter()
+                .flat_map(|byte| (0..8_u32).map(move |i| byte << i));
+            data.extend(
+                bits.take(samples)
+                    .map(|bit| if bit >= 0x80 { 255 } else { 0 }),
+            );
+        }
+        let mut header = ImageData {
+            width: bitmap.width(),
+            height: bitmap.height(),
+            bits_per_component: 8,
+            model: SampleModel::Cmyk,
+            alpha: AlphaMode::None,
+            stride: 0,
+            data,
+            icc: None,
+            dpi: Some(pixmap.resolution()),
+            orientation: 1,
+        };
+        header.stride = header.row_bytes();
+        return encode_band_image(&header, BandFormat::Pkm);
+    }
+
+    if mono || fmt == OutputFormat::Pbm {
+        let mut gray_pm = if pixmap.has_alpha() {
+            pixmap.to_opaque()?
+        } else {
+            pixmap.clone()
+        };
+        if !matches!(
+            gray_pm.color_space().kind(),
+            ColorSpaceKind::Gray | ColorSpaceKind::CalGray
+        ) {
+            gray_pm = gray_pm.convert(
+                &ColorSpace::device_gray(),
+                rupdf_color::ColorParams::default(),
+            )?;
+        }
+        let bitmap = halftone_bitmap(&gray_pm, opts.halftone, dpi, false)?;
+        let mut img = ImageData {
+            width: bitmap.width(),
+            height: bitmap.height(),
+            bits_per_component: 1,
+            model: SampleModel::Gray,
+            alpha: AlphaMode::None,
+            stride: bitmap.stride(),
+            data: bitmap.data().to_vec(),
+            icc: None,
+            dpi: Some(pixmap.resolution()),
+            orientation: 1,
+        };
+        img.stride = img.row_bytes();
+        return match fmt {
+            OutputFormat::Png => Ok(png(&img)?),
+            OutputFormat::Tiff => Ok(tiff(&img)?),
+            OutputFormat::Pbm | OutputFormat::Pnm | OutputFormat::Pgm | OutputFormat::Ppm => {
+                encode_band_image(&img, BandFormat::Pnm)
+            }
+            _ => Err(CliError::usage(format!(
+                "monochrome (-c mono) is not supported for {} output",
+                fmt.name()
+            ))),
+        };
+    }
+
+    let converted;
+    let src_pm = if fmt == OutputFormat::Pgm
+        && !matches!(
+            pixmap.color_space().kind(),
+            ColorSpaceKind::Gray | ColorSpaceKind::CalGray
+        ) {
+        converted = pixmap.convert(
+            &ColorSpace::device_gray(),
+            rupdf_color::ColorParams::default(),
+        )?;
+        &converted
+    } else {
+        pixmap
+    };
+
+    let img = pixmap_to_image_data(src_pm)?;
+    let quality = opts.quality.unwrap_or(90);
     match fmt {
         OutputFormat::Png => Ok(png(&img)?),
-        OutputFormat::Jpeg => Ok(jpeg(&img, 90)?),
-        OutputFormat::Jpeg2000 => Ok(jpeg2000(&img, Jpeg2000Quality::Lossy(90))?),
-        OutputFormat::Tiff => Ok(tiff(&img)?),
-        OutputFormat::Pnm | OutputFormat::Pgm | OutputFormat::Ppm => encode_band_image(
+        OutputFormat::Jpeg => Ok(jpeg(&img, quality)?),
+        OutputFormat::Jpeg2000 => Ok(jpeg2000(
             &img,
-            if mono {
-                BandFormat::Pbm
+            if opts.lossless {
+                Jpeg2000Quality::Lossless
             } else {
-                BandFormat::Pnm
+                Jpeg2000Quality::Lossy(quality)
             },
-        ),
+        )?),
+        OutputFormat::Tiff => Ok(tiff(&img)?),
+        OutputFormat::Pnm | OutputFormat::Pgm | OutputFormat::Ppm => {
+            encode_band_image(&img, BandFormat::Pnm)
+        }
         OutputFormat::Pam => encode_band_image(&img, BandFormat::Pam),
-        OutputFormat::Pbm => encode_band_image(&img, BandFormat::Pbm),
-        OutputFormat::Pkm => encode_band_image(&img, BandFormat::Pkm),
         OutputFormat::Psd => encode_band_image(&img, BandFormat::Psd),
         _ => Err(CliError::runtime(format!(
             "format {} is not a direct raster format",
@@ -1548,7 +2404,7 @@ pub(crate) fn resolve_ocr_model_dirs_with_env(
     dirs
 }
 
-/// Loads an optional TrueType/OpenType font file for OCR template synthesis or invisible text output.
+/// Loads an optional `TrueType`/`OpenType` font file for OCR template synthesis or invisible text output.
 pub(crate) fn load_optional_ocr_font(font_path: Option<&str>) -> CliResult<Option<Font>> {
     let Some(path) = font_path else {
         return Ok(None);

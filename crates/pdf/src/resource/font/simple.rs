@@ -15,7 +15,8 @@ use super::program::{Descriptor, Program};
 use super::{
     CharCode, FontKind, PdfFont, Type3Font, base_font, best_text, fit, is_readable, to_unicode,
 };
-use crate::syntax::{Dict, Object};
+use crate::content::{Operation, OperationParser};
+use crate::syntax::{Dict, Object, Stream};
 
 /// The width in em of characters for which nothing states one.
 const DEFAULT_WIDTH: f32 = 0.5;
@@ -59,7 +60,10 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
     let missing_width = descriptor.missing_width.map(|width| width / 1000.0);
     let codes = (0..=u8::MAX).map(|code| {
         let glyph_name = encoding.name(code);
-        let found = finder.glyph(code, glyph_name);
+        let stated = to_unicode
+            .as_ref()
+            .and_then(|cmap| cmap.unicode(code.into()));
+        let found = finder.glyph(code, glyph_name, stated.as_deref());
         let own_text = || {
             [
                 encoding.unicode(code),
@@ -72,9 +76,6 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
                     .filter(|_| is_embedded && (0x20..0x7f).contains(&code)),
             ]
         };
-        let stated = to_unicode
-            .as_ref()
-            .and_then(|cmap| cmap.unicode(code.into()));
         let text = match stated {
             Some(text) if is_readable(&text) => text.as_str().into(),
             stated => best_text([stated].into_iter().chain(own_text())),
@@ -129,6 +130,7 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
             scope.warn("a Type 3 font has no usable matrix");
             DEFAULT_MATRIX
         });
+    let descriptor = Descriptor::read(scope, dict);
     let (encoding, _) = read_encoding(scope, dict, None);
     let to_unicode = to_unicode(scope, dict);
     let widths = Widths::read(scope, dict);
@@ -142,25 +144,43 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
             _ => None,
         });
         let key = GlyphId(code.into());
-        let glyph = stream.map(|stream| {
-            procedures.insert(key, stream);
+        let glyph = stream.as_ref().map(|stream| {
+            procedures.insert(key, std::sync::Arc::clone(stream));
             key
         });
-        // Widths are in glyph space here, unlike in other fonts.
-        let width = widths.get(code).unwrap_or(0.0) * 1000.0;
+        // Widths are in glyph space here, unlike in other fonts; fall back to `d0`/`d1` or
+        // `MissingWidth` when `code` lies outside `Widths`.
+        let glyph_advance = widths
+            .raw(code)
+            .map(|wx| Point::new(wx, 0.0))
+            .or_else(|| {
+                stream
+                    .as_deref()
+                    .and_then(|proc_stream| type3_stream_width(scope, proc_stream))
+            })
+            .or_else(|| descriptor.missing_width.map(|wx| Point::new(wx, 0.0)))
+            .unwrap_or_default();
+        let stated = to_unicode
+            .as_ref()
+            .and_then(|cmap| cmap.unicode(code.into()));
+        let text = match stated {
+            Some(text) if is_readable(&text) => text.as_str().into(),
+            stated => best_text([
+                stated,
+                encoding.unicode(code),
+                BaseEncoding::WinAnsi
+                    .unicode(code)
+                    .filter(|_| (0x20..0x7f).contains(&code) && (code == b' ' || stream.is_some())),
+            ]),
+        };
         codes.push(CharCode {
             code: code.into(),
             len: 1,
             glyph,
-            width: matrix.transform_vector(Point::new(width, 0.0)).x,
+            width: matrix.transform_vector(glyph_advance).x,
             vertical: None,
             scale_x: 1.0,
-            text: best_text([
-                to_unicode
-                    .as_ref()
-                    .and_then(|cmap| cmap.unicode(code.into())),
-                encoding.unicode(code),
-            ]),
+            text,
             is_space: code == b' ',
         });
     }
@@ -169,7 +189,7 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
         .map(|[x0, y0, x1, y1]| Rect::new(x0, y0, x1, y1))
         .map(|bounds| matrix.transform_rect(bounds))
         .filter(|bounds| !bounds.is_empty());
-    let cost = codes.len() * size_of::<CharCode>();
+    let cost = descriptor.cost() + codes.len() * size_of::<CharCode>();
     let font = Type3Font {
         matrix,
         resources: scope.get(dict, "Resources").as_dict().cloned(),
@@ -185,7 +205,21 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
     (font, cost)
 }
 
-/// The `Widths` array, in em.
+/// Reads the glyph-space advance declared by `d0` or `d1` at the start of a Type 3 glyph stream.
+fn type3_stream_width(scope: &Scope<'_>, stream: &Stream) -> Option<Point> {
+    let bytes = scope.stream_bytes(stream);
+    for operation in OperationParser::new(&bytes, 8).take(8) {
+        match operation {
+            Operation::GlyphWidth(advance) | Operation::GlyphShape { advance, .. } => {
+                return Some(advance);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The `Widths` array, in em (or glyph space for Type 3).
 struct Widths {
     first: i64,
     values: Option<Vec<f32>>,
@@ -203,10 +237,16 @@ impl Widths {
         self.values.is_some()
     }
 
-    fn get(&self, code: u8) -> Option<f32> {
+    fn raw(&self, code: u8) -> Option<f32> {
         let index = i64::from(code).checked_sub(self.first)?;
-        let width = self.values.as_ref()?.get(usize::try_from(index).ok()?)?;
-        Some(width / 1000.0)
+        self.values
+            .as_ref()?
+            .get(usize::try_from(index).ok()?)
+            .copied()
+    }
+
+    fn get(&self, code: u8) -> Option<f32> {
+        self.raw(code).map(|width| width / 1000.0)
     }
 }
 
@@ -272,7 +312,7 @@ impl Finder<'_> {
         }
     }
 
-    fn glyph(&self, code: u8, name: Option<&str>) -> Option<GlyphId> {
+    fn glyph(&self, code: u8, name: Option<&str>, stated_unicode: Option<&str>) -> Option<GlyphId> {
         if name == Some(".notdef") {
             return None;
         }
@@ -288,10 +328,24 @@ impl Finder<'_> {
                 font,
                 is_symbolic,
                 has_encoding,
-            } => truetype_glyph(font, code, name, *is_symbolic, *has_encoding),
+            } => truetype_glyph(
+                font,
+                code,
+                name,
+                stated_unicode,
+                *is_symbolic,
+                *has_encoding,
+            ),
             Self::Substitute(font) => {
-                let (font, name) = (font.as_ref()?, name?);
-                glyph_by_meaning(font, name).or_else(|| font.glyph_for_name(name))
+                let font = font.as_ref()?;
+                name.and_then(|name| {
+                    glyph_by_meaning(font, name).or_else(|| font.glyph_for_name(name))
+                })
+                .or_else(|| {
+                    stated_unicode
+                        .and_then(single_char)
+                        .and_then(|c| font.glyph_for_char(c))
+                })
             }
         }
     }
@@ -325,6 +379,7 @@ fn truetype_glyph(
     font: &Font,
     code: u8,
     name: Option<&str>,
+    stated_unicode: Option<&str>,
     is_symbolic: bool,
     has_encoding: bool,
 ) -> Option<GlyphId> {
@@ -333,36 +388,76 @@ fn truetype_glyph(
         CmapTable::WindowsUnicode,
         CmapTable::Unicode,
     ];
+    let non_notdef = |glyph: Option<GlyphId>| glyph.filter(|&g| g != GlyphId::NOTDEF);
+    let in_unicode = |character: char| {
+        let code_point = u32::from(character);
+        UNICODE
+            .into_iter()
+            .find_map(|table| non_notdef(font.cmap_glyph(table, code_point)))
+    };
+    let by_stated = || {
+        let character = stated_unicode
+            .and_then(single_char)
+            .filter(|&c| !c.is_control() && c != char::REPLACEMENT_CHARACTER)?;
+        in_unicode(character)
+    };
     let raw = u32::from(code);
-    if is_symbolic && let Some(glyph) = font.cmap_glyph(CmapTable::WindowsSymbol, raw) {
+    if is_symbolic && let Some(glyph) = non_notdef(font.cmap_glyph(CmapTable::WindowsSymbol, raw)) {
         return Some(glyph);
     }
-    // An encoding that says nothing about this code leaves it to the standard encoding, unless
-    // the font is symbolic.
-    let name = name.or_else(|| BaseEncoding::Standard.name(code).filter(|_| !is_symbolic));
-    let by_name = name
-        .filter(|_| has_encoding || !is_symbolic)
-        .and_then(|name| {
+
+    if has_encoding {
+        let effective_name =
+            name.or_else(|| BaseEncoding::Standard.name(code).filter(|_| !is_symbolic));
+        let by_name = effective_name.and_then(|name| {
             let character = glyph_name_to_unicode_lenient(name).and_then(|text| single_char(&text));
-            let in_unicode = |character: char| {
-                let code = u32::from(character);
-                UNICODE
-                    .into_iter()
-                    .find_map(|table| font.cmap_glyph(table, code))
-            };
             character
                 .and_then(in_unicode)
+                .or_else(|| non_notdef(font.glyph_for_name(name)))
+                .or_else(|| non_notdef(glyph_by_other_name(font, name)))
                 .or_else(|| {
-                    let code = BaseEncoding::MacOsRoman.code_for_name(name)?;
-                    font.cmap_glyph(CmapTable::MacRoman, code.into())
+                    let mac_code = BaseEncoding::MacOsRoman.code_for_name(name)?;
+                    non_notdef(font.cmap_glyph(CmapTable::MacRoman, mac_code.into()))
                 })
-                .or_else(|| font.glyph_for_name(name))
         });
+        if let Some(glyph) = by_name.or_else(by_stated) {
+            return Some(glyph);
+        }
+    } else {
+        // Without `/Encoding`, symbolic and subset TrueType fonts (including Arabic/RTL subsets)
+        // select glyphs via `(3,0)`/`(1,0)`, `/ToUnicode` Unicode codepoints, or direct subset GIDs
+        // before falling back to synthesized `StandardEncoding` Latin names.
+        if let Some(glyph) = non_notdef(font.cmap_glyph(CmapTable::WindowsSymbol, raw))
+            .or_else(by_stated)
+            .or_else(|| non_notdef(font.cmap_glyph(CmapTable::MacRoman, raw)))
+            .or_else(|| {
+                UNICODE
+                    .into_iter()
+                    .find_map(|table| non_notdef(font.cmap_glyph(table, raw)))
+            })
+        {
+            return Some(glyph);
+        }
+        if !is_symbolic
+            && stated_unicode.is_none()
+            && let Some(std_name) = BaseEncoding::Standard.name(code)
+            && let Some(glyph) = glyph_name_to_unicode_lenient(std_name)
+                .and_then(|text| single_char(&text))
+                .and_then(in_unicode)
+                .or_else(|| non_notdef(font.glyph_for_name(std_name)))
+        {
+            return Some(glyph);
+        }
+        if raw > 0 && raw < font.glyph_count() {
+            return Some(GlyphId(raw));
+        }
+    }
+
     let by_code = || {
         [CmapTable::WindowsSymbol, CmapTable::MacRoman]
             .into_iter()
             .chain(UNICODE)
-            .find_map(|table| font.cmap_glyph(table, raw))
+            .find_map(|table| non_notdef(font.cmap_glyph(table, raw)))
     };
     let has_no_map = || {
         let mut tables = [CmapTable::WindowsSymbol, CmapTable::MacRoman]
@@ -370,9 +465,7 @@ fn truetype_glyph(
             .chain(UNICODE);
         !tables.any(|table| font.has_cmap(table))
     };
-    by_name
-        .or_else(by_code)
-        .or_else(|| (raw < font.glyph_count() && has_no_map()).then_some(GlyphId(raw)))
+    by_code().or_else(|| (raw < font.glyph_count() && has_no_map()).then_some(GlyphId(raw)))
 }
 
 #[cfg(test)]
@@ -511,5 +604,56 @@ mod tests {
         let glyph = characters[0].glyph.expect("a glyph");
         assert!(type3.procedure(glyph).is_some());
         assert!(type3.procedure(GlyphId(98)).is_none());
+    }
+
+    #[test]
+    fn type3_space_and_d0_d1_widths_follow_iso_word_spacing_rules() {
+        let space_proc = Object::Stream(stream("<< >>", b"40 0 d0"));
+        let letter_proc = Object::Stream(stream("<< >>", b"60 0 0 0 50 80 d1 0 0 50 80 re f"));
+        let (loader, [space_proc, letter_proc]) = loader_with([space_proc, letter_proc]);
+        let font = object(&format!(
+            "<< /Subtype /Type3 /FontMatrix [0.01 0 0 0.01 0 0] \
+             /CharProcs << /sp {space_proc} /A {letter_proc} /nbsp {space_proc} >> \
+             /Encoding << /Differences [33 /nbsp 65 /A] >> \
+             /FirstChar 65 /Widths [60] >>"
+        ));
+        let font = loader.font(&font).expect("Type 3 font");
+        // Byte 0x20 is outside `/Differences` and `/Widths`, yet resolves to `" "` with `is_space`.
+        // Byte 33 (`/nbsp`) maps to U+00A0, gets `d0` width `40 * 0.01 = 0.4`, and `is_space == false`.
+        let chars: Vec<CharCode> = font.decode(b" !A").collect();
+        assert_eq!(chars[0].text.as_str(), " ");
+        assert!(chars[0].is_space);
+        assert!((chars[0].width - 0.0).abs() < 1e-6);
+
+        assert!(!chars[1].is_space);
+        assert!((chars[1].width - 0.4).abs() < 1e-6);
+
+        assert_eq!(chars[2].text.as_str(), "A");
+        assert!(!chars[2].is_space);
+        assert!((chars[2].width - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn arabic_truetype_without_encoding_uses_to_unicode_and_subset_gid() {
+        // Glyph 1 = U+0627 (Arabic Alef), Glyph 2 = U+0644 (Arabic Lam), Glyph 3 = Lam-Alef ligature (no single-char cmap entry).
+        let program = truetype(4, &[(3, 1, &[(0x0627, 1), (0x0644, 2)])]);
+        let cmap = b"1 begincodespacerange <00> <ff> endcodespacerange \
+                     3 beginbfchar <c7> <0627> <e1> <0644> <03> <06440627> endbfchar";
+        let file = Object::Stream(stream("<< >>", &program));
+        let cmap = Object::Stream(stream("<< >>", cmap));
+        let (loader, [file, cmap]) = loader_with([file, cmap]);
+        let font = object(&format!(
+            "<< /Subtype /TrueType /ToUnicode {cmap} \
+             /FontDescriptor << /Flags 32 /FontFile2 {file} >> >>"
+        ));
+        let font = loader.font(&font).expect("Arabic TrueType font");
+        assert_eq!(
+            glyphs(&font, &[0xc7, 0xe1, 0x03]),
+            [Some(1), Some(2), Some(3)]
+        );
+        assert_eq!(
+            text(&font, &[0xc7, 0xe1, 0x03]),
+            "\u{0627}\u{0644}\u{0644}\u{0627}"
+        );
     }
 }

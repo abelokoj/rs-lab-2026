@@ -4,10 +4,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rupdf_core::Matrix;
+use rupdf_core::{Matrix, Path, Point, Rect};
 use rupdf_display::{BlendMode, FillRule, Interpolation, LineCap, LineJoin};
 
-use crate::fixed::geometry::Scanner;
+use crate::fixed::geometry::{Scanner, ellipse, rect_path, rounded_rect};
 use crate::fixed::uri::{percent_decode, split_fragment};
 use crate::html::css::color::{CssColor, Rgba, parse_color};
 use crate::html::css::token::{Token, matching_close, split_commas, split_spaces, trim};
@@ -180,6 +180,225 @@ pub(super) struct Style {
     pub(super) own: Own,
 }
 
+/// Reference box used to resolve CSS basic shapes in `clip-path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ClipBox {
+    /// Element object bounding box (`fill-box` / `border-box` default in SVG).
+    #[default]
+    ObjectBounds,
+    /// Enclosing SVG viewport (`view-box`).
+    ViewBox,
+}
+
+/// Radius specification for CSS `circle(...)` and `ellipse(...)` basic shapes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum ShapeRadius {
+    ClosestSide,
+    FarthestSide,
+    Length(Length),
+}
+
+/// CSS basic shape supported in `clip-path` (`CSS Shapes Module Level 1`, section 6).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum BasicShape {
+    /// `inset(top right bottom left [round rx / ry])`.
+    Inset {
+        insets: [Length; 4],
+        round: Option<([Length; 4], [Length; 4])>,
+    },
+    /// `circle(radius at cx cy)`.
+    Circle {
+        radius: ShapeRadius,
+        center: (Length, Length),
+    },
+    /// `ellipse(rx ry at cx cy)`.
+    Ellipse {
+        rx: ShapeRadius,
+        ry: ShapeRadius,
+        center: (Length, Length),
+    },
+    /// `polygon([nonzero | evenodd,] x1 y1, x2 y2, ...)`.
+    Polygon {
+        rule: FillRule,
+        points: Rc<[(Length, Length)]>,
+    },
+}
+
+/// Parsed value of the `clip-path` property.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum ClipPath {
+    /// `url(#id)` pointing to an SVG `<clipPath>` element.
+    Url(Rc<str>),
+    /// CSS basic shape resolved against a reference box.
+    Shape {
+        shape: BasicShape,
+        reference_box: ClipBox,
+    },
+}
+
+impl BasicShape {
+    /// Builds the resolved clipping [`Path`] and [`FillRule`] inside `area`.
+    pub(super) fn to_path(&self, area: Rect) -> Option<(Path, FillRule)> {
+        if !area.is_valid() || area.width() <= 0.0 || area.height() <= 0.0 {
+            return None;
+        }
+        let (w, h) = (area.width(), area.height());
+        match self {
+            Self::Inset { insets, round } => {
+                let top = insets[0].resolve(h);
+                let right = insets[1].resolve(w);
+                let bottom = insets[2].resolve(h);
+                let left = insets[3].resolve(w);
+                let rect = Rect::new(
+                    area.x0 + left,
+                    area.y0 + top,
+                    area.x1 - right,
+                    area.y1 - bottom,
+                );
+                if rect.width() <= 0.0 || rect.height() <= 0.0 {
+                    return None;
+                }
+                let path = match round {
+                    None => rect_path(rect),
+                    Some((rx_all, ry_all)) => {
+                        // Uniform corner radii use `rounded_rect`; distinct corners build per-corner curves.
+                        let rx = rx_all.map(|l| l.resolve(w).max(0.0));
+                        let ry = ry_all.map(|l| l.resolve(h).max(0.0));
+                        if rx[0] == rx[1]
+                            && rx[1] == rx[2]
+                            && rx[2] == rx[3]
+                            && ry[0] == ry[1]
+                            && ry[1] == ry[2]
+                            && ry[2] == ry[3]
+                        {
+                            rounded_rect(rect, rx[0], ry[0])
+                        } else {
+                            per_corner_rounded_rect(rect, rx, ry)
+                        }
+                    }
+                };
+                Some((path, FillRule::NonZero))
+            }
+            Self::Circle { radius, center } => {
+                let cx = area.x0 + center.0.resolve(w);
+                let cy = area.y0 + center.1.resolve(h);
+                let dx_min = (cx - area.x0).abs().min((area.x1 - cx).abs());
+                let dy_min = (cy - area.y0).abs().min((area.y1 - cy).abs());
+                let dx_max = (cx - area.x0).abs().max((area.x1 - cx).abs());
+                let dy_max = (cy - area.y0).abs().max((area.y1 - cy).abs());
+                let diag = ((w * w + h * h) / 2.0).sqrt();
+                let r = match *radius {
+                    ShapeRadius::ClosestSide => dx_min.min(dy_min),
+                    ShapeRadius::FarthestSide => dx_max.max(dy_max),
+                    ShapeRadius::Length(len) => len.resolve(diag),
+                };
+                (r > 0.0).then(|| (ellipse(Point::new(cx, cy), r, r), FillRule::NonZero))
+            }
+            Self::Ellipse { rx, ry, center } => {
+                let cx = area.x0 + center.0.resolve(w);
+                let cy = area.y0 + center.1.resolve(h);
+                let resolve_axis = |spec: ShapeRadius, pos: f32, lo: f32, hi: f32, span: f32| {
+                    let near = (pos - lo).abs().min((hi - pos).abs());
+                    let far = (pos - lo).abs().max((hi - pos).abs());
+                    match spec {
+                        ShapeRadius::ClosestSide => near,
+                        ShapeRadius::FarthestSide => far,
+                        ShapeRadius::Length(len) => len.resolve(span),
+                    }
+                };
+                let rad_x = resolve_axis(*rx, cx, area.x0, area.x1, w);
+                let rad_y = resolve_axis(*ry, cy, area.y0, area.y1, h);
+                (rad_x > 0.0 && rad_y > 0.0)
+                    .then(|| (ellipse(Point::new(cx, cy), rad_x, rad_y), FillRule::NonZero))
+            }
+            Self::Polygon { rule, points } => {
+                if points.len() < 3 {
+                    return None;
+                }
+                let mut path = Path::new();
+                for (idx, (px, py)) in points.iter().enumerate() {
+                    let pt = Point::new(area.x0 + px.resolve(w), area.y0 + py.resolve(h));
+                    if idx == 0 {
+                        path.move_to(pt);
+                    } else {
+                        path.line_to(pt);
+                    }
+                }
+                path.close();
+                Some((path, *rule))
+            }
+        }
+    }
+}
+
+fn per_corner_rounded_rect(rect: Rect, mut rx: [f32; 4], mut ry: [f32; 4]) -> Path {
+    const K: f32 = 0.552_284_8;
+    let (w, h) = (rect.width(), rect.height());
+    let mut scale = 1.0_f32;
+    for sum in [rx[0] + rx[1], rx[2] + rx[3]] {
+        if sum > w && sum > 0.0 {
+            scale = scale.min(w / sum);
+        }
+    }
+    for sum in [ry[0] + ry[3], ry[1] + ry[2]] {
+        if sum > h && sum > 0.0 {
+            scale = scale.min(h / sum);
+        }
+    }
+    if scale < 1.0 {
+        for r in &mut rx {
+            *r *= scale;
+        }
+        for r in &mut ry {
+            *r *= scale;
+        }
+    }
+    let mut p = Path::new();
+    p.move_to(Point::new(rect.x0 + rx[0], rect.y0));
+    p.line_to(Point::new(rect.x1 - rx[1], rect.y0));
+    if rx[1] > 0.0 && ry[1] > 0.0 {
+        p.curve_to(
+            Point::new(rect.x1 - rx[1] * (1.0 - K), rect.y0),
+            Point::new(rect.x1, rect.y0 + ry[1] * (1.0 - K)),
+            Point::new(rect.x1, rect.y0 + ry[1]),
+        );
+    } else {
+        p.line_to(Point::new(rect.x1, rect.y0));
+    }
+    p.line_to(Point::new(rect.x1, rect.y1 - ry[2]));
+    if rx[2] > 0.0 && ry[2] > 0.0 {
+        p.curve_to(
+            Point::new(rect.x1, rect.y1 - ry[2] * (1.0 - K)),
+            Point::new(rect.x1 - rx[2] * (1.0 - K), rect.y1),
+            Point::new(rect.x1 - rx[2], rect.y1),
+        );
+    } else {
+        p.line_to(Point::new(rect.x1, rect.y1));
+    }
+    p.line_to(Point::new(rect.x0 + rx[3], rect.y1));
+    if rx[3] > 0.0 && ry[3] > 0.0 {
+        p.curve_to(
+            Point::new(rect.x0 + rx[3] * (1.0 - K), rect.y1),
+            Point::new(rect.x0, rect.y1 - ry[3] * (1.0 - K)),
+            Point::new(rect.x0, rect.y1 - ry[3]),
+        );
+    } else {
+        p.line_to(Point::new(rect.x0, rect.y1));
+    }
+    p.line_to(Point::new(rect.x0, rect.y0 + ry[0]));
+    if rx[0] > 0.0 && ry[0] > 0.0 {
+        p.curve_to(
+            Point::new(rect.x0, rect.y0 + ry[0] * (1.0 - K)),
+            Point::new(rect.x0 + rx[0] * (1.0 - K), rect.y0),
+            Point::new(rect.x0 + rx[0], rect.y0),
+        );
+    } else {
+        p.line_to(Point::new(rect.x0, rect.y0));
+    }
+    p.close();
+    p
+}
+
 /// The part of a style that belongs to one element.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Own {
@@ -187,7 +406,7 @@ pub(super) struct Own {
     pub(super) opacity: f32,
     pub(super) blend_mode: BlendMode,
     pub(super) is_isolated: bool,
-    pub(super) clip_path: Option<Rc<str>>,
+    pub(super) clip_path: Option<ClipPath>,
     pub(super) mask: Option<Rc<str>>,
     pub(super) mask_uses_alpha: bool,
     /// The value of `filter`, unless it is `none`.
@@ -196,6 +415,7 @@ pub(super) struct Own {
     pub(super) stop_opacity: f32,
     pub(super) flood_color: CssColor,
     pub(super) flood_opacity: f32,
+    pub(super) lighting_color: CssColor,
     pub(super) shows_overflow: Option<bool>,
     pub(super) keeps_stroke_width: bool,
     pub(super) transform: Matrix,
@@ -225,6 +445,7 @@ impl Default for Own {
             stop_opacity: 1.0,
             flood_color: CssColor::Fixed(Rgba::BLACK),
             flood_opacity: 1.0,
+            lighting_color: CssColor::Fixed(Rgba::WHITE),
             shows_overflow: None,
             keeps_stroke_width: false,
             transform: Matrix::IDENTITY,
@@ -421,6 +642,7 @@ impl Style {
             "stop-opacity" => copy_fields!(self, from, own.stop_opacity),
             "flood-color" => copy_fields!(self, from, own.flood_color),
             "flood-opacity" => copy_fields!(self, from, own.flood_opacity),
+            "lighting-color" => copy_fields!(self, from, own.lighting_color),
             "overflow" => copy_fields!(self, from, own.shows_overflow),
             "vector-effect" => copy_fields!(self, from, own.keeps_stroke_width),
             "transform" => copy_fields!(self, from, own.transform),
@@ -581,8 +803,8 @@ impl Style {
                     _ => return None,
                 };
             }
-            "clip-path" => match reference(value) {
-                Some(id) => self.own.clip_path = id,
+            "clip-path" => match parse_clip_path(value, font_size) {
+                Some(parsed) => self.own.clip_path = parsed,
                 None => self.own.unsupported.push("shapes in clip-path"),
             },
             "mask" | "mask-image" => match reference(value) {
@@ -607,6 +829,7 @@ impl Style {
             "stop-opacity" => self.own.stop_opacity = opacity(value)?,
             "flood-color" => self.own.flood_color = color(value)?,
             "flood-opacity" => self.own.flood_opacity = opacity(value)?,
+            "lighting-color" => self.own.lighting_color = color(value)?,
             "overflow" => {
                 self.own.shows_overflow = Some(match word {
                     "visible" | "auto" => true,
@@ -719,6 +942,7 @@ pub(super) fn is_presentation_attribute(name: &str) -> bool {
             | "filter"
             | "flood-color"
             | "flood-opacity"
+            | "lighting-color"
             | "font"
             | "font-family"
             | "font-size"
@@ -934,6 +1158,229 @@ fn reference(value: &[Token]) -> Option<Option<Rc<str>>> {
         [Token::Url(address)] => Some(local_id(address)),
         _ => None,
     }
+}
+
+/// Parses `clip-path`: `none`, `url(#id)`, or a CSS basic shape (`inset`, `circle`, `ellipse`,
+/// `polygon`) with an optional geometry-box keyword.
+fn parse_clip_path(value: &[Token], font_size: f32) -> Option<Option<ClipPath>> {
+    if let Some(id_opt) = reference(value) {
+        return Some(id_opt.map(ClipPath::Url));
+    }
+    let trimmed = trim(value);
+    let mut reference_box = ClipBox::ObjectBounds;
+    let mut saw_box = false;
+    let mut func_range: Option<(&str, &[Token])> = None;
+
+    let mut at = 0;
+    while let Some(token) = trimmed.get(at) {
+        match token {
+            Token::Whitespace => {
+                at += 1;
+            }
+            Token::Ident(word) if !saw_box => {
+                reference_box = match word.to_ascii_lowercase().as_str() {
+                    "view-box" => ClipBox::ViewBox,
+                    "fill-box" | "stroke-box" | "border-box" | "padding-box" | "content-box"
+                    | "margin-box" => ClipBox::ObjectBounds,
+                    _ => return None,
+                };
+                saw_box = true;
+                at += 1;
+            }
+            Token::Function(name) if func_range.is_none() => {
+                let end = matching_close(trimmed, at);
+                func_range = Some((name, trim(trimmed.get(at + 1..end)?)));
+                at = end.saturating_add(1);
+            }
+            _ => return None,
+        }
+    }
+    let (name, args) = func_range?;
+    let shape = match name.to_ascii_lowercase().as_str() {
+        "inset" => parse_inset_shape(args, font_size)?,
+        "circle" => parse_circle_shape(args, font_size)?,
+        "ellipse" => parse_ellipse_shape(args, font_size)?,
+        "polygon" => parse_polygon_shape(args, font_size)?,
+        _ => return None,
+    };
+    Some(Some(ClipPath::Shape {
+        shape,
+        reference_box,
+    }))
+}
+
+fn expand_four(values: &[Length]) -> Option<[Length; 4]> {
+    Some(match *values {
+        [a] => [a, a, a, a],
+        [a, b] => [a, b, a, b],
+        [a, b, c] => [a, b, c, b],
+        [a, b, c, d] => [a, b, c, d],
+        _ => return None,
+    })
+}
+
+fn parse_inset_shape(args: &[Token], font_size: f32) -> Option<BasicShape> {
+    let round_pos = args.iter().position(|t| t.is_ident("round"));
+    let (inset_part, round_part) = match round_pos {
+        Some(idx) => (trim(&args[..idx]), Some(trim(args.get(idx + 1..)?))),
+        None => (args, None),
+    };
+    let inset_vals: Vec<Length> = split_spaces(inset_part)
+        .into_iter()
+        .map(|tok| Length::from_tokens(tok, font_size))
+        .collect::<Option<_>>()?;
+    let insets = expand_four(&inset_vals)?;
+
+    let round = match round_part {
+        None => None,
+        Some(tokens) => {
+            let slash = tokens.iter().position(|t| *t == Token::Delim('/'));
+            let (hx, hy) = match slash {
+                Some(idx) => (trim(&tokens[..idx]), Some(trim(tokens.get(idx + 1..)?))),
+                None => (tokens, None),
+            };
+            let parse_radii = |part: &[Token]| -> Option<[Length; 4]> {
+                let vals: Vec<Length> = split_spaces(part)
+                    .into_iter()
+                    .map(|tok| {
+                        Length::from_tokens(tok, font_size).filter(|l| l.resolve(1.0) >= 0.0)
+                    })
+                    .collect::<Option<_>>()?;
+                expand_four(&vals)
+            };
+            let rx = parse_radii(hx)?;
+            let ry = match hy {
+                Some(hy_tokens) => parse_radii(hy_tokens)?,
+                None => rx,
+            };
+            Some((rx, ry))
+        }
+    };
+    Some(BasicShape::Inset { insets, round })
+}
+
+fn parse_shape_radius(tokens: &[Token], font_size: f32) -> Option<ShapeRadius> {
+    match tokens {
+        [t] if t.is_ident("closest-side") => Some(ShapeRadius::ClosestSide),
+        [t] if t.is_ident("farthest-side") => Some(ShapeRadius::FarthestSide),
+        _ => {
+            let len = Length::from_tokens(tokens, font_size)?;
+            let non_neg = match len {
+                Length::Px(v) => v >= 0.0,
+                Length::Part(v) => v >= 0.0,
+            };
+            non_neg.then_some(ShapeRadius::Length(len))
+        }
+    }
+}
+
+fn parse_shape_position(tokens: &[Token], font_size: f32) -> Option<(Length, Length)> {
+    let parts = split_spaces(tokens);
+    let horiz = |tok: &[Token]| -> Option<Length> {
+        match tok {
+            [t] if t.is_ident("left") => Some(Length::Part(0.0)),
+            [t] if t.is_ident("center") => Some(Length::Part(0.5)),
+            [t] if t.is_ident("right") => Some(Length::Part(1.0)),
+            _ => Length::from_tokens(tok, font_size),
+        }
+    };
+    let vert = |tok: &[Token]| -> Option<Length> {
+        match tok {
+            [t] if t.is_ident("top") => Some(Length::Part(0.0)),
+            [t] if t.is_ident("center") => Some(Length::Part(0.5)),
+            [t] if t.is_ident("bottom") => Some(Length::Part(1.0)),
+            _ => Length::from_tokens(tok, font_size),
+        }
+    };
+    let is_v_kw = |tok: &[Token]| matches!(tok, [t] if t.is_ident("top") || t.is_ident("bottom"));
+    let is_h_kw = |tok: &[Token]| matches!(tok, [t] if t.is_ident("left") || t.is_ident("right"));
+    match parts.as_slice() {
+        [only] => {
+            if is_v_kw(only) {
+                Some((Length::Part(0.5), vert(only)?))
+            } else {
+                Some((horiz(only)?, Length::Part(0.5)))
+            }
+        }
+        [first, second] => {
+            if is_v_kw(first) || is_h_kw(second) {
+                Some((horiz(second)?, vert(first)?))
+            } else {
+                Some((horiz(first)?, vert(second)?))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_circle_shape(args: &[Token], font_size: f32) -> Option<BasicShape> {
+    let at_pos = args.iter().position(|t| t.is_ident("at"));
+    let (rad_part, pos_part) = match at_pos {
+        Some(idx) => (trim(&args[..idx]), Some(trim(args.get(idx + 1..)?))),
+        None => (args, None),
+    };
+    let radius = if rad_part.is_empty() {
+        ShapeRadius::ClosestSide
+    } else {
+        parse_shape_radius(rad_part, font_size)?
+    };
+    let center = match pos_part {
+        Some(pos_tokens) => parse_shape_position(pos_tokens, font_size)?,
+        None => (Length::Part(0.5), Length::Part(0.5)),
+    };
+    Some(BasicShape::Circle { radius, center })
+}
+
+fn parse_ellipse_shape(args: &[Token], font_size: f32) -> Option<BasicShape> {
+    let at_pos = args.iter().position(|t| t.is_ident("at"));
+    let (rad_part, pos_part) = match at_pos {
+        Some(idx) => (trim(&args[..idx]), Some(trim(args.get(idx + 1..)?))),
+        None => (args, None),
+    };
+    let (rx, ry) = if rad_part.is_empty() {
+        (ShapeRadius::ClosestSide, ShapeRadius::ClosestSide)
+    } else {
+        let parts = split_spaces(rad_part);
+        let [rx_tok, ry_tok] = parts.as_slice() else {
+            return None;
+        };
+        (
+            parse_shape_radius(rx_tok, font_size)?,
+            parse_shape_radius(ry_tok, font_size)?,
+        )
+    };
+    let center = match pos_part {
+        Some(pos_tokens) => parse_shape_position(pos_tokens, font_size)?,
+        None => (Length::Part(0.5), Length::Part(0.5)),
+    };
+    Some(BasicShape::Ellipse { rx, ry, center })
+}
+
+fn parse_polygon_shape(args: &[Token], font_size: f32) -> Option<BasicShape> {
+    let items = split_commas(args);
+    let mut iter = items.into_iter().peekable();
+    let mut rule = FillRule::NonZero;
+    if let Some([Token::Ident(word)]) = iter.peek().copied()
+        && let Some(parsed_rule) = fill_rule(&word.to_ascii_lowercase())
+    {
+        rule = parsed_rule;
+        iter.next();
+    }
+    let mut points = Vec::new();
+    for item in iter {
+        let coords = split_spaces(item);
+        let [x_tok, y_tok] = coords.as_slice() else {
+            return None;
+        };
+        points.push((
+            Length::from_tokens(x_tok, font_size)?,
+            Length::from_tokens(y_tok, font_size)?,
+        ));
+    }
+    (points.len() >= 3).then(|| BasicShape::Polygon {
+        rule,
+        points: points.into(),
+    })
 }
 
 /// Returns the id in a reference to an element of the same file.
@@ -1310,5 +1757,53 @@ mod tests {
         assert_eq!(child.fill, PaintSource::Color(green));
         assert_eq!(child.stroke, PaintSource::Color(blue));
         assert_eq!(child.own.opacity, 1.0);
+    }
+
+    #[test]
+    fn css_basic_shapes_in_clip_path_and_lighting_color_are_parsed() {
+        let area = Rect::new(10.0, 20.0, 110.0, 80.0);
+        for (decl, expected_bounds, expected_rule) in [
+            (
+                "inset(5px 10% 15px 20% round 4px)",
+                Rect::new(30.0, 25.0, 100.0, 65.0),
+                FillRule::NonZero,
+            ),
+            (
+                "circle(20px at 50% 50%)",
+                Rect::new(40.0, 30.0, 80.0, 70.0),
+                FillRule::NonZero,
+            ),
+            (
+                "ellipse(25% 50% at center)",
+                Rect::new(35.0, 20.0, 85.0, 80.0),
+                FillRule::NonZero,
+            ),
+            (
+                "polygon(evenodd, 0% 0%, 100% 0%, 50% 100%)",
+                Rect::new(10.0, 20.0, 110.0, 80.0),
+                FillRule::EvenOdd,
+            ),
+        ] {
+            let s = style(&[("clip-path", decl), ("lighting-color", "#ff8000")]);
+            assert!(
+                s.own.unsupported.is_empty(),
+                "{decl}: {:?}",
+                s.own.unsupported
+            );
+            let Some(ClipPath::Shape { shape, .. }) = &s.own.clip_path else {
+                panic!("expected ClipPath::Shape for {decl}");
+            };
+            let (path, rule) = shape.to_path(area).expect("resolved clip path");
+            let b = path.bounds();
+            assert_eq!(rule, expected_rule, "{decl}");
+            assert!((b.x0 - expected_bounds.x0).abs() < 1e-3, "{decl}: {b:?}");
+            assert!((b.y0 - expected_bounds.y0).abs() < 1e-3, "{decl}: {b:?}");
+            assert!((b.x1 - expected_bounds.x1).abs() < 1e-3, "{decl}: {b:?}");
+            assert!((b.y1 - expected_bounds.y1).abs() < 1e-3, "{decl}: {b:?}");
+            assert_eq!(
+                s.own.lighting_color,
+                CssColor::Fixed(Rgba::opaque([1.0, 128.0 / 255.0, 0.0]))
+            );
+        }
     }
 }

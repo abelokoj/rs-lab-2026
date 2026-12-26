@@ -5,7 +5,7 @@ use super::block::Block;
 
 /// A packet being put together.
 #[derive(Debug, Default)]
-pub(super) struct Packet {
+pub(crate) struct Packet {
     /// What the header says about the blocks. The bit that says there are any comes first.
     header: HeaderBits,
     body: Vec<u8>,
@@ -15,7 +15,7 @@ impl Packet {
     /// Adds the blocks of a subband, `across` of them in each row.
     ///
     /// `bit_planes` is how many a decoder expects.
-    pub(super) fn add(&mut self, blocks: &[Block], across: usize, bit_planes: u32) {
+    pub(crate) fn add(&mut self, blocks: &[Block], across: usize, bit_planes: u32) {
         if self.header.is_empty() {
             // The packet has a header even if all blocks turn out to be empty.
             self.header.put(1, 1);
@@ -59,7 +59,7 @@ impl Packet {
         }
     }
 
-    pub(super) fn write(self, out: &mut Vec<u8>) {
+    pub(crate) fn write(self, out: &mut Vec<u8>) {
         out.extend(self.header.finish());
         out.extend(self.body);
     }

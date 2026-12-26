@@ -131,6 +131,92 @@ struct FeImageSpec {
     raster: Option<(Image, Matrix)>,
 }
 
+/// Channel selected from `in2` by `feDisplacementMap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelSelector {
+    R,
+    G,
+    B,
+    A,
+}
+
+impl ChannelSelector {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("R") => Self::R,
+            Some("G") => Self::G,
+            Some("B") => Self::B,
+            _ => Self::A,
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::R => 0,
+            Self::G => 1,
+            Self::B => 2,
+            Self::A => 3,
+        }
+    }
+}
+
+/// Parameters of an `feDisplacementMap` step (SVG 1.1, section 15.15).
+#[derive(Debug, Clone)]
+struct DisplacementSpec {
+    scale: f32,
+    x_channel: ChannelSelector,
+    y_channel: ChannelSelector,
+    /// Maps filter primitive displacement vectors to page space.
+    prim_to_page: Matrix,
+    /// Maximum displacement reach in page space.
+    reach: f32,
+}
+
+/// Light source child element of `feDiffuseLighting` or `feSpecularLighting`.
+#[derive(Debug, Clone, Copy)]
+enum LightSource {
+    Distant {
+        azimuth_deg: f32,
+        elevation_deg: f32,
+    },
+    Point {
+        x: f32,
+        y: f32,
+        z: f32,
+    },
+    Spot {
+        x: f32,
+        y: f32,
+        z: f32,
+        points_at_x: f32,
+        points_at_y: f32,
+        points_at_z: f32,
+        specular_exponent: f32,
+        limiting_cone_angle: Option<f32>,
+    },
+}
+
+/// Whether a lighting primitive computes Lambertian diffuse or Blinn-Phong specular reflection.
+#[derive(Debug, Clone, Copy)]
+enum LightingKind {
+    Diffuse { kd: f32 },
+    Specular { ks: f32, exponent: f32 },
+}
+
+/// Parameters of an `feDiffuseLighting` or `feSpecularLighting` step (SVG 1.1, sections 15.12 & 15.22).
+#[derive(Debug, Clone)]
+struct LightingSpec {
+    kind: LightingKind,
+    surface_scale: f32,
+    /// Straight `sRGB` `lighting-color` in `[0.0, 1.0]`.
+    color_srgb: [f32; 3],
+    light: Option<LightSource>,
+    /// Maps filter primitive coordinates to page space.
+    prim_to_page: Matrix,
+    /// Optional `kernelUnitLength` `(dx, dy)` in filter primitive units.
+    kernel_unit: Option<(f32, f32)>,
+}
+
 /// What a step computes. Distances are in page space.
 #[derive(Debug, Clone)]
 enum Kind {
@@ -150,6 +236,8 @@ enum Kind {
     Convolve(Box<ConvolveSpec>),
     Turbulence(Box<TurbulenceSpec>),
     Image(Box<FeImageSpec>),
+    Displacement(Box<DisplacementSpec>),
+    Lighting(Box<LightingSpec>),
     /// Something unsupported, which changes nothing.
     Pass,
 }
@@ -643,6 +731,47 @@ impl<'a> Reader<'a> {
                 }
             }
             "feTile" => Kind::Tile,
+            "feDisplacementMap" => {
+                let scale = number("scale").unwrap_or(0.0);
+                let x_channel = ChannelSelector::parse(node.attr("xChannelSelector"));
+                let y_channel = ChannelSelector::parse(node.attr("yChannelSelector"));
+                let prim_to_page = self.units.concat(self.state.transform);
+                let (rx, ry) = self.sizes(scale.abs() * 0.5, scale.abs() * 0.5);
+                let spec = DisplacementSpec {
+                    scale,
+                    x_channel,
+                    y_channel,
+                    prim_to_page,
+                    reach: rx.hypot(ry),
+                };
+                let inputs = vec![self.input(node, "in"), self.input(node, "in2")];
+                add.step(self, Kind::Displacement(Box::new(spec)), inputs);
+                self.name(node);
+                return;
+            }
+            "feDiffuseLighting" => {
+                let surface_scale = number("surfaceScale").unwrap_or(1.0);
+                let kd = number("diffuseConstant").unwrap_or(1.0).max(0.0);
+                let spec = self.build_lighting_spec(
+                    node,
+                    style,
+                    LightingKind::Diffuse { kd },
+                    surface_scale,
+                );
+                Kind::Lighting(Box::new(spec))
+            }
+            "feSpecularLighting" => {
+                let surface_scale = number("surfaceScale").unwrap_or(1.0);
+                let ks = number("specularConstant").unwrap_or(1.0).max(0.0);
+                let exponent = number("specularExponent").unwrap_or(1.0).clamp(1.0, 128.0);
+                let spec = self.build_lighting_spec(
+                    node,
+                    style,
+                    LightingKind::Specular { ks, exponent },
+                    surface_scale,
+                );
+                Kind::Lighting(Box::new(spec))
+            }
             name if name.starts_with("fe") => {
                 self.unsupported.push(name.to_owned());
                 Kind::Pass
@@ -732,6 +861,36 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn build_lighting_spec(
+        &self,
+        node: Node<'a>,
+        style: &Style,
+        kind: LightingKind,
+        surface_scale: f32,
+    ) -> LightingSpec {
+        let light_color = style.own.lighting_color.or_current(style.color);
+        let kernel_unit = node.attr("kernelUnitLength").and_then(|raw| {
+            let (ux, uy) = match *numbers(raw) {
+                [] => return None,
+                [both] => (both, both),
+                [x, y, ..] => (x, y),
+            };
+            (ux > 0.0 && uy > 0.0).then_some((ux, uy))
+        });
+        let light = node
+            .elements()
+            .filter(|child| is_svg(*child))
+            .find_map(parse_light_source);
+        LightingSpec {
+            kind,
+            surface_scale,
+            color_srgb: light_color.rgb,
+            light,
+            prim_to_page: self.units.concat(self.state.transform),
+            kernel_unit,
+        }
+    }
+
     /// Notes the name of the step that was just added.
     fn name(&mut self, node: Node<'a>) {
         let last = self.chain.steps.len().checked_sub(1);
@@ -788,8 +947,41 @@ impl Kind {
                     None => span,
                 }
             }
+            Self::Displacement(spec) => spec.reach,
             _ => 0.0,
         }
+    }
+}
+
+fn parse_light_source(node: Node<'_>) -> Option<LightSource> {
+    let num = |name: &str, default: f32| {
+        node.attr(name)
+            .and_then(|v| numbers(v).first().copied())
+            .unwrap_or(default)
+    };
+    match node.local_name() {
+        "feDistantLight" => Some(LightSource::Distant {
+            azimuth_deg: num("azimuth", 0.0),
+            elevation_deg: num("elevation", 0.0),
+        }),
+        "fePointLight" => Some(LightSource::Point {
+            x: num("x", 0.0),
+            y: num("y", 0.0),
+            z: num("z", 0.0),
+        }),
+        "feSpotLight" => Some(LightSource::Spot {
+            x: num("x", 0.0),
+            y: num("y", 0.0),
+            z: num("z", 0.0),
+            points_at_x: num("pointsAtX", 0.0),
+            points_at_y: num("pointsAtY", 0.0),
+            points_at_z: num("pointsAtZ", 0.0),
+            specular_exponent: num("specularExponent", 1.0),
+            limiting_cone_angle: node
+                .attr("limitingConeAngle")
+                .and_then(|v| numbers(v).first().copied()),
+        }),
+        _ => None,
     }
 }
 
@@ -1030,7 +1222,9 @@ impl Drawing<'_> {
             | Kind::Transfer(_)
             | Kind::Tile
             | Kind::Morphology(..)
-            | Kind::Convolve(_) => {
+            | Kind::Convolve(_)
+            | Kind::Displacement(_)
+            | Kind::Lighting(_) => {
                 self.is_exact = false;
                 self.add(first)?;
             }
@@ -1367,6 +1561,24 @@ impl FilterImage {
                 let (columns, rows) = self.pixels_of(cell.map_or(step.area, |step| step.area));
                 self.tiled(first, &columns, &rows)
             }
+            Kind::Displacement(spec) => displace_pixels(
+                first,
+                second,
+                self.size.0 as usize,
+                self.size.1 as usize,
+                spec,
+                scale,
+                cancel,
+            )?,
+            Kind::Lighting(spec) => lighting_pixels(
+                first,
+                self.size.0 as usize,
+                self.size.1 as usize,
+                spec,
+                step.is_light,
+                scale,
+                cancel,
+            )?,
             Kind::Pass => first.clone(),
         })
     }
@@ -1542,6 +1754,336 @@ fn sample_raster(raster: &Raster, x: usize, y: usize) -> [f32; 4] {
             ]
         }
         _ => [0.0, 0.0, 0.0, alpha],
+    }
+}
+
+/// Evaluates `feDisplacementMap` per SVG 1.1 section 15.15.
+fn displace_pixels(
+    src: &[[f32; 4]],
+    map: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    spec: &DisplacementSpec,
+    page_to_pixels: Matrix,
+    cancel: &CancelToken,
+) -> Result<Vec<[f32; 4]>, Cancelled> {
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    let prim_to_pixels = spec.prim_to_page.concat(page_to_pixels);
+    let x_idx = spec.x_channel.index();
+    let y_idx = spec.y_channel.index();
+    let (w_i, h_i) = (width as isize, height as isize);
+    let mut out = vec![[0.0; 4]; src.len()];
+
+    for y in 0..height {
+        if y % 32 == 0 {
+            cancel.check()?;
+        }
+        let row_off = y * width;
+        for x in 0..width {
+            let disp_px = map.get(row_off + x).copied().unwrap_or_default();
+            let dx_prim = spec.scale * (disp_px[x_idx] - 0.5);
+            let dy_prim = spec.scale * (disp_px[y_idx] - 0.5);
+            let delta = prim_to_pixels.transform_vector(Point::new(dx_prim, dy_prim));
+            let sx = (x as f32 + delta.x).round() as isize;
+            let sy = (y as f32 + delta.y).round() as isize;
+            if (0..w_i).contains(&sx) && (0..h_i).contains(&sy) {
+                out[row_off + x] = src[(sy as usize) * width + (sx as usize)];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluates `feDiffuseLighting` and `feSpecularLighting` per SVG 1.1 sections 15.12 and 15.22.
+fn lighting_pixels(
+    src: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    spec: &LightingSpec,
+    is_light: bool,
+    page_to_pixels: Matrix,
+    cancel: &CancelToken,
+) -> Result<Vec<[f32; 4]>, Cancelled> {
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    let prim_to_pixels = spec.prim_to_page.concat(page_to_pixels);
+    let Some(pixels_to_prim) = prim_to_pixels.invert() else {
+        return Ok(vec![[0.0; 4]; src.len()]);
+    };
+    let light_rgb = if is_light {
+        spec.color_srgb.map(to_linear)
+    } else {
+        spec.color_srgb
+    };
+    let Some(light_source) = spec.light else {
+        let fallback = match spec.kind {
+            LightingKind::Diffuse { .. } => [0.0, 0.0, 0.0, 1.0],
+            LightingKind::Specular { .. } => [0.0; 4],
+        };
+        return Ok(vec![fallback; src.len()]);
+    };
+
+    // Pixel step in filter primitive units (used for finite-difference surface gradients and sampling).
+    let px_vec_x = pixels_to_prim.transform_vector(Point::new(1.0, 0.0));
+    let px_vec_y = pixels_to_prim.transform_vector(Point::new(0.0, 1.0));
+    let base_dx = px_vec_x.x.hypot(px_vec_x.y).max(1e-6);
+    let base_dy = px_vec_y.x.hypot(px_vec_y.y).max(1e-6);
+    let (step_x, step_y, dx, dy) = match spec.kernel_unit {
+        Some((ux, uy)) => {
+            let sx = (ux / base_dx).round().max(1.0) as isize;
+            let sy = (uy / base_dy).round().max(1.0) as isize;
+            (sx, sy, sx as f32 * base_dx, sy as f32 * base_dy)
+        }
+        None => (1_isize, 1_isize, base_dx, base_dy),
+    };
+
+    let (w_i, h_i) = (width as isize, height as isize);
+    let alpha_at = |x: isize, y: isize| -> f32 {
+        let cx = x.clamp(0, w_i - 1) as usize;
+        let cy = y.clamp(0, h_i - 1) as usize;
+        src[cy * width + cx][3]
+    };
+
+    let mut out = vec![[0.0; 4]; src.len()];
+    for y in 0..height {
+        if y % 16 == 0 {
+            cancel.check()?;
+        }
+        let yi = y as isize;
+        for x in 0..width {
+            let xi = x as isize;
+            let normal = surface_normal(
+                xi,
+                yi,
+                w_i,
+                h_i,
+                (step_x, step_y),
+                (dx, dy),
+                spec.surface_scale,
+                &alpha_at,
+            );
+            let prim_pt =
+                pixels_to_prim.transform_point(Point::new(x as f32 + 0.5, y as f32 + 0.5));
+            let surface_z = spec.surface_scale * alpha_at(xi, yi);
+            let (l_vec, spot_factor) = light_vector_and_intensity(light_source, prim_pt, surface_z);
+            let eff_light = [
+                light_rgb[0] * spot_factor,
+                light_rgb[1] * spot_factor,
+                light_rgb[2] * spot_factor,
+            ];
+
+            out[y * width + x] = match spec.kind {
+                LightingKind::Diffuse { kd } => {
+                    let n_dot_l = dot3(normal, l_vec).max(0.0);
+                    let factor = kd * n_dot_l;
+                    [
+                        (factor * eff_light[0]).clamp(0.0, 1.0),
+                        (factor * eff_light[1]).clamp(0.0, 1.0),
+                        (factor * eff_light[2]).clamp(0.0, 1.0),
+                        1.0,
+                    ]
+                }
+                LightingKind::Specular { ks, exponent } => {
+                    let h_vec = normalize3([l_vec[0], l_vec[1], l_vec[2] + 1.0]);
+                    let n_dot_h = dot3(normal, h_vec).max(0.0);
+                    let factor = if n_dot_h > 0.0 {
+                        ks * n_dot_h.powf(exponent)
+                    } else {
+                        0.0
+                    };
+                    let rs = (factor * eff_light[0]).clamp(0.0, 1.0);
+                    let gs = (factor * eff_light[1]).clamp(0.0, 1.0);
+                    let bs = (factor * eff_light[2]).clamp(0.0, 1.0);
+                    let a_s = rs.max(gs).max(bs);
+                    [rs, gs, bs, a_s]
+                }
+            };
+        }
+    }
+    Ok(out)
+}
+
+/// Computes the SVG 1.1 section 15.12 3x3 / boundary Sobel surface normal `N`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private pixel normal helper taking grid bounds, steps, spacing, scale, and alpha sampler"
+)]
+fn surface_normal(
+    x: isize,
+    y: isize,
+    w: isize,
+    h: isize,
+    (sx, sy): (isize, isize),
+    (dx, dy): (f32, f32),
+    surface_scale: f32,
+    alpha: &dyn Fn(isize, isize) -> f32,
+) -> [f32; 3] {
+    let has_left = x - sx >= 0;
+    let has_right = x + sx < w;
+    let has_top = y - sy >= 0;
+    let has_bottom = y + sy < h;
+
+    let gx = match (has_left, has_right, has_top, has_bottom) {
+        (false, false, _, _) => 0.0,
+        (false, true, false, true) => {
+            (2.0 * (alpha(x + sx, y) - alpha(x, y)) + (alpha(x + sx, y + sy) - alpha(x, y + sy)))
+                / (3.0 * dx)
+        }
+        (false, true, true, false) => {
+            ((alpha(x + sx, y - sy) - alpha(x, y - sy)) + 2.0 * (alpha(x + sx, y) - alpha(x, y)))
+                / (3.0 * dx)
+        }
+        (false, true, true, true) => {
+            ((alpha(x + sx, y - sy) - alpha(x, y - sy))
+                + 2.0 * (alpha(x + sx, y) - alpha(x, y))
+                + (alpha(x + sx, y + sy) - alpha(x, y + sy)))
+                / (4.0 * dx)
+        }
+        (true, false, false, true) => {
+            (2.0 * (alpha(x, y) - alpha(x - sx, y)) + (alpha(x, y + sy) - alpha(x - sx, y + sy)))
+                / (3.0 * dx)
+        }
+        (true, false, true, false) => {
+            ((alpha(x, y - sy) - alpha(x - sx, y - sy)) + 2.0 * (alpha(x, y) - alpha(x - sx, y)))
+                / (3.0 * dx)
+        }
+        (true, false, true, true) => {
+            ((alpha(x, y - sy) - alpha(x - sx, y - sy))
+                + 2.0 * (alpha(x, y) - alpha(x - sx, y))
+                + (alpha(x, y + sy) - alpha(x - sx, y + sy)))
+                / (4.0 * dx)
+        }
+        (true, true, false, true) => {
+            (2.0 * (alpha(x + sx, y) - alpha(x - sx, y))
+                + (alpha(x + sx, y + sy) - alpha(x - sx, y + sy)))
+                / (6.0 * dx)
+        }
+        (true, true, true, false) => {
+            ((alpha(x + sx, y - sy) - alpha(x - sx, y - sy))
+                + 2.0 * (alpha(x + sx, y) - alpha(x - sx, y)))
+                / (6.0 * dx)
+        }
+        (true, true, false, false) => (alpha(x + sx, y) - alpha(x - sx, y)) / (2.0 * dx),
+        (true, true, true, true) => {
+            ((alpha(x + sx, y - sy) + 2.0 * alpha(x + sx, y) + alpha(x + sx, y + sy))
+                - (alpha(x - sx, y - sy) + 2.0 * alpha(x - sx, y) + alpha(x - sx, y + sy)))
+                / (8.0 * dx)
+        }
+        (false, true, false, false) => (alpha(x + sx, y) - alpha(x, y)) / dx,
+        (true, false, false, false) => (alpha(x, y) - alpha(x - sx, y)) / dx,
+    };
+
+    let gy = match (has_top, has_bottom, has_left, has_right) {
+        (false, false, _, _) => 0.0,
+        (false, true, false, true) => {
+            (2.0 * (alpha(x, y + sy) - alpha(x, y)) + (alpha(x + sx, y + sy) - alpha(x + sx, y)))
+                / (3.0 * dy)
+        }
+        (false, true, true, false) => {
+            ((alpha(x - sx, y + sy) - alpha(x - sx, y)) + 2.0 * (alpha(x, y + sy) - alpha(x, y)))
+                / (3.0 * dy)
+        }
+        (false, true, true, true) => {
+            ((alpha(x - sx, y + sy) - alpha(x - sx, y))
+                + 2.0 * (alpha(x, y + sy) - alpha(x, y))
+                + (alpha(x + sx, y + sy) - alpha(x + sx, y)))
+                / (4.0 * dy)
+        }
+        (true, false, false, true) => {
+            (2.0 * (alpha(x, y) - alpha(x, y - sy)) + (alpha(x + sx, y) - alpha(x + sx, y - sy)))
+                / (3.0 * dy)
+        }
+        (true, false, true, false) => {
+            ((alpha(x - sx, y) - alpha(x - sx, y - sy)) + 2.0 * (alpha(x, y) - alpha(x, y - sy)))
+                / (3.0 * dy)
+        }
+        (true, false, true, true) => {
+            ((alpha(x - sx, y) - alpha(x - sx, y - sy))
+                + 2.0 * (alpha(x, y) - alpha(x, y - sy))
+                + (alpha(x + sx, y) - alpha(x + sx, y - sy)))
+                / (4.0 * dy)
+        }
+        (true, true, false, true) => {
+            (2.0 * (alpha(x, y + sy) - alpha(x, y - sy))
+                + (alpha(x + sx, y + sy) - alpha(x + sx, y - sy)))
+                / (6.0 * dy)
+        }
+        (true, true, true, false) => {
+            ((alpha(x - sx, y + sy) - alpha(x - sx, y - sy))
+                + 2.0 * (alpha(x, y + sy) - alpha(x, y - sy)))
+                / (6.0 * dy)
+        }
+        (true, true, false, false) => (alpha(x, y + sy) - alpha(x, y - sy)) / (2.0 * dy),
+        (true, true, true, true) => {
+            ((alpha(x - sx, y + sy) + 2.0 * alpha(x, y + sy) + alpha(x + sx, y + sy))
+                - (alpha(x - sx, y - sy) + 2.0 * alpha(x, y - sy) + alpha(x + sx, y - sy)))
+                / (8.0 * dy)
+        }
+        (false, true, false, false) => (alpha(x, y + sy) - alpha(x, y)) / dy,
+        (true, false, false, false) => (alpha(x, y) - alpha(x, y - sy)) / dy,
+    };
+
+    normalize3([-surface_scale * gx, -surface_scale * gy, 1.0])
+}
+
+fn light_vector_and_intensity(
+    source: LightSource,
+    prim_pt: Point,
+    surface_z: f32,
+) -> ([f32; 3], f32) {
+    match source {
+        LightSource::Distant {
+            azimuth_deg,
+            elevation_deg,
+        } => {
+            let (sin_az, cos_az) = azimuth_deg.to_radians().sin_cos();
+            let (sin_el, cos_el) = elevation_deg.to_radians().sin_cos();
+            ([cos_az * cos_el, sin_az * cos_el, sin_el], 1.0)
+        }
+        LightSource::Point { x, y, z } => (
+            normalize3([x - prim_pt.x, y - prim_pt.y, z - surface_z]),
+            1.0,
+        ),
+        LightSource::Spot {
+            x,
+            y,
+            z,
+            points_at_x,
+            points_at_y,
+            points_at_z,
+            specular_exponent,
+            limiting_cone_angle,
+        } => {
+            let l_vec = normalize3([x - prim_pt.x, y - prim_pt.y, z - surface_z]);
+            let s_vec = normalize3([points_at_x - x, points_at_y - y, points_at_z - z]);
+            let neg_l_dot_s = -dot3(l_vec, s_vec);
+            if neg_l_dot_s <= 0.0 {
+                return (l_vec, 0.0);
+            }
+            if let Some(cone) = limiting_cone_angle {
+                let cos_limit = cone.abs().to_radians().cos();
+                if neg_l_dot_s < cos_limit {
+                    return (l_vec, 0.0);
+                }
+            }
+            (l_vec, neg_l_dot_s.powf(specular_exponent.max(0.0)))
+        }
+    }
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-12 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
     }
 }
 
@@ -2349,5 +2891,78 @@ mod tests {
         assert_eq!(transposed(&turned, 2), pixels);
         let thick = spread_rows(&pixels, 3, 1.0, true);
         assert_eq!(thick, [2.0, 3.0, 3.0, 5.0, 6.0, 6.0].map(pixel));
+    }
+
+    #[test]
+    fn displacement_and_diffuse_specular_lighting_compute_expected_pixels() {
+        let cancel = CancelToken::new();
+        // 3x1 source: [red, green, blue], displacement map R=1.0 shifts +1 pixel (`scale = 2`).
+        let src = vec![
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let map = vec![[1.0, 0.5, 0.5, 0.5]; 3];
+        let disp = DisplacementSpec {
+            scale: 2.0,
+            x_channel: ChannelSelector::R,
+            y_channel: ChannelSelector::G,
+            prim_to_page: Matrix::IDENTITY,
+            reach: 1.0,
+        };
+        let displaced =
+            displace_pixels(&src, &map, 3, 1, &disp, Matrix::IDENTITY, &cancel).expect("displace");
+        assert_eq!(displaced[0], [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(displaced[1], [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(displaced[2], [0.0; 4]);
+
+        // Flat alpha=1.0 surface (`N = (0, 0, 1)`) lit straight from overhead (`elevation = 90`).
+        let flat = vec![[0.0, 0.0, 0.0, 1.0]; 9];
+        let diff_spec = LightingSpec {
+            kind: LightingKind::Diffuse { kd: 0.8 },
+            surface_scale: 1.0,
+            color_srgb: [1.0, 0.5, 0.25],
+            light: Some(LightSource::Distant {
+                azimuth_deg: 0.0,
+                elevation_deg: 90.0,
+            }),
+            prim_to_page: Matrix::IDENTITY,
+            kernel_unit: None,
+        };
+        let diff_out = lighting_pixels(&flat, 3, 3, &diff_spec, false, Matrix::IDENTITY, &cancel)
+            .expect("diffuse");
+        assert!((diff_out[4][0] - 0.8).abs() < 1e-5);
+        assert!((diff_out[4][1] - 0.4).abs() < 1e-5);
+        assert!((diff_out[4][2] - 0.2).abs() < 1e-5);
+        assert!((diff_out[4][3] - 1.0).abs() < 1e-5);
+
+        // Specular lighting with spot light directly overhead `(1.5, 1.5, 10) -> (1.5, 1.5, 0)`.
+        let spec_spec = LightingSpec {
+            kind: LightingKind::Specular {
+                ks: 0.6,
+                exponent: 8.0,
+            },
+            surface_scale: 1.0,
+            color_srgb: [0.5, 1.0, 0.25],
+            light: Some(LightSource::Spot {
+                x: 1.5,
+                y: 1.5,
+                z: 10.0,
+                points_at_x: 1.5,
+                points_at_y: 1.5,
+                points_at_z: 0.0,
+                specular_exponent: 2.0,
+                limiting_cone_angle: Some(30.0),
+            }),
+            prim_to_page: Matrix::IDENTITY,
+            kernel_unit: None,
+        };
+        let spec_out = lighting_pixels(&flat, 3, 3, &spec_spec, false, Matrix::IDENTITY, &cancel)
+            .expect("specular");
+        // Center pixel `(1.5, 1.5)` is directly on the spot axis: `N = L = H = (0,0,1)`, `A_s = max(R_s, G_s, B_s) = 0.6`.
+        assert!((spec_out[4][0] - 0.3).abs() < 1e-4);
+        assert!((spec_out[4][1] - 0.6).abs() < 1e-4);
+        assert!((spec_out[4][2] - 0.15).abs() < 1e-4);
+        assert!((spec_out[4][3] - 0.6).abs() < 1e-4);
     }
 }

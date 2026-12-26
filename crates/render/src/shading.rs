@@ -18,6 +18,10 @@ use crate::sample::{Sample, Samples};
 const MIN_TABLE: f64 = 256.0;
 /// Most entries of a color table; more than any screen or page can show.
 const MAX_TABLE: f64 = 4096.0;
+/// Subpixel samples per axis (`4 x 4 = 16` samples) for smoothing non-extended radial boundaries.
+const SUBPIXELS: usize = 4;
+/// Full pixel coverage count on the `4 x 4` subpixel grid.
+const FULL_COVERAGE: u8 = (SUBPIXELS * SUBPIXELS) as u8;
 /// Order in which the pixels of an 8 by 8 square are rounded up, from 0 to 63.
 const BAYER: [[u8; 8]; 8] = [
     [0, 32, 8, 40, 2, 34, 10, 42],
@@ -189,6 +193,7 @@ enum Kind<'a> {
         geometry: Geometry,
         extends: Extends,
         table: ColorTable,
+        pixel_length: f64,
     },
     Function {
         color: &'a dyn ColorFunction,
@@ -251,13 +256,15 @@ impl<'a> ShadingRows<'a> {
                     start,
                     across: Vec2::from(*end) - start,
                 };
+                let pixel_length = geometry.length(matrix);
                 Kind::Gradient {
                     geometry,
                     extends: Extends {
                         start: *extend_start,
                         end: *extend_end,
                     },
-                    table: pipe.table(&**color, *domain, geometry.length(matrix)),
+                    table: pipe.table(&**color, *domain, pixel_length),
+                    pixel_length,
                 }
             }
             (
@@ -279,13 +286,15 @@ impl<'a> ShadingRows<'a> {
                     end: Vec2::from(*end),
                     end_radius: f64::from(*end_radius),
                 });
+                let pixel_length = geometry.length(matrix);
                 Kind::Gradient {
                     geometry,
                     extends: Extends {
                         start: *extend_start,
                         end: *extend_end,
                     },
-                    table: pipe.table(&**color, *domain, geometry.length(matrix)),
+                    table: pipe.table(&**color, *domain, pixel_length),
+                    pixel_length,
                 }
             }
             (
@@ -320,29 +329,43 @@ impl<'a> ShadingRows<'a> {
         }))
     }
 
-    /// Writes the colors of a row, and whether each pixel has one.
-    fn colors(&self, y: i32, x0: i32, x1: i32, out: &mut Vec<u16>, present: &mut Vec<bool>) {
+    /// Writes the colors of a row, and each pixel's subpixel coverage from `0` to [`FULL_COVERAGE`].
+    fn colors(&self, y: i32, x0: i32, x1: i32, out: &mut Vec<u16>, coverage: &mut Vec<u8>) {
         let colorants = self.pipe.colorants;
         let count = x1.abs_diff(x0) as usize;
         let centers = (x0..x1).map(|x| Vec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5));
-        present.clear();
+        coverage.clear();
         out.clear();
         match &self.kind {
             Kind::Nothing => {
-                present.resize(count, false);
+                coverage.resize(count, 0);
                 out.resize(count * colorants, 0);
             }
             Kind::Gradient {
                 geometry,
                 extends,
                 table,
+                pixel_length,
             } => {
                 out.resize(count * colorants, 0);
-                for (center, color) in centers.zip(out.chunks_exact_mut(colorants)) {
-                    let position = geometry.position(self.inverse.apply(center), *extends);
-                    present.push(position.is_some());
-                    if let Some(position) = position {
-                        table.color(position, color);
+                let smooth_radial =
+                    matches!(geometry, Geometry::Radial(_)) && (!extends.start || !extends.end);
+                if smooth_radial && count > 0 {
+                    self.radial_smoothed_row(
+                        y,
+                        x0,
+                        x1,
+                        (geometry, *extends, table, *pixel_length),
+                        out,
+                        coverage,
+                    );
+                } else {
+                    for (center, color) in centers.zip(out.chunks_exact_mut(colorants)) {
+                        let position = geometry.position(self.inverse.apply(center), *extends);
+                        coverage.push(if position.is_some() { FULL_COVERAGE } else { 0 });
+                        if let Some(position) = position {
+                            table.color(position, color);
+                        }
                     }
                 }
             }
@@ -360,7 +383,8 @@ impl<'a> ShadingRows<'a> {
                     let is_inside =
                         x >= domain.x0 && x <= domain.x1 && y >= domain.y0 && y <= domain.y1;
                     // Without a background, the edge is cut smoothly by the caller.
-                    present.push(is_inside || self.background.is_none());
+                    let covered = is_inside || self.background.is_none();
+                    coverage.push(if covered { FULL_COVERAGE } else { 0 });
                     let input = [
                         x.max(domain.x0).min(domain.x1),
                         y.max(domain.y0).min(domain.y1),
@@ -372,7 +396,107 @@ impl<'a> ShadingRows<'a> {
                 }
                 *out = self.pipe.convert(&encoded);
             }
-            Kind::Mesh(mesh) => mesh.colors(y, x0, x1, &self.pipe, out, present),
+            Kind::Mesh(mesh) => {
+                let mut present = Vec::with_capacity(count);
+                mesh.colors(y, x0, x1, &self.pipe, out, &mut present);
+                coverage.extend(
+                    present
+                        .into_iter()
+                        .map(|is_present| if is_present { FULL_COVERAGE } else { 0 }),
+                );
+            }
+        }
+    }
+
+    fn radial_smoothed_row(
+        &self,
+        y: i32,
+        x0: i32,
+        x1: i32,
+        (geometry, extends, table, pixel_length): (&Geometry, Extends, &ColorTable, f64),
+        out: &mut [u16],
+        coverage: &mut Vec<u8>,
+    ) {
+        let colorants = self.pipe.colorants;
+        let y_top = f64::from(y);
+        let y_bot = y_top + 1.0;
+        let hits_at = |px: f64, py: f64| {
+            geometry
+                .position(self.inverse.apply(Vec2::new(px, py)), extends)
+                .is_some()
+        };
+
+        let mut left_top = hits_at(f64::from(x0), y_top);
+        let mut left_bot = hits_at(f64::from(x0), y_bot);
+        let mut sample_buf = vec![0_u16; colorants];
+        let mut sum_buf = vec![0_u32; colorants];
+        let small_feature = pixel_length <= 4.0;
+
+        for (x, color) in (x0..x1).zip(out.chunks_exact_mut(colorants)) {
+            let x_left = f64::from(x);
+            let x_right = x_left + 1.0;
+            let right_top = hits_at(x_right, y_top);
+            let right_bot = hits_at(x_right, y_bot);
+            let center_pos = geometry.position(
+                self.inverse.apply(Vec2::new(x_left + 0.5, y_top + 0.5)),
+                extends,
+            );
+            let center_hit = center_pos.is_some();
+
+            let all_inside = left_top && left_bot && right_top && right_bot && center_hit;
+            let all_outside = !left_top && !left_bot && !right_top && !right_bot && !center_hit;
+            left_top = right_top;
+            left_bot = right_bot;
+
+            if !small_feature && all_inside {
+                if let Some(pos) = center_pos {
+                    table.color(pos, color);
+                }
+                coverage.push(FULL_COVERAGE);
+                continue;
+            }
+            if !small_feature && all_outside {
+                coverage.push(0);
+                continue;
+            }
+
+            sum_buf.fill(0);
+            let mut hits = 0_u32;
+            let inv_sub = 1.0 / SUBPIXELS as f64;
+            for sy in 0..SUBPIXELS {
+                let py = y_top + (sy as f64 + 0.5) * inv_sub;
+                for sx in 0..SUBPIXELS {
+                    let px = x_left + (sx as f64 + 0.5) * inv_sub;
+                    if let Some(pos) =
+                        geometry.position(self.inverse.apply(Vec2::new(px, py)), extends)
+                    {
+                        table.color(pos, &mut sample_buf);
+                        for (acc, &s) in sum_buf.iter_mut().zip(&sample_buf) {
+                            *acc += u32::from(s);
+                        }
+                        hits += 1;
+                    }
+                }
+            }
+
+            if hits == 0 {
+                coverage.push(0);
+            } else if hits < u32::from(FULL_COVERAGE)
+                && let Some(bg) = &self.background
+            {
+                let misses = u32::from(FULL_COVERAGE) - hits;
+                let total = u32::from(FULL_COVERAGE);
+                for ((dst, &acc), &bg_c) in color.iter_mut().zip(&sum_buf).zip(bg) {
+                    *dst = ((acc + u32::from(bg_c) * misses + total / 2) / total) as u16;
+                }
+                coverage.push(FULL_COVERAGE);
+            } else {
+                let round = hits / 2;
+                for (dst, &acc) in color.iter_mut().zip(&sum_buf) {
+                    *dst = ((acc + round) / hits) as u16;
+                }
+                coverage.push(hits as u8);
+            }
         }
     }
 
@@ -380,41 +504,45 @@ impl<'a> ShadingRows<'a> {
         &self,
         (y, x0): (i32, i32),
         colors: &[u16],
-        present: &[bool],
+        coverage: &[u8],
         out: &mut [S],
     ) {
         let colorants = self.pipe.colorants;
-        let alpha = S::from_unit(self.alpha);
+        let full_alpha = S::from_unit(self.alpha);
         let is_dithered = self.dithering == Dithering::On && S::SCALE < 256.0;
         let row = BAYER[y.rem_euclid(8) as usize];
         let pixels = out.chunks_exact_mut(colorants + 1);
-        for (((x, pixel), color), is_present) in (x0..)
+        for (((x, pixel), color), &cov) in (x0..)
             .zip(pixels)
             .zip(colors.chunks_exact(colorants))
-            .zip(present)
+            .zip(coverage)
         {
-            let color = match (is_present, &self.background) {
-                (true, _) => color,
-                (false, Some(background)) => background.as_slice(),
-                (false, None) => continue,
+            let (color, unit_alpha, pixel_alpha) = match (cov, &self.background) {
+                (FULL_COVERAGE, _) => (color, self.alpha, full_alpha),
+                (0, Some(background)) => (background.as_slice(), self.alpha, full_alpha),
+                (0, None) => continue,
+                (partial, _) => {
+                    let ua = self.alpha * (f32::from(partial) / f32::from(FULL_COVERAGE));
+                    (color, ua, S::from_unit(ua))
+                }
             };
             let step = (f32::from(row[x.rem_euclid(8) as usize]) + 0.5) / 64.0 - 0.5;
             for (sample, value) in pixel.iter_mut().zip(color) {
                 *sample = if is_dithered {
-                    let value = value.to_unit() * self.alpha + step / S::SCALE;
+                    let value = value.to_unit() * unit_alpha + step / S::SCALE;
                     let value = S::from_unit(value);
                     // Colors may not exceed alpha.
-                    if value.to_u16() > alpha.to_u16() {
-                        alpha
+                    if value.to_u16() > pixel_alpha.to_u16() {
+                        pixel_alpha
                     } else {
                         value
                     }
                 } else {
-                    S::from_u16(*value).mul(alpha)
+                    S::from_u16(*value).mul(pixel_alpha)
                 };
             }
             if let Some(last) = pixel.last_mut() {
-                *last = alpha;
+                *last = pixel_alpha;
             }
         }
     }
@@ -422,11 +550,20 @@ impl<'a> ShadingRows<'a> {
 
 impl RowSource for ShadingRows<'_> {
     fn fill(&mut self, y: i32, x0: i32, x1: i32, out: &mut RowBuffer) {
-        let (mut colors, mut present) = (Vec::new(), Vec::new());
-        self.colors(y, x0, x1, &mut colors, &mut present);
+        let (mut colors, mut coverage) = (Vec::new(), Vec::new());
+        self.colors(y, x0, x1, &mut colors, &mut coverage);
+        if coverage.iter().any(|&c| c > 0 && c < FULL_COVERAGE) {
+            out.shape.clear();
+            let full = u32::from(FULL_COVERAGE);
+            out.shape.extend(
+                coverage
+                    .iter()
+                    .map(|&c| ((u32::from(c) * u32::from(u16::MAX) + full / 2) / full) as u16),
+            );
+        }
         match &mut out.samples {
-            Samples::Eight(samples) => self.write((y, x0), &colors, &present, samples),
-            Samples::Sixteen(samples) => self.write((y, x0), &colors, &present, samples),
+            Samples::Eight(samples) => self.write((y, x0), &colors, &coverage, samples),
+            Samples::Sixteen(samples) => self.write((y, x0), &colors, &coverage, samples),
         }
     }
 }
@@ -562,5 +699,39 @@ mod tests {
         let mut order: Vec<u8> = BAYER.concat();
         order.sort_unstable();
         assert!(order.into_iter().eq(0..64));
+    }
+
+    #[test]
+    fn non_extended_radial_outer_boundary_has_smooth_4x_subpixel_coverage() {
+        // Circle centered at (0.0, 0.5) with radius 5.375 crosses pixel x = 5 (`[5.0, 6.0]`) at
+        // x = 5.375, covering subpixel columns 5.125 and 5.375 (2 of 4 columns = 8 of 16 samples).
+        let radial = shading(ShadingKind::Radial {
+            start: Point::new(0.0, 0.5),
+            start_radius: 0.0,
+            end: Point::new(0.0, 0.5),
+            end_radius: 5.375,
+            domain: [0.0, 1.0],
+            extend_start: false,
+            extend_end: false,
+            color: Arc::new(Ramp),
+        });
+        let pixels = row(&radial, Matrix::IDENTITY);
+        assert_eq!(pixels[4].1, 255, "interior pixel x=4 is fully opaque");
+        assert!(
+            (110..=145).contains(&pixels[5].1),
+            "boundary pixel x=5 should have ~50% subpixel coverage, got {:?}",
+            pixels[5]
+        );
+        assert_eq!(pixels[6], (0, 0), "exterior pixel x=6 is transparent");
+
+        let mut with_bg = radial;
+        with_bg.background = Some(Arc::new([0.0]));
+        let bg_pixels = row(&with_bg, Matrix::IDENTITY);
+        assert_eq!(bg_pixels[5].1, 255);
+        assert!(
+            (110..=145).contains(&bg_pixels[5].0),
+            "boundary pixel blends smoothly against background: {:?}",
+            bg_pixels[5]
+        );
     }
 }

@@ -202,12 +202,15 @@ pub(crate) fn gf256_decode(field: &Gf2m, codewords: &mut [u8], ec_len: usize) ->
     Ok(fixed)
 }
 
-/// Computes the `PDF417` Reed-Solomon generator polynomial over `GF(929)`:
-/// `G(x) = prod_{i=1..=ec_len} (x - 3^i)` (highest-degree first, `G[0] = 1`).
-pub(crate) fn gf929_generator(field: &Gf929, ec_len: usize) -> Vec<u16> {
+/// Computes the `GF(929)` Reed-Solomon generator polynomial with first consecutive root `fcr`:
+/// `G(x) = prod_{i=0..ec_len} (x - 3^(fcr + i))` (highest-degree first, `G[0] = 1`).
+///
+/// ISO/IEC 15438 (`PDF417`) uses `fcr = 1`; ISO/IEC 24728 (`MicroPDF417`) uses `fcr = 465`
+/// (`3^465 == -3 mod 929`, i.e., `prod_{i=1..=ec_len} (x + 3^i)`).
+pub(crate) fn gf929_generator_fcr(field: &Gf929, ec_len: usize, fcr: usize) -> Vec<u16> {
     let mut poly = vec![1_u16];
-    for i in 1..=ec_len {
-        let root = field.exp(i);
+    for i in 0..ec_len {
+        let root = field.exp(fcr + i);
         let mut next = vec![0_u16; poly.len() + 1];
         for (idx, &coeff) in poly.iter().enumerate() {
             next[idx] = Gf929::add(next[idx], coeff);
@@ -219,13 +222,18 @@ pub(crate) fn gf929_generator(field: &Gf929, ec_len: usize) -> Vec<u16> {
     poly
 }
 
-/// Encodes `data` over `GF(929)` per ISO/IEC 15438, returning the negated remainder codewords
-/// so that `R(3^i) = 0 (mod 929)` for `i = 1..=ec_len`.
-pub(crate) fn gf929_encode(field: &Gf929, data: &[u16], ec_len: usize) -> Vec<u16> {
+/// Computes the `PDF417` Reed-Solomon generator polynomial over `GF(929)` (`fcr = 1`).
+pub(crate) fn gf929_generator(field: &Gf929, ec_len: usize) -> Vec<u16> {
+    gf929_generator_fcr(field, ec_len, 1)
+}
+
+/// Encodes `data` over `GF(929)` with first consecutive root `fcr`, returning the negated
+/// remainder codewords so that `R(3^(fcr + i)) = 0 (mod 929)` for `i = 0..ec_len`.
+pub(crate) fn gf929_encode_fcr(field: &Gf929, data: &[u16], ec_len: usize, fcr: usize) -> Vec<u16> {
     if ec_len == 0 {
         return Vec::new();
     }
-    let generator = gf929_generator(field, ec_len);
+    let generator = gf929_generator_fcr(field, ec_len, fcr);
     let mut rem = vec![0_u16; ec_len];
     for &symbol in data {
         let factor = Gf929::add(symbol % Gf929::MOD, rem[0]);
@@ -239,11 +247,18 @@ pub(crate) fn gf929_encode(field: &Gf929, data: &[u16], ec_len: usize) -> Vec<u1
     rem.into_iter().map(Gf929::neg).collect()
 }
 
-/// Decodes and corrects `codewords` (`data || ec`) in place over `GF(929)` (`fcr = 1`, `alpha = 3`).
-pub(crate) fn gf929_decode(
+/// Encodes `data` over `GF(929)` per ISO/IEC 15438 (`fcr = 1`), returning the negated remainder
+/// codewords so that `R(3^i) = 0 (mod 929)` for `i = 1..=ec_len`.
+pub(crate) fn gf929_encode(field: &Gf929, data: &[u16], ec_len: usize) -> Vec<u16> {
+    gf929_encode_fcr(field, data, ec_len, 1)
+}
+
+/// Decodes and corrects `codewords` (`data || ec`) in place over `GF(929)` with arbitrary `fcr`.
+pub(crate) fn gf929_decode_fcr(
     field: &Gf929,
     codewords: &mut [u16],
     ec_len: usize,
+    fcr: usize,
 ) -> Result<usize, ()> {
     let n = codewords.len();
     if ec_len == 0 || n <= ec_len || n > Gf929::ORDER {
@@ -253,11 +268,11 @@ pub(crate) fn gf929_decode(
         *cw %= Gf929::MOD;
     }
 
-    // 1. Syndromes S_j = R(3^(j + 1)) mod 929.
+    // 1. Syndromes S_j = R(3^(fcr + j)) mod 929.
     let mut syndromes = vec![0_u16; ec_len];
     let mut has_error = false;
     for (j, syn) in syndromes.iter_mut().enumerate() {
-        let x = field.exp(j + 1);
+        let x = field.exp(fcr + j);
         let mut acc = 0_u16;
         for &c in codewords.iter() {
             acc = Gf929::add(Gf929::mul(acc, x), c);
@@ -341,7 +356,9 @@ pub(crate) fn gf929_decode(
         }
     }
 
-    // 5. Forney over GF(929) with fcr = 1: e_k = -Omega(X_k^-1) / Lambda'(X_k^-1).
+    // 5. Forney over GF(929) for arbitrary fcr:
+    //    e_k = -X_k^(1 - fcr) * Omega(X_k^-1) / Lambda'(X_k^-1).
+    let fcr_shift = (Gf929::ORDER + 1 - (fcr % Gf929::ORDER)) % Gf929::ORDER;
     for &(p, x_inv) in &locations {
         let mut num = 0_u16;
         let mut x_pow = 1_u16;
@@ -359,14 +376,16 @@ pub(crate) fn gf929_decode(
         if denom == 0 {
             return Err(());
         }
-        let mag = Gf929::neg(field.div(num, denom).ok_or(())?);
+        let scale = field.exp((p * fcr_shift) % Gf929::ORDER);
+        let ratio = field.div(num, denom).ok_or(())?;
+        let mag = Gf929::neg(Gf929::mul(scale, ratio));
         let idx = n - 1 - p;
         codewords[idx] = Gf929::sub(codewords[idx], mag);
     }
 
     // 6. Re-verify zero syndromes.
     for j in 0..ec_len {
-        let x = field.exp(j + 1);
+        let x = field.exp(fcr + j);
         let mut acc = 0_u16;
         for &cw in codewords.iter() {
             acc = Gf929::add(Gf929::mul(acc, x), cw);
@@ -376,6 +395,15 @@ pub(crate) fn gf929_decode(
         }
     }
     Ok(num_errors)
+}
+
+/// Decodes and corrects `codewords` (`data || ec`) in place over `GF(929)` (`fcr = 1`, `alpha = 3`).
+pub(crate) fn gf929_decode(
+    field: &Gf929,
+    codewords: &mut [u16],
+    ec_len: usize,
+) -> Result<usize, ()> {
+    gf929_decode_fcr(field, codewords, ec_len, 1)
 }
 
 #[cfg(test)]

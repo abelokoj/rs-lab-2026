@@ -425,9 +425,11 @@ impl BarcodeSymbol {
     ) {
         let (sym_x0, sym_y0) = (origin.x, origin.y);
         let (sx, sy) = scale;
+        let row_pitch = sy * 0.88;
+        let y_base = sym_y0 + (rows as f32) * 0.5 * (sy - row_pitch);
         // Pointy-top hexagons for MaxiCode (33 rows x 30 cols; odd rows shifted +0.5 col).
         let rx = sx * 0.48;
-        let ry = sy * 0.56;
+        let ry = row_pitch * 0.56;
         for r in 0..rows.min(self.height) {
             let row_cols = if r % 2 == 1 {
                 cols.saturating_sub(1)
@@ -440,7 +442,7 @@ impl BarcodeSymbol {
                     continue;
                 }
                 let cx = sym_x0 + (c as f32 + 0.5 + shift) * sx;
-                let cy = sym_y0 + (r as f32 + 0.5) * sy;
+                let cy = y_base + (r as f32 + 0.5) * row_pitch;
                 path.move_to(Point::new(cx, cy - ry))
                     .line_to(Point::new(cx + rx, cy - ry * 0.5))
                     .line_to(Point::new(cx + rx, cy + ry * 0.5))
@@ -451,10 +453,13 @@ impl BarcodeSymbol {
             }
         }
         // Central 3-ring MaxiCode concentric bullseye (even-odd filled rings).
-        let cx = sym_x0 + (cols as f32) * 0.5 * sx;
+        let cx = sym_x0 + 14.25 * sx;
         let cy = sym_y0 + (rows as f32) * 0.5 * sy;
-        // Outer, middle, inner ring pairs (radius in module units).
-        for &(r_outer, r_inner) in &[(4.5_f32, 3.7_f32), (2.9_f32, 2.1_f32), (1.3_f32, 0.55_f32)] {
+        for &(r_outer, r_inner) in &[
+            (4.28_f32, 3.56_f32),
+            (2.85_f32, 2.13_f32),
+            (1.42_f32, 0.70_f32),
+        ] {
             append_circle(path, cx, cy, r_outer * sx, r_outer * sy);
             append_circle(path, cx, cy, r_inner * sx, r_inner * sy);
         }
@@ -523,8 +528,10 @@ impl BarcodeSymbol {
             }
             SymbolGeometry::Hexagonal { rows, cols } => {
                 let s = scale as f32;
+                let row_pitch = s * 0.88;
+                let y_base = oy as f32 + (rows as f32) * 0.5 * (s - row_pitch);
                 let rx = s * 0.48;
-                let ry = s * 0.56;
+                let ry = row_pitch * 0.56;
                 for r in 0..rows.min(self.height) {
                     let row_cols = if r % 2 == 1 {
                         cols.saturating_sub(1)
@@ -537,14 +544,14 @@ impl BarcodeSymbol {
                             continue;
                         }
                         let cx = ox as f32 + (c as f32 + 0.5 + shift) * s;
-                        let cy = oy as f32 + (r as f32 + 0.5) * s;
+                        let cy = y_base + (r as f32 + 0.5) * row_pitch;
                         canvas.fill_hex(cx, cy, rx, ry, fg_rgb);
                     }
                 }
-                // Bullseye concentric rings.
-                let cx = ox as f32 + (cols as f32) * 0.5 * s;
+                // Bullseye concentric rings centered at ISO/IEC 16023 finder origin.
+                let cx = ox as f32 + 14.25 * s;
                 let cy = oy as f32 + (rows as f32) * 0.5 * s;
-                let max_r = (4.6 * s).ceil() as i32;
+                let max_r = (4.35 * s).ceil() as i32;
                 let y0 = ((cy as i32) - max_r).max(0) as u32;
                 let y1 = ((cy as i32) + max_r).min(ph as i32 - 1).max(0) as u32;
                 let x0 = ((cx as i32) - max_r).max(0) as u32;
@@ -555,10 +562,10 @@ impl BarcodeSymbol {
                         let dx = (px as f32 + 0.5 - cx) / s;
                         let dy = (py as f32 + 0.5 - cy) / s;
                         let dist = dx.hypot(dy);
-                        if dist <= 4.5 {
-                            let dark = (3.7..=4.5).contains(&dist)
-                                || (2.1..=2.9).contains(&dist)
-                                || (0.55..=1.3).contains(&dist);
+                        if dist <= 4.28 {
+                            let dark = (3.56..=4.28).contains(&dist)
+                                || (2.13..=2.85).contains(&dist)
+                                || (0.70..=1.42).contains(&dist);
                             canvas.set_pixel(px, py, if dark { fg_rgb } else { bg_rgb });
                         }
                     }

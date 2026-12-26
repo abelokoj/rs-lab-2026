@@ -1,6 +1,7 @@
 //! `rupdf run`: `MuPDF`-compatible `JavaScript` scripting runtime (`mutool run`).
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use rupdf_core::Limits;
@@ -9,10 +10,11 @@ use serde_json::json;
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult, EXIT_OK};
 use crate::output_fmt::RunIo;
-use crate::script::{FileAccess, ScriptConfig, run_script_capturing_stdout};
+use crate::script::{FileAccess, ScriptConfig, run_interactive_repl, run_script_capturing_stdout};
 
-const RUN_SHORT: &str = "e:";
+const RUN_SHORT: &str = "ie:";
 const RUN_LONG: &[LongFlag] = &[
+    LongFlag::switch("interactive"),
     LongFlag::value("eval"),
     LongFlag::switch("sandbox"),
     LongFlag::value("allow-dir"),
@@ -39,6 +41,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         return Ok(EXIT_OK);
     }
 
+    let interactive = parsed.has('i') || parsed.has_long("interactive");
     let snippets: Vec<&str> = parsed
         .values('e')
         .iter()
@@ -49,6 +52,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     let (script_path, script_args): (Option<&str>, Vec<String>) = if snippets.is_empty() {
         match parsed.positionals().split_first() {
             Some((first, rest)) => (Some(first.as_str()), rest.to_vec()),
+            None if interactive => (None, Vec::new()),
             None => {
                 write_help(io)?;
                 return Ok(EXIT_OK);
@@ -67,22 +71,23 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         }
     };
 
-    let (source_name, source_code) = if !snippets.is_empty() {
+    let initial_source: Option<(String, String)> = if !snippets.is_empty() {
         let mut combined = snippets.join("\n");
         if let Some(path) = script_path {
             let file_code = fs::read_to_string(path)
                 .map_err(|err| CliError::runtime(format!("cannot read script {path:?}: {err}")))?;
             combined.push('\n');
             combined.push_str(&file_code);
-            (path.to_owned(), combined)
+            Some((path.to_owned(), combined))
         } else {
-            ("<eval>".to_owned(), combined)
+            Some(("<eval>".to_owned(), combined))
         }
-    } else {
-        let path = script_path.unwrap_or("");
+    } else if let Some(path) = script_path {
         let code = fs::read_to_string(path)
             .map_err(|err| CliError::runtime(format!("cannot read script {path:?}: {err}")))?;
-        (path.to_owned(), code)
+        Some((path.to_owned(), code))
+    } else {
+        None
     };
 
     let file_access = if parsed.has_long("sandbox") {
@@ -139,6 +144,15 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             .map(PathBuf::from),
     };
 
+    if interactive {
+        let init_ref = initial_source
+            .as_ref()
+            .map(|(name, code)| (name.as_str(), code.as_str()));
+        let stdin = io::stdin();
+        return run_interactive_repl(init_ref, config, stdin.lock(), io);
+    }
+
+    let (source_name, source_code) = initial_source.unwrap_or_default();
     let (partial_stdout, result) = run_script_capturing_stdout(&source_name, &source_code, config);
     let outcome = match result {
         Ok(outcome) => outcome,
@@ -177,10 +191,12 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
         io.stdout,
         "Usage: {} run [options] <script.js> [scriptArgs...]\n\
            or: {} run [options] -e '<javascript>' [-- scriptArgs...]\n\
+           or: {} run -i [options] [script.js]\n\
          \n\
          Run MuPDF-compatible JavaScript scripts with configurable sandboxing and limits.\n\
          \n\
          Options:\n\
+           -i / --interactive Start interactive JavaScript REPL (after optional script)\n\
            -e / --eval <js>   Evaluate inline JavaScript snippet (repeatable)\n\
            --sandbox          Disable all host filesystem access\n\
            --allow-dir <dir>  Restrict host filesystem access to directory (repeatable)\n\
@@ -188,7 +204,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --max-memory <MB>  Maximum JS memory in MiB (default 256)\n\
            --max-depth <N>    Maximum call recursion depth (16..256)\n\
            --json             Emit JSON execution summary and captured stdout",
-        io.program, io.program
+        io.program, io.program, io.program
     )?;
     Ok(())
 }

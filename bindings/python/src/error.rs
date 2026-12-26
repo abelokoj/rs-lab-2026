@@ -16,6 +16,7 @@ use rupdf_output::OutputError;
 use rupdf_pdf::interactive::InteractiveError;
 use rupdf_pdf::protect::ProtectError;
 use rupdf_pdf::syntax::SyntaxError;
+use rupdf_pdf::writer::WritePdfError;
 use rupdf_reflow::html::StoryError;
 use rupdf_render::{PixmapError, RenderError};
 
@@ -163,6 +164,11 @@ pub fn map_font_err(err: FontError) -> PyErr {
 
 /// Converts an [`OutputError`] into a Python exception.
 pub fn map_output_err(err: OutputError) -> PyErr {
+    map_rupdf_err(rupdf::Error::from(err))
+}
+
+/// Converts a [`WritePdfError`] into a Python exception.
+pub fn map_write_pdf_err(err: WritePdfError) -> PyErr {
     map_rupdf_err(rupdf::Error::from(err))
 }
 

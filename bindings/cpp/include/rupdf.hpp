@@ -461,6 +461,21 @@ public:
         rupdf_error *err = nullptr;
         return Pixmap(detail::check_ptr(rupdf_pixmap_subsample(raw_, shift, &err), err));
     }
+    [[nodiscard]] Pixmap deskew() const {
+        rupdf_error *err = nullptr;
+        return Pixmap(detail::check_ptr(rupdf_pixmap_deskew(raw_, &err), err));
+    }
+    [[nodiscard]] std::optional<Pixmap> autowarp() const {
+        rupdf_error *err = nullptr;
+        rupdf_pixmap *out = rupdf_pixmap_autowarp(raw_, &err);
+        if (err != nullptr) {
+            detail::throw_error(err);
+        }
+        if (out == nullptr) {
+            return std::nullopt;
+        }
+        return Pixmap(out);
+    }
     [[nodiscard]] std::vector<std::uint8_t> to_png() const {
         uint8_t *data = nullptr;
         size_t len = 0;
@@ -1228,6 +1243,31 @@ public:
     }
     [[nodiscard]] float opacity() const noexcept { return rupdf_annot_opacity(raw_); }
     [[nodiscard]] std::size_t page() const noexcept { return rupdf_annot_page(raw_); }
+    [[nodiscard]] std::uint32_t flags() const noexcept { return rupdf_annot_flags(raw_); }
+    [[nodiscard]] float border_width() const noexcept { return rupdf_annot_border_width(raw_); }
+    [[nodiscard]] std::vector<float> color() const {
+        float buf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const std::size_t n = rupdf_annot_color(raw_, buf);
+        return std::vector<float>(buf, buf + (n <= 4 ? n : 4));
+    }
+    [[nodiscard]] std::vector<Quad> quads() const {
+        const std::size_t n = rupdf_annot_quad_count(raw_);
+        std::vector<Quad> out;
+        out.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            out.emplace_back(rupdf_annot_quad(raw_, i));
+        }
+        return out;
+    }
+    [[nodiscard]] std::vector<Point> vertices() const {
+        const std::size_t n = rupdf_annot_vertex_count(raw_);
+        std::vector<Point> out;
+        out.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            out.emplace_back(rupdf_annot_vertex(raw_, i));
+        }
+        return out;
+    }
     [[nodiscard]] rupdf_annot *raw() const noexcept { return raw_; }
 
 private:
@@ -1345,6 +1385,14 @@ public:
         rupdf_error *err = nullptr;
         detail::check(rupdf_pdf_delete_page(raw_, at, &err), err);
     }
+    void move_page(std::size_t from_index, std::size_t to_index) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_move_page(raw_, from_index, to_index, &err), err);
+    }
+    void merge_from(const PdfDocument &src) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_merge_from(raw_, src.raw_, &err), err);
+    }
     void graft_pages(const PdfDocument &src, std::span<const std::size_t> pages, std::size_t at) {
         rupdf_error *err = nullptr;
         detail::check(
@@ -1387,6 +1435,65 @@ public:
         rupdf_error *err = nullptr;
         detail::check(rupdf_pdf_annot_set_contents(raw_, annot.raw(), z.c_str(), &err), err);
     }
+    void set_annot_author(Annotation &annot, std::string_view author) {
+        auto z = detail::to_zstring(author);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_annot_set_author(raw_, annot.raw(), z.c_str(), &err), err);
+    }
+    void set_annot_rect(Annotation &annot, Rect rect) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_annot_set_rect(raw_, annot.raw(), rect.raw(), &err), err);
+    }
+    void set_annot_color(Annotation &annot, std::span<const float> components) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_annot_set_color(raw_, annot.raw(), components.data(),
+                                                components.size(), &err),
+                      err);
+    }
+    void set_annot_interior_color(Annotation &annot, std::span<const float> components) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_annot_set_interior_color(raw_, annot.raw(), components.data(),
+                                                         components.size(), &err),
+                      err);
+    }
+    void set_annot_opacity(Annotation &annot, float opacity) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_annot_set_opacity(raw_, annot.raw(), opacity, &err), err);
+    }
+    void set_annot_flags(Annotation &annot, std::uint32_t flags) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_annot_set_flags(raw_, annot.raw(), flags, &err), err);
+    }
+    void set_annot_border_width(Annotation &annot, float width) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_annot_set_border_width(raw_, annot.raw(), width, &err), err);
+    }
+    void set_annot_quad_points(Annotation &annot, std::span<const Quad> quads) {
+        std::vector<rupdf_quad> raw_quads;
+        raw_quads.reserve(quads.size());
+        for (const auto &q : quads) {
+            raw_quads.push_back(q.raw());
+        }
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_annot_set_quad_points(raw_, annot.raw(), raw_quads.data(),
+                                                      raw_quads.size(), &err),
+                      err);
+    }
+    void set_annot_vertices(Annotation &annot, std::span<const Point> points) {
+        std::vector<rupdf_point> raw_pts;
+        raw_pts.reserve(points.size());
+        for (const auto &p : points) {
+            raw_pts.push_back(p.raw());
+        }
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_annot_set_vertices(raw_, annot.raw(), raw_pts.data(),
+                                                   raw_pts.size(), &err),
+                      err);
+    }
+    void update_annot(Annotation &annot) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_annot_update(raw_, annot.raw(), &err), err);
+    }
     void delete_annot(const Annotation &annot) {
         rupdf_error *err = nullptr;
         detail::check(rupdf_pdf_annot_delete(raw_, annot.raw(), &err), err);
@@ -1421,9 +1528,179 @@ public:
         rupdf_error *err = nullptr;
         return SignatureReport(detail::check_ptr(rupdf_pdf_verify_signatures(raw_, &err), err));
     }
+    [[nodiscard]] std::string verify_signatures_json() const {
+        rupdf_error *err = nullptr;
+        return detail::take_string(rupdf_pdf_verify_signatures_json(raw_, &err), err);
+    }
+    void sign_pkcs12(std::span<const std::uint8_t> pkcs12, std::string_view password,
+                     std::string_view field_name = {}, std::string_view reason = {},
+                     std::string_view location = {}) {
+        auto zp = detail::to_zstring(password);
+        auto zf = detail::to_zstring(field_name);
+        auto zr = detail::to_zstring(reason);
+        auto zl = detail::to_zstring(location);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_sign_pkcs12(raw_, pkcs12.data(), pkcs12.size(), zp.c_str(),
+                                            zf.empty() ? nullptr : zf.c_str(),
+                                            zr.empty() ? nullptr : zr.c_str(),
+                                            zl.empty() ? nullptr : zl.c_str(), &err),
+                      err);
+    }
+    void clear_signatures(std::string_view field_name = {}) {
+        auto zf = detail::to_zstring(field_name);
+        rupdf_error *err = nullptr;
+        detail::check(
+            rupdf_pdf_clear_signatures(raw_, zf.empty() ? nullptr : zf.c_str(), &err), err);
+    }
+
+    void bake(bool annotations = true, bool forms = true) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_bake(raw_, annotations, forms, &err), err);
+    }
+    void redact_rects(std::size_t page_index, std::span<const Rect> rects,
+                      std::string_view overlay_text = {}) {
+        std::vector<rupdf_rect> raw_rects;
+        raw_rects.reserve(rects.size());
+        for (const auto &r : rects) {
+            raw_rects.push_back(r.raw());
+        }
+        auto zo = detail::to_zstring(overlay_text);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_redact_rects(raw_, page_index, raw_rects.data(), raw_rects.size(),
+                                             zo.empty() ? nullptr : zo.c_str(), &err),
+                      err);
+    }
+    void rewrite_images(float target_dpi = 150.0f, std::uint8_t jpeg_quality = 80) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_rewrite_images(raw_, target_dpi, jpeg_quality, &err), err);
+    }
+    void subset_fonts() {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_subset_fonts(raw_, &err), err);
+    }
+    void deduplicate() {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_deduplicate(raw_, &err), err);
+    }
+    void recolor(std::string_view target_colors) {
+        auto zt = detail::to_zstring(target_colors);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_recolor(raw_, zt.c_str(), &err), err);
+    }
+    void trim(std::string_view box_name = "crop") {
+        auto zb = detail::to_zstring(box_name);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_trim(raw_, zb.empty() ? nullptr : zb.c_str(), &err), err);
+    }
+    void poster(std::uint32_t cols, std::uint32_t rows) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_poster(raw_, cols, rows, &err), err);
+    }
+    [[nodiscard]] std::string audit_json(std::size_t top_n = 10) const {
+        rupdf_error *err = nullptr;
+        return detail::take_string(rupdf_pdf_audit_json(raw_, top_n, &err), err);
+    }
+
+    [[nodiscard]] std::size_t layer_count() const noexcept { return rupdf_pdf_layer_count(raw_); }
+    [[nodiscard]] std::string layer_name(std::size_t index) const {
+        rupdf_error *err = nullptr;
+        return detail::take_string(rupdf_pdf_layer_name(raw_, index, &err), err);
+    }
+    [[nodiscard]] bool is_layer_visible(std::size_t index) const noexcept {
+        return rupdf_pdf_layer_is_visible(raw_, index);
+    }
+    void set_layer_visible(std::size_t index, bool visible) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_layer_set_visible(raw_, index, visible, &err), err);
+    }
+
+    [[nodiscard]] std::size_t embedded_file_count() const noexcept {
+        return rupdf_pdf_embedded_file_count(raw_);
+    }
+    [[nodiscard]] std::string embedded_file_name(std::size_t index) const {
+        rupdf_error *err = nullptr;
+        return detail::take_string(rupdf_pdf_embedded_file_name(raw_, index, &err), err);
+    }
+    [[nodiscard]] std::vector<std::uint8_t> extract_embedded_file(std::string_view name) const {
+        auto zn = detail::to_zstring(name);
+        uint8_t *data = nullptr;
+        size_t len = 0;
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_embedded_file_extract(raw_, zn.c_str(), &data, &len, &err), err);
+        return detail::take_bytes(data, len);
+    }
+    void add_embedded_file(std::string_view name, std::span<const std::uint8_t> data,
+                           std::string_view mime_type = {}, std::string_view description = {}) {
+        auto zn = detail::to_zstring(name);
+        auto zm = detail::to_zstring(mime_type);
+        auto zd = detail::to_zstring(description);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_embedded_file_add(
+                          raw_, zn.c_str(), data.data(), data.size(),
+                          zm.empty() ? nullptr : zm.c_str(),
+                          zd.empty() ? nullptr : zd.c_str(), &err),
+                      err);
+    }
+    void delete_embedded_file(std::string_view name) {
+        auto zn = detail::to_zstring(name);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_embedded_file_delete(raw_, zn.c_str(), &err), err);
+    }
+    void set_collection(std::string_view view_mode = "details",
+                        std::string_view initial_doc = {}) {
+        auto zv = detail::to_zstring(view_mode);
+        auto zi = detail::to_zstring(initial_doc);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_set_collection(raw_, zv.empty() ? nullptr : zv.c_str(),
+                                               zi.empty() ? nullptr : zi.c_str(), &err),
+                      err);
+    }
+
     [[nodiscard]] std::string export_xfdf() const {
         rupdf_error *err = nullptr;
         return detail::take_string(rupdf_pdf_export_xfdf(raw_, &err), err);
+    }
+    void import_xfdf(std::string_view xfdf_xml) {
+        auto zx = detail::to_zstring(xfdf_xml);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_import_xfdf(raw_, zx.c_str(), &err), err);
+    }
+    [[nodiscard]] std::vector<std::uint8_t> export_fdf() const {
+        uint8_t *data = nullptr;
+        size_t len = 0;
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_export_fdf(raw_, &data, &len, &err), err);
+        return detail::take_bytes(data, len);
+    }
+    void import_fdf(std::span<const std::uint8_t> fdf_bytes) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_import_fdf(raw_, fdf_bytes.data(), fdf_bytes.size(), &err), err);
+    }
+
+    [[nodiscard]] std::optional<std::string> extract_invoice() const {
+        rupdf_error *err = nullptr;
+        return detail::take_optional_string(rupdf_pdf_extract_invoice(raw_, &err), err);
+    }
+    void embed_invoice(std::span<const std::uint8_t> xml,
+                       std::string_view standard = "factur-x",
+                       std::string_view profile = "EN 16931") {
+        auto zs = detail::to_zstring(standard);
+        auto zp = detail::to_zstring(profile);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_embed_invoice(raw_, xml.data(), xml.size(),
+                                              zs.empty() ? nullptr : zs.c_str(),
+                                              zp.empty() ? nullptr : zp.c_str(), &err),
+                      err);
+    }
+    void set_outline_json(std::string_view outline_json) {
+        auto zo = detail::to_zstring(outline_json);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_set_outline_json(raw_, zo.c_str(), &err), err);
+    }
+    void add_ocr_layer_json(std::size_t page_index, std::string_view words_json) {
+        auto zw = detail::to_zstring(words_json);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_add_ocr_layer_json(raw_, page_index, zw.c_str(), &err), err);
     }
     [[nodiscard]] std::vector<std::uint8_t> save_bytes(bool incremental = false,
                                                        std::uint8_t garbage = 1,

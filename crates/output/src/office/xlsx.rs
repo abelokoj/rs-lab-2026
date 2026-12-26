@@ -20,11 +20,15 @@ use crate::{OutputError, Sink, ZipMethod, ZipWriter};
 const SS_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-/// Style indices matching `styles_xml()`.
+/// Style indices matching `STYLES_XML`.
 const STYLE_GENERAL: u32 = 0;
 const STYLE_HEADER: u32 = 1;
 const STYLE_PERCENT: u32 = 2;
-const STYLE_CURRENCY: u32 = 3;
+const STYLE_CURRENCY_USD: u32 = 3;
+const STYLE_CURRENCY_EUR: u32 = 4;
+const STYLE_CURRENCY_GBP: u32 = 5;
+const STYLE_CURRENCY_JPY: u32 = 6;
+const STYLE_CURRENCY_GENERIC: u32 = 7;
 
 /// Deduplicated shared strings table in deterministic insertion order.
 #[derive(Default)]
@@ -137,11 +141,8 @@ impl PageWriter for XlsxWriter {
             core_xml(&self.info).as_bytes(),
             ZipMethod::Deflate,
         )?;
-        self.zip.add(
-            "docProps/app.xml",
-            app_xml(&sheets).as_bytes(),
-            ZipMethod::Deflate,
-        )?;
+        self.zip
+            .add("docProps/app.xml", app_xml().as_bytes(), ZipMethod::Deflate)?;
         self.zip.add(
             "xl/workbook.xml",
             workbook_xml(&sheets).as_bytes(),
@@ -271,7 +272,11 @@ fn append_sheet_rows(
                     let style = match format {
                         NumberFormat::Plain => STYLE_GENERAL,
                         NumberFormat::Percent => STYLE_PERCENT,
-                        NumberFormat::Currency(_) => STYLE_CURRENCY,
+                        NumberFormat::Currency(Some("USD")) => STYLE_CURRENCY_USD,
+                        NumberFormat::Currency(Some("EUR")) => STYLE_CURRENCY_EUR,
+                        NumberFormat::Currency(Some("GBP")) => STYLE_CURRENCY_GBP,
+                        NumberFormat::Currency(Some("JPY")) => STYLE_CURRENCY_JPY,
+                        NumberFormat::Currency(_) => STYLE_CURRENCY_GENERIC,
                     };
                     let s_attr = if style == STYLE_GENERAL {
                         String::new()
@@ -329,6 +334,12 @@ const ROOT_RELS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"y
 
 const STYLES_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n\
+<numFmts count=\"4\">\n\
+  <numFmt numFmtId=\"164\" formatCode=\"&quot;$&quot;#,##0.00\"/>\n\
+  <numFmt numFmtId=\"165\" formatCode=\"&quot;\u{20AC}&quot;#,##0.00\"/>\n\
+  <numFmt numFmtId=\"166\" formatCode=\"&quot;\u{00A3}&quot;#,##0.00\"/>\n\
+  <numFmt numFmtId=\"167\" formatCode=\"&quot;\u{00A5}&quot;#,##0.00\"/>\n\
+</numFmts>\n\
 <fonts count=\"2\">\n\
   <font><sz val=\"11\"/><name val=\"Calibri\"/></font>\n\
   <font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font>\n\
@@ -343,10 +354,14 @@ const STYLES_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"
 <cellStyleXfs count=\"1\">\n\
   <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\n\
 </cellStyleXfs>\n\
-<cellXfs count=\"4\">\n\
+<cellXfs count=\"8\">\n\
   <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>\n\
   <xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>\n\
   <xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
+  <xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
+  <xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
+  <xf numFmtId=\"166\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
+  <xf numFmtId=\"167\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
   <xf numFmtId=\"4\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
 </cellXfs>\n\
 </styleSheet>\n";
@@ -436,15 +451,11 @@ fn core_xml(info: &DocumentInfo) -> String {
     )
 }
 
-fn app_xml(sheets: &[(String, String)]) -> String {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
-         <Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\">\n\
-         <Application>RuPDF</Application>\n\
-         <Sheets>{}</Sheets>\n\
-         </Properties>\n",
-        sheets.len()
-    )
+fn app_xml() -> &'static str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+     <Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\">\n\
+     <Application>RuPDF</Application>\n\
+     </Properties>\n"
 }
 
 #[cfg(test)]
@@ -465,7 +476,7 @@ mod tests {
         let font = proportional(
             "CellFont",
             1000.0,
-            " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,$%-()",
+            " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,$%-()\u{20AC}\u{00A3}\u{00A5}",
         );
         let mut b = DisplayList::builder(Rect::new(0.0, 0.0, 360.0, 200.0));
         let style = Arc::new(StrokeStyle {
@@ -555,9 +566,58 @@ mod tests {
         .expect("UTF-8");
         // Joined into one table of 3 rows (header + Pen + Pad), with typed numeric values.
         assert!(sheet.contains("<v>1250.5</v>"), "{sheet}");
+        assert!(sheet.contains("s=\"3\"><v>1250.5</v>"), "{sheet}");
         assert!(sheet.contains("<v>0.125</v>"), "{sheet}");
         assert!(sheet.contains("<v>42</v>"), "{sheet}");
         assert!(sheet.contains("<v>0.5</v>"), "{sheet}");
         assert!(!zip.contains("xl/worksheets/sheet2.xml"));
+
+        let app_props = String::from_utf8(zip.read("docProps/app.xml", 4 << 20).expect("app.xml"))
+            .expect("UTF-8");
+        assert!(!app_props.contains("<Sheets>"), "{app_props}");
+
+        let styles =
+            String::from_utf8(zip.read("xl/styles.xml", 4 << 20).expect("styles")).expect("UTF-8");
+        for symbol in ["$", "\u{20AC}", "\u{00A3}", "\u{00A5}"] {
+            assert!(styles.contains(symbol), "missing {symbol} in {styles}");
+        }
+    }
+
+    #[test]
+    fn xlsx_preserves_distinct_currency_styles_and_keeps_parenthesized_integers_as_text() {
+        let p = table_page(&[
+            ("Currency", "Amount", "Ref"),
+            ("Euro", "\u{20AC}45.00", "(1)"),
+            ("Pound", "\u{00A3}80.25", "(2)"),
+            ("Yen", "\u{00A5}900", "($15)"),
+        ]);
+        let (sink, buffer) = Sink::memory();
+        let mut writer =
+            create_writer(OutputFormat::Xlsx, WriterOptions::default(), sink).expect("writer");
+        writer.add_page(&p).expect("page");
+        writer.finish().expect("finish");
+
+        let zip = archive::open(buffer.take().into()).expect("ZIP");
+        let sheet = String::from_utf8(
+            zip.read("xl/worksheets/sheet1.xml", 4 << 20)
+                .expect("sheet"),
+        )
+        .expect("UTF-8");
+        assert!(sheet.contains("r=\"B2\" s=\"4\"><v>45</v>"), "{sheet}");
+        assert!(sheet.contains("r=\"B3\" s=\"5\"><v>80.25</v>"), "{sheet}");
+        assert!(sheet.contains("r=\"B4\" s=\"6\"><v>900</v>"), "{sheet}");
+        assert!(sheet.contains("r=\"C4\" s=\"3\"><v>-15</v>"), "{sheet}");
+        // `(1)` and `(2)` remain shared strings (`t="s"`), not `-1` / `-2`.
+        assert!(!sheet.contains("<v>-1</v>"), "{sheet}");
+        assert!(!sheet.contains("<v>-2</v>"), "{sheet}");
+        let sst = String::from_utf8(
+            zip.read("xl/sharedStrings.xml", 4 << 20)
+                .expect("sharedStrings"),
+        )
+        .expect("UTF-8");
+        assert!(
+            sst.contains(">(1)</t>") && sst.contains(">(2)</t>"),
+            "{sst}"
+        );
     }
 }

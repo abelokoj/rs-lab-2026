@@ -52,6 +52,11 @@ impl Interpreter<'_> {
         // The text state is taken out while it advances, because glyphs may be content too.
         let mut text = mem::take(&mut self.state_mut().text);
         let knockout = text.knockout;
+        let font_size = text.size;
+        let word_spacing = match operation {
+            Operation::NextLineShowSpaced { word_spacing, .. } => *word_spacing,
+            _ => text.word_spacing,
+        };
         let mut mode = text.mode;
         if program.is_some() {
             // The rendering mode does not apply, except that text can be invisible.
@@ -74,7 +79,14 @@ impl Interpreter<'_> {
                 self.draw_glyph(program, glyph, matrix);
                 mode.painting = GlyphPainting::Invisible;
             }
-            self.add_glyph(&font, &text_font, code, matrix, (mode, knockout));
+            self.add_glyph(
+                &font,
+                &text_font,
+                code,
+                matrix,
+                (mode, knockout),
+                (font_size, word_spacing),
+            );
         });
         self.state_mut().text = text;
     }
@@ -86,6 +98,7 @@ impl Interpreter<'_> {
         code: &CharCode,
         matrix: Matrix,
         (mode, knockout): (TextMode, bool),
+        (font_size, word_spacing): (f32, f32),
     ) {
         if self.frame.run.as_ref().is_some_and(|run| run.mode != mode) {
             self.flush_text();
@@ -113,10 +126,21 @@ impl Interpreter<'_> {
             run.font = Arc::clone(font);
         }
         // The advance is measured in the em of the glyph, which may be drawn narrower.
+        // For single-byte space (`0x20`) representing `' '`, include `Tw` in the span's space
+        // advance so text extraction sees the true visual span of the space glyph.
         let advance = match (font.writing_mode(), &code.vertical) {
             (WritingMode::Vertical, Some(vertical)) => -vertical.advance,
-            _ if code.scale_x > 0.0 => code.width / code.scale_x,
-            _ => code.width,
+            _ => {
+                let mut width = code.width;
+                if code.is_space && code.text.as_ref() == " " && font_size.abs() > 1e-6 {
+                    width = (width + word_spacing / font_size).max(0.0);
+                }
+                if code.scale_x > 0.0 {
+                    width / code.scale_x
+                } else {
+                    width
+                }
+            }
         };
         if let Some(span) = run.text.spans.last_mut() {
             let origin = Point::new(matrix.e, matrix.f);
@@ -163,6 +187,7 @@ impl Interpreter<'_> {
         }
         let state = self.state();
         let is_opaque = state.blend_mode == BlendMode::Normal
+            && state.soft_mask.is_none()
             && !(mode.fills() && state.fill_alpha < 1.0)
             && !(mode.strokes() && state.stroke_alpha < 1.0);
         if !knockout || is_opaque {

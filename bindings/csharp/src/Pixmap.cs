@@ -103,6 +103,24 @@ public sealed class Pixmap : IDisposable
         return new Pixmap(NativeMarshaling.CheckPtr(raw, err));
     }
 
+    /// <summary>Detects scan skew (up to 15 degrees) and returns a straightened copy.</summary>
+    public Pixmap Deskew()
+    {
+        nint raw = NativeMethods.rupdf_pixmap_deskew(_handle.Raw, out nint err);
+        return new Pixmap(NativeMarshaling.CheckPtr(raw, err));
+    }
+
+    /// <summary>
+    /// Detects a photographed page quadrilateral in this pixmap and perspective-rectifies it,
+    /// returning <see langword="null"/> when no document quadrilateral is found.
+    /// </summary>
+    public Pixmap? Autowarp()
+    {
+        nint raw = NativeMethods.rupdf_pixmap_autowarp(_handle.Raw, out nint err);
+        NativeMarshaling.ThrowIfError(0, err);
+        return raw == 0 ? null : new Pixmap(raw);
+    }
+
     /// <summary>Encodes this pixmap as PNG bytes.</summary>
     public byte[] ToPng()
     {

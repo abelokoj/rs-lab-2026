@@ -1,6 +1,6 @@
 [package]
 name = "rupdf-barcode"
-description = "Pure-Rust barcode encoding and decoding for 20 1D and 2D symbologies in RuPDF"
+description = "Pure-Rust barcode encoding and decoding for 21 ISO/IEC and SMPTE 1D and 2D symbologies in RuPDF"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

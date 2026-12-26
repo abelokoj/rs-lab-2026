@@ -8,8 +8,8 @@ use rupdf_core::options::Options;
 use rupdf_core::{IntRect, Matrix, Rect};
 use rupdf_display::{DisplayList, Event};
 use rupdf_render::{
-    AlphaChannel, AntiAliasing, Background, Bitmap, Depth, Dithering, Halftone, Pixmap,
-    PixmapError, RenderError, RenderOptions, Renderer, Screen,
+    AlphaChannel, AntiAliasing, Background, Bitmap, Depth, Dithering, Halftone, OverprintMode,
+    Pixmap, PixmapError, RenderError, RenderOptions, Renderer, Screen, autowarp,
 };
 
 use crate::OutputError;
@@ -116,6 +116,10 @@ pub(crate) struct Drawing {
     height: Option<u32>,
     dots: DotShape,
     band: Option<u32>,
+    /// Exponent `1.0 / gamma` applied to rendered process channels when `gamma != 1.0`.
+    gamma_power: Option<f32>,
+    /// Detects and perspective-rectifies a photographed page before encoding.
+    autowarp: bool,
     /// Turns wide pages, for printers that feed paper by its short edge.
     is_upright: bool,
     /// Glyphs and images stay cached while pages are drawn the same way.
@@ -166,6 +170,11 @@ impl Drawing {
         if options.take_bool("dither")? == Some(true) {
             base.dithering = Dithering::On;
         }
+        if let Some(overprint) = take_overprint(options)? {
+            base.overprint = overprint;
+        }
+        let gamma_power = take_gamma_power(options)?;
+        let autowarp = options.take_bool("autowarp")?.unwrap_or(false);
         let shapes = [
             ("ordered", DotShape::Ordered),
             ("screen", DotShape::Screen),
@@ -193,6 +202,8 @@ impl Drawing {
             height: take_integer(options, "height", 1..=MAX_SIDE as u32, side)?,
             dots: dots.unwrap_or(DotShape::Ordered),
             band: take_integer(options, "band-height", 1..=u32::MAX, "a number of rows")?,
+            gamma_power,
+            autowarp,
             is_upright: false,
             last: None,
         })
@@ -263,10 +274,26 @@ impl Drawing {
             orientation: 1,
         };
         header.stride = header.row_bytes();
+        let prerendered = if self.autowarp {
+            let mut pixmap = renderer.render(page)?;
+            if let Some(warped) = autowarp(&pixmap).map_err(RenderError::from)? {
+                pixmap = warped;
+            }
+            if let Some(power) = self.gamma_power {
+                pixmap.gamma(power);
+            }
+            header.width = pixmap.width();
+            header.height = pixmap.height();
+            header.stride = header.row_bytes();
+            Some(pixmap)
+        } else {
+            None
+        };
         // One-bit pictures are drawn with one byte per sample first.
         let drawn = header.stride.max(header.width as usize);
         let whole = drawn.saturating_mul(header.height as usize);
         let band = match self.band {
+            _ if prerendered.is_some() => header.height,
             _ if self.colors.is_bilevel() && self.dots == DotShape::Diffuse => header.height,
             Some(rows) => rows,
             None if whole <= WHOLE_PAGE => header.height,
@@ -280,6 +307,8 @@ impl Drawing {
             dots,
             colors: self.colors,
             band,
+            gamma_power: self.gamma_power,
+            prerendered,
         })
     }
 
@@ -356,6 +385,8 @@ pub(crate) struct Job {
     dots: Dots,
     colors: Colors,
     band: u32,
+    gamma_power: Option<f32>,
+    prerendered: Option<Pixmap>,
 }
 
 impl Job {
@@ -366,9 +397,16 @@ impl Job {
         page: &DisplayList,
         mut receive: impl FnMut(&[u8]) -> Result<(), OutputError>,
     ) -> Result<(), OutputError> {
-        let mut failure = None;
         let mut rows = Vec::new();
-        let result = self.renderer.render_bands(page, self.band, |pixmap| {
+        if let Some(pixmap) = &self.prerendered {
+            self.pack(pixmap, &mut rows)?;
+            return receive(&rows);
+        }
+        let mut failure = None;
+        let result = self.renderer.render_bands(page, self.band, |mut pixmap| {
+            if let Some(power) = self.gamma_power {
+                pixmap.gamma(power);
+            }
             rows.clear();
             self.pack(&pixmap, &mut rows)?;
             receive(&rows).map_err(|error| {
@@ -496,6 +534,34 @@ fn take_edges(options: &mut Options, name: &str) -> Result<Option<AntiAliasing>,
     }
 }
 
+fn take_gamma_power(options: &mut Options) -> Result<Option<f32>, OutputError> {
+    let Some(value) = options.take_number("gamma")? else {
+        return Ok(None);
+    };
+    let gamma = value as f32;
+    if !(value > 0.0 && gamma.is_finite() && gamma > 0.0) {
+        return Err(invalid(
+            "gamma",
+            value.to_string(),
+            "a positive finite number",
+        ));
+    }
+    Ok(((gamma - 1.0).abs() > 1e-4).then(|| 1.0 / gamma))
+}
+
+fn take_overprint(options: &mut Options) -> Result<Option<OverprintMode>, OutputError> {
+    let Some(value) = options.take_string("overprint") else {
+        return Ok(None);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "2" | "yes" | "true" | "on" | "enable" | "simulate" | "sim" => {
+            Ok(Some(OverprintMode::Follow))
+        }
+        "0" | "no" | "false" | "off" | "disable" => Ok(Some(OverprintMode::Ignore)),
+        _ => Err(invalid("overprint", value, "yes, no, on, off, or simulate")),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Arc;
@@ -535,6 +601,7 @@ pub(crate) mod tests {
             cancel: options.cancel,
             diagnostics: options.diagnostics,
             svg_glyphs: None,
+            page_map: None,
         }
     }
 
@@ -625,5 +692,106 @@ pub(crate) mod tests {
         }
         let empty = DisplayList::builder(Rect::new(0.0, 0.0, 0.0, 0.0)).finish();
         assert!(draw("", &empty).is_err());
+    }
+
+    #[test]
+    fn gamma_overprint_and_autowarp_options_work_end_to_end() {
+        use rupdf_color::Overprint;
+        use rupdf_core::Point;
+
+        // 1) Gamma: mid-gray 0.25 -> linear ~64; with gamma=2.0 (power 0.5), sqrt(0.25) = 0.5 -> ~128.
+        let mut mid_page = DisplayList::builder(Rect::new(0.0, 0.0, 4.0, 4.0));
+        let mut rect = Path::new();
+        rect.rect(Rect::new(0.0, 0.0, 4.0, 4.0));
+        mid_page.push(Event::FillPath {
+            path: Arc::new(rect),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.25),
+        });
+        let mid_page = mid_page.finish();
+        let plain = draw("colorspace=gray", &mid_page).expect("plain gray");
+        let brightened = draw("colorspace=gray,gamma=2.0", &mid_page).expect("gamma=2.0");
+        assert!(
+            brightened.data[0] > plain.data[0] + 40,
+            "expected gamma=2.0 ({}) to brighten mid-gray ({})",
+            brightened.data[0],
+            plain.data[0]
+        );
+        assert!(matches!(
+            draw("gamma=0", &mid_page),
+            Err(OutputError::Option(_))
+        ));
+
+        // 2) Overprint: cyan fill followed by magenta fill with OPM=1 (`OnPreserveZero`).
+        let mut op_page = DisplayList::builder(Rect::new(0.0, 0.0, 2.0, 2.0));
+        let mut box_path = Path::new();
+        box_path.rect(Rect::new(0.0, 0.0, 2.0, 2.0));
+        let box_path = Arc::new(box_path);
+        op_page.push(Event::FillPath {
+            path: Arc::clone(&box_path),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::cmyk(1.0, 0.0, 0.0, 0.0),
+        });
+        let mut magenta_op = Paint::cmyk(0.0, 1.0, 0.0, 0.0);
+        magenta_op.params.overprint = Overprint::OnPreserveZero;
+        op_page.push(Event::FillPath {
+            path: box_path,
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: magenta_op,
+        });
+        let op_page = op_page.finish();
+
+        let followed =
+            draw("colorspace=cmyk,overprint=simulate", &op_page).expect("overprint=simulate");
+        assert_eq!(&followed.data[..4], &[255, 255, 0, 0]);
+
+        let ignored = draw("colorspace=cmyk,overprint=off", &op_page).expect("overprint=off");
+        assert_eq!(&ignored.data[..4], &[0, 255, 0, 0]);
+        assert!(matches!(
+            draw("overprint=bogus", &op_page),
+            Err(OutputError::Option(_))
+        ));
+
+        // 3) Autowarp: dark photo backdrop containing a tilted bright document sheet.
+        let mut photo = DisplayList::builder(Rect::new(0.0, 0.0, 200.0, 150.0));
+        let mut backdrop = Path::new();
+        backdrop.rect(Rect::new(0.0, 0.0, 200.0, 150.0));
+        photo.push(Event::FillPath {
+            path: Arc::new(backdrop),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.15),
+        });
+        let mut sheet = Path::new();
+        sheet.move_to(Point::new(35.0, 20.0));
+        sheet.line_to(Point::new(165.0, 26.0));
+        sheet.line_to(Point::new(159.0, 130.0));
+        sheet.line_to(Point::new(30.0, 124.0));
+        sheet.close();
+        photo.push(Event::FillPath {
+            path: Arc::new(sheet),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.95),
+        });
+        let photo = photo.finish();
+
+        let unwarped = draw("colorspace=gray", &photo).expect("unwarped photo");
+        assert_eq!((unwarped.width, unwarped.height), (200, 150));
+        assert!(unwarped.data[0] < 60);
+
+        let warped = draw("colorspace=gray,autowarp=yes", &photo).expect("autowarped photo");
+        assert!(
+            warped.width < 160 && warped.height < 130 && warped.width > 100 && warped.height > 80,
+            "expected cropped/rectified sheet dimensions, got {}x{}",
+            warped.width,
+            warped.height
+        );
+        let center_sample =
+            warped.data[(warped.height as usize / 2) * warped.stride + (warped.width as usize / 2)];
+        assert!(center_sample > 220);
     }
 }

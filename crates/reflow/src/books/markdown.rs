@@ -135,7 +135,8 @@ fn render_markdown(input: &str) -> RenderedMarkdown {
     let mut out = Vec::with_capacity(input.len() + 256);
     // Writing to a Vec<u8> cannot fail.
     let _ = format_html(root, &options, &mut out);
-    let body = String::from_utf8(out).unwrap_or_default();
+    let raw_body = String::from_utf8(out).unwrap_or_default();
+    let body = annotate_markdown_footnotes(&raw_body);
 
     let language = metadata
         .iter()
@@ -168,6 +169,58 @@ fn is_math_fence(info: &str) -> bool {
     lang.eq_ignore_ascii_case("math")
         || lang.eq_ignore_ascii_case("latex")
         || lang.eq_ignore_ascii_case("tex")
+}
+
+/// Tags Comrak's `<section class="footnotes">` block and `<li id="fn-...">` items so the HTML
+/// paginator places cited Markdown footnotes at the bottom of the citing page with explicit
+/// numbering.
+fn annotate_markdown_footnotes(body: &str) -> String {
+    const SECTION_OPEN: &str = "<section class=\"footnotes\"";
+    const LI_PREFIX: &str = "<li id=\"fn-";
+    let Some(sec_start) = body.find(SECTION_OPEN) else {
+        return body.to_owned();
+    };
+    let Some(sec_rel_end) = body[sec_start..].find("</section>") else {
+        return body.to_owned();
+    };
+    let sec_end = sec_start + sec_rel_end;
+    let mut out = String::with_capacity(body.len() + 256);
+    out.push_str(&body[..sec_start]);
+    out.push_str("<section class=\"footnotes rupdf-footnote-container\"");
+    let mut rest = &body[sec_start + SECTION_OPEN.len()..sec_end];
+    let mut ordinal = 0_usize;
+    while let Some(li_pos) = rest.find(LI_PREFIX) {
+        out.push_str(&rest[..li_pos]);
+        ordinal += 1;
+        out.push_str("<li class=\"rupdf-footnote-body\" role=\"doc-footnote\" id=\"fn-");
+        rest = &rest[li_pos + LI_PREFIX.len()..];
+        let Some(tag_close) = rest.find('>') else {
+            break;
+        };
+        out.push_str(&rest[..=tag_close]);
+        rest = &rest[tag_close + 1..];
+        let ws_len = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..ws_len]);
+        rest = &rest[ws_len..];
+        if rest.starts_with("<p>") || rest.starts_with("<p ") {
+            if let Some(p_close) = rest.find('>') {
+                out.push_str(&rest[..=p_close]);
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("<span class=\"footnote-num\">{ordinal}. </span>"),
+                );
+                rest = &rest[p_close + 1..];
+                continue;
+            }
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!("<span class=\"footnote-num\">{ordinal}. </span>"),
+        );
+    }
+    out.push_str(rest);
+    out.push_str(&body[sec_end..]);
+    out
 }
 
 fn collect_plain_text<'a>(node: &'a AstNode<'a>) -> String {
@@ -283,5 +336,62 @@ mod tests {
             open(b"# Too long".as_slice().into(), &options),
             Err(ReflowError::LimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn markdown_footnotes_place_at_bottom_of_citing_page() {
+        use rupdf_core::CancelToken;
+        use rupdf_display::{Event, Layout, PageOptions};
+        use rupdf_font::FontLibrary;
+
+        let mut md = String::from("Opening paragraph with citation[^1].\n\n");
+        for idx in 0..25 {
+            md.push_str(&format!(
+                "Filler paragraph {idx} keeping later content on subsequent pages.\n\n"
+            ));
+        }
+        md.push_str("[^1]: BottomNotePayload.\n");
+
+        let opts = OpenOptions {
+            fonts: Arc::new(FontLibrary::bundled()),
+            layout: Layout {
+                width: 260.0,
+                height: 180.0,
+                font_size: 10.0,
+                ..Layout::default()
+            },
+            ..OpenOptions::default()
+        };
+        let doc = open(md.as_bytes().into(), &opts).expect("markdown opens");
+        let pages = doc.page_count(&CancelToken::new()).expect("page count");
+        assert!(pages >= 2, "expected multi-page markdown, got {pages}");
+
+        let page_text = |page: usize| {
+            let list = doc
+                .display_list(page, &PageOptions::default())
+                .expect("page renders");
+            let mut s = String::new();
+            for event in list.events() {
+                if let Event::FillText { text, .. } = event {
+                    for span in &text.spans {
+                        s.push_str(span.text());
+                    }
+                    s.push(' ');
+                }
+            }
+            s
+        };
+        let p0 = page_text(0);
+        assert!(
+            p0.contains("BottomNotePayload"),
+            "cited footnote must appear at bottom of page 0: {p0}"
+        );
+        for later in 1..pages {
+            let text = page_text(later);
+            assert!(
+                !text.contains("BottomNotePayload"),
+                "cited footnote must not repeat at document end (page {later}): {text}"
+            );
+        }
     }
 }

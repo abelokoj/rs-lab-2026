@@ -34,7 +34,7 @@ public abstract class NativeHandle implements AutoCloseable {
     }
 
     /** Returns the raw native handle ID, or {@code 0L} if closed. */
-    long rawHandleOrZero() {
+    final long rawHandleOrZero() {
         return handle.get();
     }
 

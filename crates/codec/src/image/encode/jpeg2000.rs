@@ -4,6 +4,13 @@ mod block;
 mod packet;
 mod wavelet;
 
+#[cfg(test)]
+pub(crate) use block::Block;
+#[cfg(test)]
+pub(crate) use packet::Packet;
+#[cfg(test)]
+pub(crate) use wavelet::Kind as SubBandKind;
+
 use super::{AlphaUse, MISSING_ROWS, Shape, check};
 use crate::CodecError;
 use crate::image::{ImageData, SampleModel};
@@ -413,13 +420,11 @@ mod tests {
     }
 
     #[test]
-    fn deep_samples_keep_their_upper_half() {
-        // The decoder gives 8 bits.
+    fn deep_samples_round_trip_at_full_sixteen_bit_precision() {
         let image = picture(40, 30, 16, SampleModel::Rgb, AlphaMode::None);
         let back = read(&jpeg2000(&image, Jpeg2000Quality::Lossless).unwrap());
-        for (found, pair) in back.data.iter().zip(image.data.as_chunks::<2>().0) {
-            assert!(found.abs_diff(pair[0]) <= 1);
-        }
+        assert_eq!(back.bits_per_component, 16);
+        assert_eq!(back, image);
     }
 
     #[test]

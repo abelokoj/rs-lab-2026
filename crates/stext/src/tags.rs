@@ -184,6 +184,99 @@ impl Tags {
             })
         })
     }
+
+    /// Returns `true` if any structure element on the page is a table.
+    pub(crate) fn has_tables(&self) -> bool {
+        self.elements.iter().any(is_table_element)
+    }
+
+    /// If `node` lies inside a tagged table cell, returns its table/row/cell ancestry.
+    pub(crate) fn table_cell_path(&self, node: u32) -> Option<TaggedCellPath> {
+        if node == 0 {
+            return None;
+        }
+        let mut cell_node = None;
+        let mut is_header = false;
+        let mut row_span_hint = None;
+        let mut col_span_hint = None;
+        let mut row_node = None;
+        let mut in_thead = false;
+        let mut table_node = None;
+
+        for (id, element) in self.ancestors(node) {
+            if cell_node.is_none() && is_table_cell_element(element) {
+                cell_node = Some(id);
+                is_header = element.role == Some(StructureRole::TableHeader)
+                    || element.name.as_ref() == "TH";
+                let (rs, cs) = parse_span_hints(&element.name);
+                row_span_hint = rs;
+                col_span_hint = cs;
+            } else if row_node.is_none() && is_table_row_element(element) {
+                row_node = Some(id);
+            } else if element.role == Some(StructureRole::TableHead)
+                || element.name.as_ref() == "THead"
+            {
+                in_thead = true;
+            } else if is_table_element(element) {
+                table_node = Some(id);
+                break;
+            }
+        }
+
+        Some(TaggedCellPath {
+            table_node: table_node?,
+            row_node,
+            cell_node: cell_node?,
+            is_header: is_header || in_thead,
+            row_span_hint,
+            col_span_hint,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TaggedCellPath {
+    pub(crate) table_node: u32,
+    pub(crate) row_node: Option<u32>,
+    pub(crate) cell_node: u32,
+    pub(crate) is_header: bool,
+    pub(crate) row_span_hint: Option<usize>,
+    pub(crate) col_span_hint: Option<usize>,
+}
+
+fn is_table_element(element: &StructureElement) -> bool {
+    element.role == Some(StructureRole::Table) || element.name.as_ref() == "Table"
+}
+
+fn is_table_row_element(element: &StructureElement) -> bool {
+    element.role == Some(StructureRole::TableRow) || element.name.as_ref() == "TR"
+}
+
+fn is_table_cell_element(element: &StructureElement) -> bool {
+    matches!(
+        element.role,
+        Some(StructureRole::TableHeader | StructureRole::TableData)
+    ) || matches!(element.name.as_ref(), "TH" | "TD" | "TableCell")
+}
+
+/// Parses optional `rowspan=N` / `colspan=N` hints when encoded in a custom tag name.
+fn parse_span_hints(name: &str) -> (Option<usize>, Option<usize>) {
+    let mut row_span = None;
+    let mut col_span = None;
+    for part in name.split([':', ';', ',', ' ']) {
+        if let Some(val) = part
+            .strip_prefix("rowspan=")
+            .or_else(|| part.strip_prefix("RowSpan="))
+        {
+            row_span = val.parse::<usize>().ok().filter(|&n| n >= 1);
+        } else if let Some(val) = part
+            .strip_prefix("colspan=")
+            .or_else(|| part.strip_prefix("ColSpan="))
+        {
+            col_span = val.parse::<usize>().ok().filter(|&n| n >= 1);
+        }
+    }
+    (row_span, col_span)
 }
 
 /// Elements that are parts of a line.

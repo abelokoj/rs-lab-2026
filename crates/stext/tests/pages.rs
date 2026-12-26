@@ -759,3 +759,161 @@ fn absurd_numbers_do_no_harm() {
     );
     assert!(selection.chars.end as usize <= page.chars().len());
 }
+
+#[test]
+fn sideways_rotated_tables_are_detected_and_mapped_back_to_page_space() {
+    for angle in [-90.0_f32, 90.0_f32] {
+        // Build a 3-row x 2-column ruled table in local (0..200, 0..60) space and rotate it onto
+        // the portrait page around (300, 400).
+        let rot = Matrix::translate(-100.0, -30.0)
+            .concat(Matrix::rotate(angle))
+            .concat(Matrix::translate(300.0, 400.0));
+        let mut canvas = Canvas::new();
+        for y in [0.0, 20.0, 40.0, 60.0] {
+            let mut path = Path::new();
+            path.rect(Rect::new(0.0, y - 0.5, 200.0, y + 0.5));
+            canvas.list.push(Event::FillPath {
+                path: Arc::new(path),
+                rule: FillRule::NonZero,
+                transform: rot,
+                paint: Paint::gray(0.0),
+            });
+        }
+        for x in [0.0, 100.0, 200.0] {
+            let mut path = Path::new();
+            path.rect(Rect::new(x - 0.5, 0.0, x + 0.5, 60.0));
+            canvas.list.push(Event::FillPath {
+                path: Arc::new(path),
+                rule: FillRule::NonZero,
+                transform: rot,
+                paint: Paint::gray(0.0),
+            });
+        }
+        for (x, y, label) in [
+            (10.0, 14.0, "Item"),
+            (110.0, 14.0, "Count"),
+            (10.0, 34.0, "Alpha"),
+            (110.0, 34.0, "10"),
+            (10.0, 54.0, "Beta"),
+            (110.0, 54.0, "20"),
+        ] {
+            let text = canvas.layout(x, y, 10.0, label);
+            canvas.paint(text, rot, Paint::gray(0.0));
+        }
+
+        let page = canvas.page(&StextOptions::semantic());
+        let tables: Vec<_> = page.tables().collect();
+        assert_eq!(
+            tables.len(),
+            1,
+            "expected 1 rotated table for angle {angle}"
+        );
+        let table = tables[0];
+        assert_eq!((table.rows(), table.columns()), (3, 2));
+        let csv = output(&page, OutputFormat::Csv);
+        assert_eq!(csv, "Item,Count\r\nAlpha,10\r\nBeta,20\r\n");
+
+        // Verify cell bounding boxes were mapped back into the rotated page region around (300, 400).
+        for cell in &table.cells {
+            assert!(
+                cell.bbox.x0 >= 260.0
+                    && cell.bbox.x1 <= 340.0
+                    && cell.bbox.y0 >= 290.0
+                    && cell.bbox.y1 <= 510.0,
+                "cell bbox {:?} not in rotated page space for angle {angle}",
+                cell.bbox
+            );
+        }
+    }
+}
+
+#[test]
+fn tagged_borderless_tables_extract_directly_from_structure_tags() {
+    // Only 2 rows with no borders (below the untagged heuristic min-rows threshold of 3), tagged
+    // with `Table` / `TR` / `TH` / `TD`.
+    let mut canvas = Canvas::new();
+    canvas.tag(StructureRole::Table, 0);
+
+    canvas.tag(StructureRole::TableRow, 0);
+    canvas.tag(StructureRole::TableHeader, 0);
+    canvas.text(60.0, 100.0, 10.0, "Metric");
+    canvas.list.push(Event::EndStructure);
+    canvas.tag(StructureRole::TableHeader, 1);
+    canvas.text(240.0, 100.0, 10.0, "Value");
+    canvas.list.push(Event::EndStructure);
+    canvas.list.push(Event::EndStructure);
+
+    canvas.tag(StructureRole::TableRow, 1);
+    canvas.tag(StructureRole::TableData, 0);
+    canvas.text(60.0, 120.0, 10.0, "Latency");
+    canvas.list.push(Event::EndStructure);
+    canvas.tag(StructureRole::TableData, 1);
+    canvas.text(240.0, 120.0, 10.0, "4ms");
+    canvas.list.push(Event::EndStructure);
+    canvas.list.push(Event::EndStructure);
+
+    canvas.list.push(Event::EndStructure);
+
+    let page = canvas.page(&StextOptions::semantic());
+    let tables: Vec<_> = page.tables().collect();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].header_rows, 1);
+    assert_eq!(tables[0].kind, TableKind::Unruled);
+    assert_eq!(
+        output(&page, OutputFormat::Csv),
+        "Metric,Value\r\nLatency,4ms\r\n"
+    );
+}
+
+#[test]
+fn markdown_joins_continued_multi_page_tables_and_indents_nested_lists_like_xhtml() {
+    let make_table_page = |rows: &[(&str, &str)]| {
+        let mut canvas = Canvas::new();
+        let bottom = 200.0 + rows.len() as f32 * 20.0;
+        for idx in 0..=rows.len() {
+            let y = 200.0 + idx as f32 * 20.0;
+            canvas.fill(100.0, y - 0.5, 300.0, y + 0.5);
+        }
+        for x in [100.0, 200.0, 300.0] {
+            canvas.fill(x - 0.5, 200.0, x + 0.5, bottom);
+        }
+        for (idx, (left, right)) in rows.iter().enumerate() {
+            let y = 214.0 + idx as f32 * 20.0;
+            canvas.text(110.0, y, 10.0, left);
+            canvas.text(210.0, y, 10.0, right);
+        }
+        canvas.page(&StextOptions::semantic())
+    };
+
+    let page1 = make_table_page(&[("Name", "Qty"), ("Bolts", "12")]);
+    let page2 = make_table_page(&[("Name", "Qty"), ("Nuts", "24")]);
+
+    let mut writer = TextWriter::new(Vec::new(), OutputFormat::Markdown, OutputOptions::default())
+        .expect("markdown writer");
+    writer.write_page(&page1, 0).expect("page 1");
+    writer.write_page(&page2, 1).expect("page 2");
+    let md = String::from_utf8(writer.finish().expect("finish")).expect("UTF-8");
+    assert_eq!(
+        md,
+        "| Name | Qty |\n| --- | --- |\n| Bolts | 12 |\n| Nuts | 24 |\n"
+    );
+
+    // Nested list items (depth 0 -> depth 1 -> depth 2 -> depth 0).
+    let mut list_canvas = Canvas::new();
+    list_canvas.text(50.0, 100.0, 10.0, "- Outer one");
+    list_canvas.text(70.0, 118.0, 10.0, "- Inner a");
+    list_canvas.text(90.0, 136.0, 10.0, "1. Deep i");
+    list_canvas.text(50.0, 154.0, 10.0, "- Outer two");
+    let list_page = list_canvas.page(&StextOptions::semantic());
+
+    assert_eq!(
+        output(&list_page, OutputFormat::Markdown),
+        "- Outer one\n  - Inner a\n    1. Deep i\n- Outer two\n"
+    );
+    let xhtml = output(&list_page, OutputFormat::Xhtml);
+    assert_eq!(
+        xhtml,
+        "<div id=\"page0\">\n<ul>\n<li>Outer one\n<ul>\n<li>Inner a\n<ol>\n\
+         <li value=\"1\">Deep i</li>\n</ol>\n</li>\n</ul>\n</li>\n<li>Outer two</li>\n</ul>\n</div>\n"
+    );
+}

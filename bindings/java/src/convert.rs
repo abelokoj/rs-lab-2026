@@ -1,12 +1,12 @@
 //! Marshaling helpers between JNI types, geometry primitives, and JSON DTOs.
 
 use jni::Env;
-use jni::objects::{JByteArray, JFloatArray, JIntArray, JLongArray, JString};
+use jni::objects::{JByteArray, JFloatArray, JIntArray, JLongArray, JObjectArray, JString};
 use jni::sys::{jfloat, jint, jlong};
 use rupdf_color::{BlackPoint, ColorParams, ColorSpace, Overprint, RenderingIntent};
 use rupdf_core::{IntRect, Matrix, Point, Quad, Rect};
 use rupdf_display::{Destination, DestinationView, Link, LinkTarget, OutlineItem};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{BindingResult, JniBindingError};
 
@@ -158,6 +158,24 @@ pub fn new_long_array<'local>(
     Ok(arr)
 }
 
+/// Allocates a Java `String[]` populated from `items`.
+///
+/// # Errors
+///
+/// Returns a JNI error if array creation or element setting fails.
+pub fn new_string_array<'local, S: AsRef<str>>(
+    env: &mut Env<'local>,
+    items: &[S],
+) -> BindingResult<JObjectArray<'local, JString<'local>>> {
+    let empty = JString::from_str(env, "")?;
+    let arr = JObjectArray::<JString>::new(env, items.len(), &empty)?;
+    for (idx, item) in items.iter().enumerate() {
+        let s = JString::from_str(env, item.as_ref())?;
+        arr.set_element(env, idx, &s)?;
+    }
+    Ok(arr)
+}
+
 /// Allocates a Java `byte[]` populated from `bytes`.
 ///
 /// # Errors
@@ -255,7 +273,7 @@ pub const fn color_params_from_codes(
 }
 
 /// Serializable DTO representing a [`LinkDestination`](rupdf_display::Destination) or target.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkTargetDto {
     /// Target kind: `"internal"`, `"uri"`, `"file"`, `"attachment"`, `"named"`, `"command"`, `"launch"`, `"script"`.
     pub kind: String,
@@ -392,6 +410,33 @@ impl LinkTargetDto {
             },
         }
     }
+    /// Converts this DTO back into a [`LinkTarget`].
+    #[must_use]
+    pub fn to_link_target(&self) -> Option<LinkTarget> {
+        match self.kind.as_str() {
+            "internal" => {
+                let page = self.page?;
+                let view = match self.view.as_deref().unwrap_or("fit") {
+                    "xyz" => DestinationView::Position {
+                        x: self.x,
+                        y: self.y,
+                        zoom: self.zoom,
+                    },
+                    "fith" | "fitbh" => DestinationView::FitWidth(self.y),
+                    "fitv" | "fitbv" => DestinationView::FitHeight(self.x),
+                    "fitr" => {
+                        let a = self.area.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                        DestinationView::FitArea(rect_from_coords(a[0], a[1], a[2], a[3]))
+                    }
+                    _ => DestinationView::Fit,
+                };
+                Some(LinkTarget::Internal(Destination { page, view }))
+            }
+            "uri" => self.uri.clone().map(LinkTarget::Uri),
+            "named" => self.uri.clone().map(LinkTarget::Named),
+            _ => self.uri.clone().map(LinkTarget::Uri),
+        }
+    }
 }
 
 /// Serializable DTO for a page [`Link`].
@@ -430,22 +475,31 @@ impl LinkDto {
 }
 
 /// Serializable DTO for a document [`OutlineItem`] tree.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutlineDto {
     /// Display title.
     pub title: String,
     /// Optional target.
     pub target: Option<LinkTargetDto>,
     /// Whether children are initially expanded.
+    #[serde(default = "default_true")]
     pub open: bool,
     /// Bold flag.
+    #[serde(default)]
     pub bold: bool,
     /// Italic flag.
+    #[serde(default)]
     pub italic: bool,
     /// Optional RGB color `[r, g, b]`.
+    #[serde(default)]
     pub color: Option<[f32; 3]>,
     /// Child outline items.
+    #[serde(default)]
     pub children: Vec<Self>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl OutlineDto {
@@ -460,6 +514,20 @@ impl OutlineDto {
             italic: item.italic,
             color: item.color,
             children: item.children.iter().map(Self::from_item).collect(),
+        }
+    }
+
+    /// Converts an [`OutlineDto`] back into an [`OutlineItem`].
+    #[must_use]
+    pub fn to_item(&self) -> OutlineItem {
+        OutlineItem {
+            title: self.title.clone(),
+            target: self.target.as_ref().and_then(LinkTargetDto::to_link_target),
+            open: self.open,
+            bold: self.bold,
+            italic: self.italic,
+            color: self.color,
+            children: self.children.iter().map(Self::to_item).collect(),
         }
     }
 }

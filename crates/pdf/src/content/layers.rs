@@ -438,6 +438,59 @@ impl LayerState {
         self.audience = audience;
     }
 
+    /// Sets the active magnification (`1.0` = `100%`) used when evaluating `/Usage` `/Zoom`
+    /// dictionaries.
+    pub fn set_zoom(&mut self, zoom: Option<f32>) {
+        self.audience.zoom = zoom.filter(|z| z.is_finite() && *z > 0.0);
+    }
+
+    /// Sets the ordered BCP 47 reader language preferences used when evaluating `/Usage`
+    /// `/Language` dictionaries.
+    pub fn set_languages(&mut self, languages: Vec<String>) {
+        self.audience.languages = languages;
+    }
+
+    /// Populates [`LayerAudience::languages`] from the process environment locale (`LANGUAGE`,
+    /// `LC_ALL`, `LC_MESSAGES`, `LANG`) when no explicit reader languages have been set yet.
+    pub fn apply_system_locale(&mut self) {
+        if self.audience.languages.is_empty() {
+            self.audience.languages = Self::system_locale_languages();
+        }
+    }
+
+    /// Extracts normalized BCP 47 language preferences (such as `["de-AT", "de"]`) from standard
+    /// system locale environment variables.
+    #[must_use]
+    pub fn system_locale_languages() -> Vec<String> {
+        let mut raw_values = Vec::new();
+        for key in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Some(val) = std::env::var_os(key) {
+                let text = val.to_string_lossy();
+                if !text.is_empty() {
+                    raw_values.push(text.into_owned());
+                }
+            }
+        }
+        parse_locale_tags(raw_values.iter().map(String::as_str))
+    }
+
+    /// Returns the effective visibility of layer `id` under `usage` after applying `/Usage` rules
+    /// (`Zoom`, `Language`, `View`, `Print`, `Export`), or `None` if `id` is not a layer.
+    #[must_use]
+    pub fn effective_visibility(
+        &self,
+        file: &File,
+        id: ObjRef,
+        usage: Usage,
+    ) -> Option<LayerVisibility> {
+        let is_on = self.for_usage(file, usage).is_on(id)?;
+        Some(if is_on {
+            LayerVisibility::Shown
+        } else {
+            LayerVisibility::Hidden
+        })
+    }
+
     /// Returns whether content is drawn that belongs to `membership`: a layer, or a membership
     /// dictionary that combines several.
     #[must_use]
@@ -479,12 +532,13 @@ impl LayerState {
         usage: Usage,
         on: &mut [bool],
     ) {
-        let event = match usage {
-            Usage::View => "View",
-            Usage::Print => "Print",
-            Usage::Export => "Export",
+        let (event, implicit_categories): (&str, &[&str]) = match usage {
+            Usage::View => ("View", &["View", "Zoom", "Language", "User"]),
+            Usage::Print => ("Print", &["Print"]),
+            Usage::Export => ("Export", &["Export"]),
         };
         let mut advice: HashMap<usize, bool> = HashMap::new();
+        let mut covered_categories: HashSet<Name> = HashSet::new();
         for rule in configuration
             .rules
             .iter()
@@ -496,6 +550,7 @@ impl LayerState {
                 .filter_map(|id| self.layers.position(*id))
                 .collect();
             for category in &rule.categories {
+                covered_categories.insert(category.clone());
                 for (at, is_on) in self.advise(file, &groups, category) {
                     // One reason to hide a layer is enough.
                     advice
@@ -503,6 +558,21 @@ impl LayerState {
                         .and_modify(|known| *known &= is_on)
                         .or_insert(is_on);
                 }
+            }
+        }
+        // When `/AS` omits a rule for a standard usage category, evaluate any explicit `/Usage`
+        // entries on the OCG dictionaries themselves for that category.
+        let all_groups: Vec<usize> = (0..self.layers.layers.len()).collect();
+        for &cat_str in implicit_categories {
+            let category = Name::new(cat_str);
+            if covered_categories.contains(&category) {
+                continue;
+            }
+            for (at, is_on) in self.advise(file, &all_groups, &category) {
+                advice
+                    .entry(at)
+                    .and_modify(|known| *known &= is_on)
+                    .or_insert(is_on);
             }
         }
         for (at, is_on) in advice {
@@ -611,6 +681,48 @@ impl LayerState {
         }
         Vec::new()
     }
+}
+
+/// Normalizes POSIX / IETF locale strings (such as `"de_AT.UTF-8:en_US"`) into ordered BCP 47
+/// language tags (`["de-AT", "de", "en-US", "en"]`).
+fn parse_locale_tags<'a>(inputs: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.is_empty()
+            && !tags
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&candidate))
+        {
+            tags.push(candidate);
+        }
+    };
+    for input in inputs {
+        for raw in input.split(':') {
+            let trimmed = raw.trim();
+            let base = trimmed.split(['.', '@']).next().unwrap_or(trimmed).trim();
+            if base.is_empty()
+                || base.eq_ignore_ascii_case("C")
+                || base.eq_ignore_ascii_case("POSIX")
+            {
+                continue;
+            }
+            let normalized = base.replace('_', "-");
+            if !normalized
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                continue;
+            }
+            let primary = normalized
+                .split('-')
+                .next()
+                .unwrap_or(&normalized)
+                .to_ascii_lowercase();
+            push_unique(normalized);
+            push_unique(primary);
+        }
+    }
+    tags
 }
 
 /// Returns whether a layer has an effect. Without an intent, both sides mean `View`.
@@ -833,5 +945,71 @@ mod tests {
         state.apply(&[(id(12), LayerSwitch::Toggle)], RadioGroups::Ignore);
         assert_eq!(state.visibility(id(13)), Some(LayerVisibility::Shown));
         assert_eq!(state.visibility(id(12)), Some(LayerVisibility::Shown));
+    }
+
+    #[test]
+    fn zoom_export_view_and_locale_usage_evaluate_even_without_as_array() {
+        let file = file_with(
+            "/OCProperties << /OCGs [10 0 R 11 0 R 12 0 R 13 0 R] /D << /BaseState /ON >> >>",
+            &[
+                (
+                    10,
+                    "<< /Type /OCG /Name (Detail) /Usage << /Zoom << /min 1.5 /max 3.0 >> >> >>",
+                ),
+                (
+                    11,
+                    "<< /Type /OCG /Name (NoExport) /Usage << /Export << /ExportState /OFF >> /View << /ViewState /ON >> >> >>",
+                ),
+                (
+                    12,
+                    "<< /Type /OCG /Name (English) /Usage << /Language << /Lang (en) /Preferred /ON >> >> >>",
+                ),
+                (
+                    13,
+                    "<< /Type /OCG /Name (German) /Usage << /Language << /Lang (de) /Preferred /ON >> >> >>",
+                ),
+            ],
+        );
+        let mut state = LayerState::new(Arc::new(Layers::read(&file)));
+
+        // Zoom at 1.0x hides Detail (`min 1.5`); zoom at 2.0x shows Detail; zoom at 3.5x hides it (`max 3.0`).
+        state.set_zoom(Some(1.0));
+        assert_eq!(
+            state.effective_visibility(&file, id(10), Usage::View),
+            Some(LayerVisibility::Hidden)
+        );
+        state.set_zoom(Some(2.0));
+        assert_eq!(
+            state.effective_visibility(&file, id(10), Usage::View),
+            Some(LayerVisibility::Shown)
+        );
+        state.set_zoom(Some(3.5));
+        assert_eq!(
+            state.effective_visibility(&file, id(10), Usage::View),
+            Some(LayerVisibility::Hidden)
+        );
+
+        // Export vs View usage states.
+        assert_eq!(
+            state.effective_visibility(&file, id(11), Usage::View),
+            Some(LayerVisibility::Shown)
+        );
+        assert_eq!(
+            state.effective_visibility(&file, id(11), Usage::Export),
+            Some(LayerVisibility::Hidden)
+        );
+
+        // Locale parsing & Language usage evaluation.
+        let parsed = parse_locale_tags(["de_AT.UTF-8:en_US", "C.UTF-8"]);
+        assert_eq!(parsed, ["de-AT", "de", "en-US", "en"]);
+        state.set_languages(parsed);
+        assert_eq!(
+            state.effective_visibility(&file, id(13), Usage::View),
+            Some(LayerVisibility::Shown)
+        );
+        assert_eq!(
+            state.effective_visibility(&file, id(12), Usage::View),
+            Some(LayerVisibility::Hidden)
+        );
     }
 }

@@ -4,26 +4,31 @@
 
 use std::sync::{Arc, Mutex};
 
-use rupdf_codec::image::encode::{jpeg as encode_jpeg, png as encode_png};
+use rupdf_codec::image::encode::{
+    jpeg as encode_jpeg, pam as encode_pam, png as encode_png, pnm as encode_pnm,
+};
 use rupdf_codec::image::{AlphaMode, DecodeOptions, ImageData, SampleModel, decode_image};
 use rupdf_color::{
     BlackPoint, ColorParams as CoreColorParams, ColorSpace as CoreColorSpace, ColorSpaceKind,
     Overprint, RenderingIntent,
 };
 use rupdf_core::{
-    CancelToken, ColorRgba8, IntRect, Limits, Matrix, Path as CorePath, PathSegment, Point, Rect,
+    CancelToken, ColorRgba8, IntRect, Limits, Matrix, Path as CorePath, PathSegment, Point, Quad,
+    Rect,
 };
 use rupdf_display::{
-    BlendMode, BoundsDevice, ColorFunction, Device as CoreDevice, DisplayList as CoreDisplayList,
-    DisplayListBuilder, Event, FillRule, Group, Image as CoreImage, ImageKind, ImageRequest,
-    ImageSource, ImageSourceError, LineCap, LineJoin, Paint, Raster, RasterSamples, Shading,
-    ShadingKind, StrokeStyle, Text as CoreText, TextFont, TextSpan,
+    Backdrop, BlendMode, BoundsDevice, ColorFunction, Device as CoreDevice,
+    DisplayList as CoreDisplayList, DisplayListBuilder, Event, FillRule, Group, Image as CoreImage,
+    ImageKind, ImageRequest, ImageSource, ImageSourceError, LineCap, LineJoin, Mask, MaskKind,
+    Paint, Raster, RasterSamples, Shading, ShadingKind, StrokeStyle, StructureRole,
+    Text as CoreText, TextFont, TextSpan, Tile,
 };
 use rupdf_font::{Font as CoreFont, FontLibrary, GlyphId, WritingMode};
 use rupdf_output::{DocumentWriter as CoreDocumentWriter, OutputError, PageExtras};
 use rupdf_render::{
     AlphaChannel, Background, Depth, PixelFormat, Pixmap as CorePixmap, RasterDevice,
-    RenderOptions, Samples,
+    RenderOptions, Samples, autowarp as render_autowarp, deskew as render_deskew,
+    warp as render_warp,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -518,6 +523,145 @@ impl Pixmap {
     pub fn as_jpeg(&self, quality: u8) -> Result<Vec<u8>, JsError> {
         self.as_jpeg_inner(quality).map_err(to_js_error)
     }
+
+    /// Encodes the pixmap as PAM (`P7`) bytes (`Uint8Array`).
+    #[wasm_bindgen(js_name = asPAM)]
+    pub fn as_pam(&self) -> Result<Vec<u8>, JsError> {
+        self.as_pam_inner().map_err(to_js_error)
+    }
+
+    /// Encodes the pixmap as PNM (`P5` gray or `P6` RGB) bytes (`Uint8Array`).
+    #[wasm_bindgen(js_name = asPNM)]
+    pub fn as_pnm(&self) -> Result<Vec<u8>, JsError> {
+        self.as_pnm_inner().map_err(to_js_error)
+    }
+
+    /// Clears the pixmap with an explicit 8-bit gray value (`0..=255`).
+    #[wasm_bindgen(js_name = clearWithValue)]
+    pub fn clear_with_value(&mut self, value: i32) {
+        self.clear(value.clamp(0, 255));
+    }
+
+    /// Returns the `ColorSpace` of this pixmap.
+    #[wasm_bindgen(js_name = getColorSpace)]
+    #[must_use]
+    pub fn color_space(&self) -> ColorSpace {
+        let space = self
+            .inner
+            .lock()
+            .expect("pixmap lock poisoned")
+            .color_space()
+            .clone();
+        ColorSpace { inner: space }
+    }
+
+    /// Returns horizontal DPI resolution.
+    #[wasm_bindgen(js_name = getXResolution)]
+    #[must_use]
+    pub fn x_resolution(&self) -> f32 {
+        self.inner
+            .lock()
+            .expect("pixmap lock poisoned")
+            .resolution()
+            .0
+    }
+
+    /// Returns vertical DPI resolution.
+    #[wasm_bindgen(js_name = getYResolution)]
+    #[must_use]
+    pub fn y_resolution(&self) -> f32 {
+        self.inner
+            .lock()
+            .expect("pixmap lock poisoned")
+            .resolution()
+            .1
+    }
+
+    /// Returns `[xres, yres]` DPI resolution.
+    #[wasm_bindgen(js_name = getResolution)]
+    #[must_use]
+    pub fn resolution(&self) -> Vec<f32> {
+        let (rx, ry) = self
+            .inner
+            .lock()
+            .expect("pixmap lock poisoned")
+            .resolution();
+        vec![rx, ry]
+    }
+
+    /// Reads one 8-bit sample at `(x, y)` (relative to `(0, 0)` of the pixmap) and `channel`.
+    #[wasm_bindgen(js_name = getSample)]
+    pub fn get_sample(&self, x: i32, y: i32, channel: usize) -> Result<u8, JsError> {
+        self.get_sample_inner(x, y, channel).map_err(to_js_error)
+    }
+
+    /// Sets one 8-bit sample at `(x, y)` (relative to `(0, 0)` of the pixmap) and `channel`.
+    #[wasm_bindgen(js_name = setSample)]
+    pub fn set_sample(&mut self, x: i32, y: i32, channel: usize, value: u8) -> Result<(), JsError> {
+        self.set_sample_inner(x, y, channel, value)
+            .map_err(to_js_error)
+    }
+
+    /// Reads all 8-bit channel values of pixel `(x, y)` (relative to `(0, 0)` of the pixmap).
+    #[wasm_bindgen(js_name = getPixel)]
+    #[must_use]
+    pub fn get_pixel(&self, x: i32, y: i32) -> Vec<u8> {
+        self.get_pixel_inner(x, y)
+    }
+
+    /// Detects text-line skew up to 15 degrees and returns a straightened `Pixmap`.
+    pub fn deskew(&self) -> Result<Self, JsError> {
+        self.deskew_inner().map_err(to_js_error)
+    }
+
+    /// Detects a photographed page quad and perspective-rectifies it into a flat `Pixmap`, or
+    /// returns `None` (`undefined` in JS) when no page quad is detected.
+    pub fn autowarp(&self) -> Result<Option<Self>, JsError> {
+        self.autowarp_inner().map_err(to_js_error)
+    }
+
+    /// Resamples this pixmap to `(dst_width, dst_height)` pixels.
+    pub fn scale(&self, dst_width: u32, dst_height: u32) -> Result<Self, JsError> {
+        self.scale_inner(dst_width, dst_height).map_err(to_js_error)
+    }
+
+    /// Shrinks this pixmap by averaging `2^shift x 2^shift` pixel blocks.
+    pub fn subsample(&self, shift: u8) -> Result<Self, JsError> {
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        Ok(Self::from_core(
+            guard.subsample(shift).map_err(|e| to_js_error(e.into()))?,
+        ))
+    }
+
+    /// Crops this pixmap to integer rectangle `[x0, y0, x1, y1]`.
+    pub fn crop(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Result<Self, JsError> {
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        Ok(Self::from_core(
+            guard
+                .crop(IntRect::new(x0, y0, x1, y1))
+                .map_err(|e| to_js_error(e.into()))?,
+        ))
+    }
+
+    /// Returns an opaque copy of this pixmap composited over white paper without alpha.
+    #[wasm_bindgen(js_name = toOpaque)]
+    pub fn to_opaque(&self) -> Result<Self, JsError> {
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        Ok(Self::from_core(
+            guard.to_opaque().map_err(|e| to_js_error(e.into()))?,
+        ))
+    }
+
+    /// Converts this pixmap to `color_space` with optional `alpha` channel.
+    #[wasm_bindgen(js_name = convertToColorSpace)]
+    pub fn convert_to_color_space(
+        &self,
+        color_space: &ColorSpace,
+        alpha: bool,
+    ) -> Result<Self, JsError> {
+        self.convert_to_color_space_inner(color_space, alpha)
+            .map_err(to_js_error)
+    }
 }
 
 impl Pixmap {
@@ -605,6 +749,241 @@ impl Pixmap {
         };
         let img = pixmap_to_image_data(&opaque)?;
         Ok(encode_jpeg(&img, quality.clamp(1, 100))?)
+    }
+
+    /// Encodes the pixmap as PAM (`P7`) bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if encoding fails.
+    pub fn as_pam_inner(&self) -> WasmResult<Vec<u8>> {
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        let img = pixmap_to_image_data(&guard)?;
+        Ok(encode_pam(&img)?)
+    }
+
+    /// Encodes the pixmap as PNM (`P5` or `P6`) bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if encoding fails.
+    pub fn as_pnm_inner(&self) -> WasmResult<Vec<u8>> {
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        let base = if matches!(
+            guard.color_space().kind(),
+            ColorSpaceKind::Gray | ColorSpaceKind::Rgb
+        ) {
+            guard.clone()
+        } else {
+            guard.convert(&CoreColorSpace::device_rgb(), CoreColorParams::default())?
+        };
+        let opaque = if base.has_alpha() {
+            base.to_opaque()?
+        } else {
+            base
+        };
+        let img = pixmap_to_image_data(&opaque)?;
+        Ok(encode_pnm(&img)?)
+    }
+
+    /// Reads one 8-bit sample at `(x, y)` (0-based within width/height) and `channel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError::InvalidArgument`] if `(x, y, channel)` is out of bounds.
+    pub fn get_sample_inner(&self, x: i32, y: i32, channel: usize) -> WasmResult<u8> {
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        let area = guard.area();
+        if x < 0 || y < 0 || (x as u32) >= guard.width() || (y as u32) >= guard.height() {
+            return Err(WasmError::InvalidArgument(format!(
+                "pixel ({x}, {y}) out of bounds ({}x{})",
+                guard.width(),
+                guard.height()
+            )));
+        }
+        let channels = guard.channels();
+        if channel >= channels {
+            return Err(WasmError::InvalidArgument(format!(
+                "channel {channel} out of range (channels={channels})"
+            )));
+        }
+        let col = (x as usize) * channels + channel;
+        let abs_y = area.y0 + y;
+        if let Some(row) = guard.row_8(abs_y) {
+            return Ok(row[col]);
+        }
+        if let Some(row) = guard.row_16(abs_y) {
+            return Ok((row[col] >> 8) as u8);
+        }
+        Err(WasmError::InvalidArgument(
+            "unable to read pixmap row".into(),
+        ))
+    }
+
+    /// Mutates one 8-bit sample at `(x, y)` (0-based within width/height) and `channel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if `(x, y, channel)` is out of bounds.
+    pub fn set_sample_inner(
+        &mut self,
+        x: i32,
+        y: i32,
+        channel: usize,
+        value: u8,
+    ) -> WasmResult<()> {
+        let mut guard = self.inner.lock().expect("pixmap lock poisoned");
+        if x < 0 || y < 0 || (x as u32) >= guard.width() || (y as u32) >= guard.height() {
+            return Err(WasmError::InvalidArgument(format!(
+                "pixel ({x}, {y}) out of bounds ({}x{})",
+                guard.width(),
+                guard.height()
+            )));
+        }
+        let channels = guard.channels();
+        if channel >= channels {
+            return Err(WasmError::InvalidArgument(format!(
+                "channel {channel} out of range (channels={channels})"
+            )));
+        }
+        let eight = if guard.format().depth == Depth::Eight {
+            guard.clone()
+        } else {
+            guard.to_depth(Depth::Eight)?
+        };
+        let area = eight.area();
+        let format = eight.format().clone();
+        let stride = eight.stride();
+        let res = eight.resolution();
+        let idx = (y as usize) * stride + (x as usize) * channels + channel;
+        let Samples::Eight(mut buf) = eight.into_samples() else {
+            return Err(WasmError::InvalidArgument("expected 8-bit samples".into()));
+        };
+        if let Some(slot) = buf.get_mut(idx) {
+            *slot = value;
+        }
+        let mut updated = CorePixmap::from_samples(area, format, stride, Samples::Eight(buf))?;
+        updated.set_resolution(res);
+        *guard = updated;
+        self.rgba_cache.clear();
+        Ok(())
+    }
+
+    /// Reads all 8-bit channels of pixel `(x, y)` (0-based within width/height).
+    #[must_use]
+    pub fn get_pixel_inner(&self, x: i32, y: i32) -> Vec<u8> {
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        if x < 0 || y < 0 || (x as u32) >= guard.width() || (y as u32) >= guard.height() {
+            return Vec::new();
+        }
+        let channels = guard.channels();
+        let start = (x as usize) * channels;
+        let abs_y = guard.area().y0 + y;
+        if let Some(row) = guard.row_8(abs_y) {
+            return row
+                .get(start..start + channels)
+                .unwrap_or_default()
+                .to_vec();
+        }
+        if let Some(row) = guard.row_16(abs_y) {
+            return row
+                .get(start..start + channels)
+                .unwrap_or_default()
+                .iter()
+                .map(|v| (v >> 8) as u8)
+                .collect();
+        }
+        Vec::new()
+    }
+
+    /// Pure-Rust deskew helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if deskewing fails.
+    pub fn deskew_inner(&self) -> WasmResult<Self> {
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        Ok(Self::from_core(render_deskew(&guard)?))
+    }
+
+    /// Pure-Rust autowarp helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if detection or perspective rectification fails.
+    pub fn autowarp_inner(&self) -> WasmResult<Option<Self>> {
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        Ok(render_autowarp(&guard)?.map(Self::from_core))
+    }
+
+    /// Pure-Rust scaling helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if dimensions are zero or exceed memory limits.
+    pub fn scale_inner(&self, dst_width: u32, dst_height: u32) -> WasmResult<Self> {
+        if dst_width == 0 || dst_height == 0 {
+            return Err(WasmError::InvalidArgument(
+                "scaled pixmap width and height must be positive".into(),
+            ));
+        }
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        let a = guard.area();
+        let quad = Quad {
+            ul: Point::new(a.x0 as f32, a.y0 as f32),
+            ur: Point::new(a.x1 as f32, a.y0 as f32),
+            ll: Point::new(a.x0 as f32, a.y1 as f32),
+            lr: Point::new(a.x1 as f32, a.y1 as f32),
+        };
+        Ok(Self::from_core(render_warp(
+            &guard, &quad, dst_width, dst_height,
+        )?))
+    }
+
+    /// Pure-Rust color-space conversion helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if conversion fails.
+    pub fn convert_to_color_space_inner(
+        &self,
+        color_space: &ColorSpace,
+        alpha: bool,
+    ) -> WasmResult<Self> {
+        let guard = self.inner.lock().expect("pixmap lock poisoned");
+        let converted = guard.convert(&color_space.core_space(), CoreColorParams::default())?;
+        if !alpha && converted.has_alpha() {
+            return Ok(Self::from_core(converted.to_opaque()?));
+        }
+        if alpha && !converted.has_alpha() {
+            let eight = if converted.format().depth == Depth::Eight {
+                converted
+            } else {
+                converted.to_depth(Depth::Eight)?
+            };
+            let src_ch = eight.channels();
+            let dst_ch = src_ch + 1;
+            let w = eight.width() as usize;
+            let h = eight.height() as usize;
+            let mut out = Vec::with_capacity(w * h * dst_ch);
+            for y in eight.area().y0..eight.area().y1 {
+                if let Some(row) = eight.row_8(y) {
+                    for px in row.chunks_exact(src_ch) {
+                        out.extend_from_slice(px);
+                        out.push(255);
+                    }
+                }
+            }
+            let fmt = eight
+                .format()
+                .clone()
+                .with_alpha(AlphaChannel::Premultiplied);
+            let mut with_alpha =
+                CorePixmap::from_samples(eight.area(), fmt, w * dst_ch, Samples::Eight(out))?;
+            with_alpha.set_resolution(eight.resolution());
+            return Ok(Self::from_core(with_alpha));
+        }
+        Ok(Self::from_core(converted))
     }
 }
 
@@ -702,6 +1081,21 @@ impl Font {
         };
         self.inner.advance(GlyphId(glyph_id), mode)
     }
+
+    /// Measures the total horizontal advance of `text` at `font_size` points.
+    #[wasm_bindgen(js_name = measureText)]
+    #[must_use]
+    pub fn measure_text(&self, text: &str, font_size: f32) -> f32 {
+        let mut total = 0.0_f32;
+        for ch in text.chars() {
+            let adv = self
+                .inner
+                .glyph_for_char(ch)
+                .map_or(0.5, |gid| self.inner.advance(gid, WritingMode::Horizontal));
+            total += adv * font_size;
+        }
+        total
+    }
 }
 
 impl Font {
@@ -784,6 +1178,35 @@ impl Image {
     #[wasm_bindgen(js_name = toPixmap)]
     pub fn to_pixmap(&self) -> Result<Pixmap, JsError> {
         self.to_pixmap_inner().map_err(to_js_error)
+    }
+
+    /// Returns the number of color components in this image.
+    #[wasm_bindgen(js_name = getNumberOfComponents)]
+    #[must_use]
+    pub fn number_of_components(&self) -> usize {
+        self.inner
+            .color_space()
+            .map_or(1, CoreColorSpace::components)
+    }
+
+    /// Returns the `ColorSpace` of this image, defaulting to `DeviceGray` for stencil masks.
+    #[wasm_bindgen(js_name = getColorSpace)]
+    #[must_use]
+    pub fn color_space(&self) -> ColorSpace {
+        ColorSpace {
+            inner: self
+                .inner
+                .color_space()
+                .cloned()
+                .unwrap_or_else(CoreColorSpace::device_gray),
+        }
+    }
+
+    /// Returns whether this image is a stencil mask.
+    #[wasm_bindgen(js_name = getMask)]
+    #[must_use]
+    pub fn is_mask(&self) -> bool {
+        self.inner.color_space().is_none()
     }
 }
 
@@ -1107,6 +1530,60 @@ impl StrokeState {
     pub fn line_width(&self) -> f32 {
         self.inner.width
     }
+
+    /// Returns start line-cap code (`0`=Butt, `1`=Round, `2`=Square, `3`=Triangle).
+    #[wasm_bindgen(js_name = getStartCap)]
+    #[must_use]
+    pub fn start_cap(&self) -> i32 {
+        line_cap_to_code(self.inner.start_cap)
+    }
+
+    /// Returns dash line-cap code (`0`=Butt, `1`=Round, `2`=Square, `3`=Triangle).
+    #[wasm_bindgen(js_name = getDashCap)]
+    #[must_use]
+    pub fn dash_cap(&self) -> i32 {
+        line_cap_to_code(self.inner.dash_cap)
+    }
+
+    /// Returns end line-cap code (`0`=Butt, `1`=Round, `2`=Square, `3`=Triangle).
+    #[wasm_bindgen(js_name = getEndCap)]
+    #[must_use]
+    pub fn end_cap(&self) -> i32 {
+        line_cap_to_code(self.inner.end_cap)
+    }
+
+    /// Returns line-join code (`0`=Miter, `1`=Round, `2`=Bevel, `3`=`MiterClip`).
+    #[wasm_bindgen(js_name = getLineJoin)]
+    #[must_use]
+    pub fn line_join(&self) -> i32 {
+        match self.inner.join {
+            LineJoin::Miter => 0,
+            LineJoin::Round => 1,
+            LineJoin::Bevel => 2,
+            LineJoin::MiterClip => 3,
+        }
+    }
+
+    /// Returns miter limit.
+    #[wasm_bindgen(js_name = getMiterLimit)]
+    #[must_use]
+    pub fn miter_limit(&self) -> f32 {
+        self.inner.miter_limit
+    }
+
+    /// Returns dash phase offset in points.
+    #[wasm_bindgen(js_name = getDashPhase)]
+    #[must_use]
+    pub fn dash_phase(&self) -> f32 {
+        self.inner.dash_phase
+    }
+
+    /// Returns dash array pattern.
+    #[wasm_bindgen(js_name = getDashes)]
+    #[must_use]
+    pub fn dashes(&self) -> Vec<f32> {
+        self.inner.dashes.to_vec()
+    }
 }
 
 impl StrokeState {
@@ -1390,6 +1867,283 @@ impl Device {
             .map_err(to_js_error)
     }
 
+    /// Pushes a path clipping region onto the clip stack (balanced by [`Self::pop_clip`]).
+    #[wasm_bindgen(js_name = clipPath)]
+    pub fn clip_path(&self, path: &Path, even_odd: bool, ctm: &[f32]) -> Result<(), JsError> {
+        let event = Event::ClipPath {
+            path: Arc::new(path.core_path()),
+            rule: if even_odd {
+                FillRule::EvenOdd
+            } else {
+                FillRule::NonZero
+            },
+            transform: matrix_from_slice(ctm),
+        };
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Pushes a stroked-path clipping region onto the clip stack (balanced by [`Self::pop_clip`]).
+    #[wasm_bindgen(js_name = clipStrokePath)]
+    pub fn clip_stroke_path(
+        &self,
+        path: &Path,
+        stroke: &StrokeState,
+        ctm: &[f32],
+    ) -> Result<(), JsError> {
+        let event = Event::ClipStrokePath {
+            path: Arc::new(path.core_path()),
+            style: stroke.core_style(),
+            transform: matrix_from_slice(ctm),
+        };
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Strokes positioned glyph outlines.
+    #[wasm_bindgen(js_name = strokeText)]
+    pub fn stroke_text(
+        &self,
+        text: &Text,
+        stroke: &StrokeState,
+        ctm: &[f32],
+        color_space: &ColorSpace,
+        color: &[f32],
+        alpha: f32,
+    ) -> Result<(), JsError> {
+        let paint = Paint::new(color_space.core_space(), color.to_vec()).with_alpha(alpha);
+        let event = Event::StrokeText {
+            text: Arc::new(text.core_text()),
+            style: stroke.core_style(),
+            transform: matrix_from_slice(ctm),
+            paint,
+        };
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Clips to filled glyph outlines (balanced by [`Self::pop_clip`]).
+    #[wasm_bindgen(js_name = clipText)]
+    pub fn clip_text(&self, text: &Text, ctm: &[f32]) -> Result<(), JsError> {
+        let event = Event::ClipText {
+            text: Arc::new(text.core_text()),
+            transform: matrix_from_slice(ctm),
+        };
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Clips to stroked glyph outlines (balanced by [`Self::pop_clip`]).
+    #[wasm_bindgen(js_name = clipStrokeText)]
+    pub fn clip_stroke_text(
+        &self,
+        text: &Text,
+        stroke: &StrokeState,
+        ctm: &[f32],
+    ) -> Result<(), JsError> {
+        let event = Event::ClipStrokeText {
+            text: Arc::new(text.core_text()),
+            style: stroke.core_style(),
+            transform: matrix_from_slice(ctm),
+        };
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Emits invisible searchable text (`Tr = 3`).
+    #[wasm_bindgen(js_name = ignoreText)]
+    pub fn ignore_text(&self, text: &Text, ctm: &[f32]) -> Result<(), JsError> {
+        let event = Event::IgnoreText {
+            text: Arc::new(text.core_text()),
+            transform: matrix_from_slice(ctm),
+        };
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Paints a solid color through an image mask / stencil.
+    #[wasm_bindgen(js_name = fillImageMask)]
+    pub fn fill_image_mask(
+        &self,
+        image: &Image,
+        ctm: &[f32],
+        color_space: &ColorSpace,
+        color: &[f32],
+        alpha: f32,
+    ) -> Result<(), JsError> {
+        let paint = Paint::new(color_space.core_space(), color.to_vec()).with_alpha(alpha);
+        let event = Event::FillStencil {
+            image: image.core_image(),
+            transform: matrix_from_slice(ctm),
+            paint,
+        };
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Clips to an image mask / stencil (balanced by [`Self::pop_clip`]).
+    #[wasm_bindgen(js_name = clipImageMask)]
+    pub fn clip_image_mask(&self, image: &Image, ctm: &[f32]) -> Result<(), JsError> {
+        let event = Event::ClipStencil {
+            image: image.core_image(),
+            transform: matrix_from_slice(ctm),
+        };
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Begins recording a soft mask (finished by [`Self::end_mask`] and popped by [`Self::pop_clip`]).
+    #[wasm_bindgen(js_name = beginMask)]
+    pub fn begin_mask(
+        &self,
+        area: &[f32],
+        luminosity: bool,
+        color_space: Option<ColorSpace>,
+        background: &[f32],
+    ) -> Result<(), JsError> {
+        let kind = if luminosity {
+            let backdrop = color_space.map(|cs| Backdrop {
+                space: cs.core_space(),
+                components: Arc::from(background.to_vec()),
+            });
+            MaskKind::Luminosity(backdrop)
+        } else {
+            MaskKind::Alpha
+        };
+        let event = Event::BeginMask(Arc::new(Mask {
+            area: rect_from_slice(area),
+            transform: Matrix::IDENTITY,
+            kind,
+            transfer: None,
+        }));
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Finishes recording the soft mask and activates it as a clip.
+    #[wasm_bindgen(js_name = endMask)]
+    pub fn end_mask(&self) -> Result<(), JsError> {
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&Event::EndMask)
+            .map_err(to_js_error)
+    }
+
+    /// Begins recording a repeating tiling pattern cell.
+    #[wasm_bindgen(js_name = beginTile)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches WASM Device.beginTile JS signature"
+    )]
+    pub fn begin_tile(
+        &self,
+        view: &[f32],
+        bbox: &[f32],
+        xstep: f32,
+        ystep: f32,
+        ctm: &[f32],
+        id: u32,
+    ) -> Result<(), JsError> {
+        let event = Event::BeginTile(Arc::new(Tile {
+            area: rect_from_slice(view),
+            cell: rect_from_slice(bbox),
+            x_step: xstep,
+            y_step: ystep,
+            transform: matrix_from_slice(ctm),
+            id: u64::from(id),
+        }));
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Finishes and tiles the active pattern cell.
+    #[wasm_bindgen(js_name = endTile)]
+    pub fn end_tile(&self) -> Result<(), JsError> {
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&Event::EndTile)
+            .map_err(to_js_error)
+    }
+
+    /// Begins an optional-content layer span.
+    #[wasm_bindgen(js_name = beginLayer)]
+    pub fn begin_layer(&self, name: &str) -> Result<(), JsError> {
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&Event::BeginLayer(Arc::from(name)))
+            .map_err(to_js_error)
+    }
+
+    /// Ends the most recent optional-content layer span.
+    #[wasm_bindgen(js_name = endLayer)]
+    pub fn end_layer(&self) -> Result<(), JsError> {
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&Event::EndLayer)
+            .map_err(to_js_error)
+    }
+
+    /// Begins a tagged structure element (`standard` role name, `raw` tag name, sibling `index`).
+    #[wasm_bindgen(js_name = beginStructure)]
+    pub fn begin_structure(&self, standard: &str, raw: &str, index: u32) -> Result<(), JsError> {
+        let role = StructureRole::from_name(standard).or_else(|| StructureRole::from_name(raw));
+        let tag_name = if raw.is_empty() { standard } else { raw };
+        let event = Event::BeginStructure {
+            role,
+            name: Arc::from(tag_name),
+            index,
+        };
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&event)
+            .map_err(to_js_error)
+    }
+
+    /// Ends the most recent tagged structure element.
+    #[wasm_bindgen(js_name = endStructure)]
+    pub fn end_structure(&self) -> Result<(), JsError> {
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .send_event(&Event::EndStructure)
+            .map_err(to_js_error)
+    }
+
     /// Flushes and finalizes this device.
     pub fn close(&self) -> Result<(), JsError> {
         self.close_inner().map_err(to_js_error)
@@ -1583,6 +2337,15 @@ pub(crate) fn writer_page_device(
     })))
 }
 
+const fn line_cap_to_code(cap: LineCap) -> i32 {
+    match cap {
+        LineCap::Butt => 0,
+        LineCap::Round => 1,
+        LineCap::Square => 2,
+        LineCap::Triangle => 3,
+    }
+}
+
 fn blend_mode_from_code(code: i32) -> BlendMode {
     match code {
         1 => BlendMode::Multiply,
@@ -1735,6 +2498,24 @@ mod tests {
         assert_eq!(&rgba[..4], &[255, 255, 255, 255]);
         let png = pix.as_png_inner().expect("png");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let pam = pix.as_pam_inner().expect("pam");
+        assert!(pam.starts_with(b"P7\n"));
+        let pnm = pix.as_pnm_inner().expect("pnm");
+        assert!(pnm.starts_with(b"P6\n"));
+
+        pix.set_sample_inner(1, 2, 0, 42).expect("set sample");
+        assert_eq!(pix.get_sample_inner(1, 2, 0).expect("get sample"), 42);
+
+        let scaled = pix.scale_inner(8, 8).expect("scale");
+        assert_eq!((scaled.width(), scaled.height()), (8, 8));
+        let deskewed = pix.deskew_inner().expect("deskew");
+        assert_eq!((deskewed.width(), deskewed.height()), (4, 4));
+        assert!(pix.autowarp_inner().expect("autowarp").is_none());
+        let gray = pix
+            .convert_to_color_space_inner(&ColorSpace::device_gray(), false)
+            .expect("convert");
+        assert_eq!(gray.number_of_components(), 1);
     }
 
     #[test]

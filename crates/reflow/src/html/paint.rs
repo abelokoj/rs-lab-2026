@@ -203,6 +203,22 @@ impl<'p> Painter<'p> {
         self.decorate(style, area, border, padding, Matrix::IDENTITY);
     }
 
+    /// Draws the thin separator rule above bottom-of-page footnotes.
+    pub(super) fn footnote_rule(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        thickness: f32,
+        color: Rgba,
+        view: View,
+    ) {
+        let area = view.turned(Rect::new(x, y, x + width, y + thickness));
+        self.begin_artifact();
+        self.rule(area, super::css::BorderStyle::Solid, color, view.page);
+        self.end_artifact();
+    }
+
     fn begin_artifact(&mut self) {
         self.close_structure();
         self.out.push(Event::BeginStructure {

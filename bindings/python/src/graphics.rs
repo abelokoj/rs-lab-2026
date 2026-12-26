@@ -23,7 +23,7 @@ use rupdf_display::{
 use rupdf_font::{Font, FontFormat, GlyphId, WritingMode};
 use rupdf_render::{
     AlphaChannel, AntiAliasing, Background, Depth, PixelFormat, Pixmap, RasterDevice,
-    RenderOptions, Renderer, Samples,
+    RenderOptions, Renderer, Samples, autowarp, deskew,
 };
 use rupdf_stext::{StextOptions, TextPage};
 
@@ -1995,6 +1995,25 @@ impl PyPixmap {
             .allow_threads(move || src.subsample(shift))
             .map_err(map_pixmap_err)?;
         Ok(Self { inner: out })
+    }
+
+    /// Detects scan skew (up to 15 degrees) and returns a straightened pixmap (releases the GIL).
+    fn deskew(&self, py: Python<'_>) -> PyResult<Self> {
+        let src = self.inner.clone();
+        let out = py
+            .allow_threads(move || deskew(&src))
+            .map_err(map_pixmap_err)?;
+        Ok(Self { inner: out })
+    }
+
+    /// Detects a photographed page quadrilateral and perspective-rectifies it into a new pixmap,
+    /// or returns `None` when no document quadrilateral is found (releases the GIL).
+    fn autowarp(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let src = self.inner.clone();
+        let out = py
+            .allow_threads(move || autowarp(&src))
+            .map_err(map_pixmap_err)?;
+        Ok(out.map(|inner| Self { inner }))
     }
 
     /// Encodes this pixmap to PNG bytes (releases the GIL).

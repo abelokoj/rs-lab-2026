@@ -3,7 +3,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use rupdf_color::{ColorParams, ColorSpace, Converter};
+use rupdf_color::{ColorParams, ColorSpace, ColorSpaceKind, Converter};
 use rupdf_core::{Matrix, Path, Point, Rect};
 use rupdf_display::{
     Backdrop, BlendMode, ColorFunction, Event, FillRule, Group, Image, ImageKind, Mask, MaskKind,
@@ -15,6 +15,7 @@ use super::operation::PaintTarget;
 use super::read::{self, lookup};
 use super::state::{
     ColorAccess, CurrentColor, Env, GraphicsState, PatternSource, SoftMask, SoftMaskKind,
+    TransferFunction,
 };
 use crate::resource::PaintSpace;
 use crate::syntax::{Name, Object, Stream};
@@ -147,6 +148,7 @@ impl SoftMask {
         };
         same_transfer
             && self.kind == other.kind
+            && self.alpha_is_shape == other.alpha_is_shape
             && stream_key(&self.group) == stream_key(&other.group)
             && self.backdrop == other.backdrop
             && self.ctm == other.ctm
@@ -186,7 +188,10 @@ impl Interpreter<'_> {
         };
 
         // Filling and stroking at once is one object: where both overlap, only the stroke shows.
-        let is_plain = mode == BlendMode::Normal && fill_alpha >= 1.0 && stroke_alpha >= 1.0;
+        let is_plain = mode == BlendMode::Normal
+            && fill_alpha >= 1.0
+            && stroke_alpha >= 1.0
+            && state.soft_mask.is_none();
         let blends_as_one = overprints && fill_alpha == stroke_alpha;
         if !is_plain {
             let area = stroke
@@ -279,9 +284,13 @@ impl Interpreter<'_> {
             if blending.alpha < 1.0 {
                 self.uses_transparency = true;
             }
+            let (paint_space, paint_components) = match &self.state().transfer_fn {
+                Some(tf) => apply_transfer_to_color(space, &color.components, params, tf),
+                None => (space.clone(), Arc::clone(&color.components)),
+            };
             let paint = Paint {
-                space: space.clone(),
-                components: Arc::clone(&color.components),
+                space: paint_space,
+                components: paint_components,
                 alpha: blending.alpha,
                 params,
             };
@@ -739,6 +748,34 @@ fn luminosity(backdrop: &Backdrop) -> f32 {
         converter.convert(&backdrop.components, &mut level);
     }
     level[0]
+}
+
+fn apply_transfer_to_color(
+    space: &ColorSpace,
+    components: &Arc<[f32]>,
+    params: ColorParams,
+    tf: &TransferFunction,
+) -> (ColorSpace, Arc<[f32]>) {
+    match (space.kind(), components.as_ref()) {
+        (ColorSpaceKind::Gray, &[g]) => (ColorSpace::device_gray(), Arc::from([tf.eval_gray(g)])),
+        (ColorSpaceKind::Rgb, &[r, g, b]) => {
+            (ColorSpace::device_rgb(), Arc::from(tf.eval_rgb([r, g, b])))
+        }
+        (ColorSpaceKind::Cmyk, &[c, m, y, k]) => (
+            ColorSpace::device_cmyk(),
+            Arc::from(tf.eval_cmyk([c, m, y, k])),
+        ),
+        _ => {
+            let rgb = ColorSpace::device_rgb();
+            let mut converted = [0.0_f32; 3];
+            if let Ok(converter) = Converter::new(space, &rgb, params) {
+                converter.convert(components, &mut converted);
+                (rgb, Arc::from(tf.eval_rgb(converted)))
+            } else {
+                (space.clone(), Arc::clone(components))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -4,20 +4,20 @@ use super::wavelet::Kind;
 
 /// A coded block.
 #[derive(Debug, Default)]
-pub(super) struct Block {
+pub(crate) struct Block {
     /// Bit-planes that hold something. 0 when all samples are 0.
-    pub(super) planes: u32,
-    pub(super) data: Vec<u8>,
+    pub(crate) planes: u32,
+    pub(crate) data: Vec<u8>,
 }
 
 impl Block {
     /// Coding passes: three per plane, but one for the first.
-    pub(super) fn passes(&self) -> u32 {
+    pub(crate) fn passes(&self) -> u32 {
         (self.planes * 3).saturating_sub(2)
     }
 
     /// Codes `samples`, which hold rows of `width` numbers.
-    pub(super) fn code(samples: &[i32], width: usize, kind: Kind) -> Self {
+    pub(crate) fn code(samples: &[i32], width: usize, kind: Kind) -> Self {
         let largest = samples.iter().map(|sample| sample.unsigned_abs()).max();
         let planes = 32 - largest.unwrap_or(0).leading_zeros();
         if planes == 0 {

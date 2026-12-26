@@ -14,13 +14,18 @@ public class CancelToken extends NativeHandle {
         NativeBridge.cancelTokenAbort(requireHandle());
     }
 
-    /** Alias for {@link #cancel()} matching MuPDF's {@code Cookie.abort()}. */
+    /** Alias for {@link #cancel()} matching {@code Cookie.abort()}. */
     public void abort() {
         cancel();
     }
 
-    /** Returns {@code true} if {@link #cancel()} has been called. */
+    /** Returns {@code true} if {@link #cancel()} or {@link #abort()} has been called. */
     public boolean isCancelled() {
         return NativeBridge.cancelTokenIsAborted(requireHandle());
+    }
+
+    /** Alias for {@link #isCancelled()} matching {@code Cookie.isAborted()}. */
+    public boolean isAborted() {
+        return isCancelled();
     }
 }

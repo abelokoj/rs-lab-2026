@@ -82,6 +82,42 @@ impl Permissions {
     pub const fn without(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
+
+    /// Returns `true` when printing is allowed.
+    #[must_use]
+    pub const fn can_print(self) -> bool {
+        self.allows(Self::PRINT)
+    }
+
+    /// Returns `true` when modifying document contents is allowed.
+    #[must_use]
+    pub const fn can_modify(self) -> bool {
+        self.allows(Self::MODIFY)
+    }
+
+    /// Returns `true` when copying text and graphics is allowed.
+    #[must_use]
+    pub const fn can_copy(self) -> bool {
+        self.allows(Self::COPY)
+    }
+
+    /// Returns `true` when adding or modifying annotations is allowed.
+    #[must_use]
+    pub const fn can_annotate(self) -> bool {
+        self.allows(Self::ANNOTATE)
+    }
+
+    /// Returns `true` when filling form fields is allowed.
+    #[must_use]
+    pub const fn can_fill_forms(self) -> bool {
+        self.allows(Self::FILL_FORMS)
+    }
+
+    /// Returns `true` when inserting, deleting, or rotating pages is allowed.
+    #[must_use]
+    pub const fn can_assemble(self) -> bool {
+        self.allows(Self::ASSEMBLE)
+    }
 }
 
 impl Default for Permissions {

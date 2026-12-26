@@ -521,20 +521,20 @@ fn write_barcode_help(io: &mut RunIo<'_>) -> CliResult<()> {
          Decode or encode 20 1D and 2D barcode symbologies.\n\
          \n\
          Options:\n\
-           -d                      Decode barcodes from a document or raster image\n\
+           -d / --decode           Decode barcodes from a document or raster image\n\
            -c                      Create/encode mode (takes positional text or --content <text>)\n\
            --content <text>        Explicit payload text to encode (alias: --create)\n\
-           -F <format(s)>          Symbology format(s) (qrcode, code128, ean13, pdf417, datamatrix, aztec, maxicode, ...)\n\
-           -o <path>               Output file for create mode (.png, .svg, .pdf, .jpg, .ppm; default out.png; '-' for stdout)\n\
+           -F / --format <fmt>     Symbology format(s) (qrcode, code128, ean13, pdf417, datamatrix, aztec, maxicode, ...)\n\
+           -o / --output <path>    Output file for create mode (.png, .svg, .pdf, .jpg, .ppm; default out.png; '-' for stdout)\n\
            --stdout                Write encoded barcode bytes to stdout instead of out.png\n\
            -q                      Include quiet zone border around created barcode\n\
            --quiet-zone <mods>     Explicit quiet zone width in modules (or --no-quiet-zone)\n\
            -t                      Render human-readable text below 1D barcode\n\
            --hri <pos>             Human-readable text placement: none, below, above\n\
-           -r <dpi>                Render DPI when decoding pages (default 200)\n\
-           -R <mode>               Decode rotation mode: auto, cardinal, upright\n\
-           -e <ecc>                ECC level: auto, L, M, Q, H, or numeric\n\
-           -s <px>                 Module size in pixels (default 4)\n\
+           -r / --dpi <dpi>        Render DPI when decoding pages (default 200)\n\
+           -R / --rotation <mode>  Decode rotation mode: auto, cardinal, upright\n\
+           -e / --ecc <ecc>        ECC level: auto, L, M, Q, H, or numeric\n\
+           -s / --scale <px>       Module size in pixels (default 4)\n\
            --bar-height <px>       1D bar height in modules/pixels\n\
            --addon <digits>        2- or 5-digit UPC/EAN supplemental add-on\n\
            --eci <num>             Extended Channel Interpretation designator\n\
@@ -547,8 +547,11 @@ fn write_barcode_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --binarizer <m>         Decode binarizer: auto, otsu, adaptive\n\
            --max <N>               Maximum decoded barcodes to return\n\
            --fg / --bg <hex>       Foreground / background hex RGB (#RRGGBB)\n\
-           --gs1 / --full-ascii / --stacked / --list-formats\n\
-           -p <password>           Password for encrypted documents\n\
+           --gs1                   Encode in GS1 application-identifier mode (FNC1)\n\
+           --full-ascii            Enable Code 39 / Code 93 full ASCII mode\n\
+           --stacked               Use stacked GS1 DataBar layout\n\
+           --list-formats          List all supported 1D and 2D barcode formats\n\
+           -p / --password <pw>    Password for encrypted documents\n\
            --json                  Emit JSON output",
         io.program, io.program
     )?;

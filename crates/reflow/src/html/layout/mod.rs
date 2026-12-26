@@ -232,12 +232,23 @@ impl Room {
     }
 }
 
+/// A cited footnote laid out as an independent block fragment.
+#[derive(Debug, Clone)]
+pub(super) struct LaidOutFootnote {
+    pub(super) def_node: NodeId,
+    pub(super) end_node: Option<NodeId>,
+    pub(super) citations: Vec<NodeId>,
+    pub(super) fragment: Arc<Fragment>,
+}
+
 /// A laid out chapter before it is cut into pages.
 #[derive(Debug)]
 pub(super) struct Strip {
     pub(super) root: Arc<Fragment>,
     /// Boxes that appear on every page, relative to its content area.
     pub(super) fixed: Vec<Placed>,
+    /// Cited footnotes laid out at the page content width.
+    pub(super) footnotes: Vec<LaidOutFootnote>,
     /// Whether content is missing because there was too much of it.
     pub(super) is_cut: bool,
 }
@@ -334,6 +345,26 @@ impl<'l> Layouter<'l> {
                 flow.children.push(placed);
             }
         }
+        let footnotes = self
+            .tree
+            .footnotes
+            .iter()
+            .map(|item| {
+                let fn_space = Space {
+                    width: space.width,
+                    height: None,
+                    offset: 0.0,
+                };
+                let width = self.border_width(item.box_id, fn_space, space.width, Sizing::Fill);
+                let fragment = self.independent(item.box_id, width, None, fn_space);
+                LaidOutFootnote {
+                    def_node: item.def_node,
+                    end_node: item.end_node,
+                    citations: item.citations.clone(),
+                    fragment,
+                }
+            })
+            .collect();
         let root = Fragment {
             style: Arc::clone(style),
             node: None,
@@ -351,6 +382,7 @@ impl<'l> Layouter<'l> {
         Strip {
             root: Arc::new(root),
             fixed,
+            footnotes,
             is_cut: self.layouts > MAX_LAYOUTS,
         }
     }

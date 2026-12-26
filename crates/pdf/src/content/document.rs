@@ -16,7 +16,7 @@ use super::diff::{self, PageChange};
 use super::error::page_error;
 use super::info::{self, Presentation};
 use super::interpret::{Frame, Interpreter, Stop};
-use super::layers::{LayerState, Layers};
+use super::layers::{LayerAudience, LayerState, Layers};
 use super::read;
 use super::state::GraphicsState;
 use super::type3::Programs;
@@ -117,6 +117,24 @@ impl PdfDocument {
             layers,
             ..self.clone()
         }
+    }
+
+    /// Returns the document configured for magnification `zoom` (`1.0` = `100%`) when evaluating
+    /// optional-content `/Usage` `/Zoom` rules.
+    #[must_use]
+    pub fn with_zoom(&self, zoom: f32) -> Self {
+        let mut layers = self.layers.clone();
+        layers.set_zoom(Some(zoom));
+        self.with_layers(layers)
+    }
+
+    /// Returns the document configured with `audience` (zoom, reader BCP 47 languages, and user)
+    /// when evaluating optional-content `/Usage` rules.
+    #[must_use]
+    pub fn with_audience(&self, audience: LayerAudience) -> Self {
+        let mut layers = self.layers.clone();
+        layers.set_audience(audience);
+        self.with_layers(layers)
     }
 
     /// Returns the document with a maker of appearances for annotations that lack one.

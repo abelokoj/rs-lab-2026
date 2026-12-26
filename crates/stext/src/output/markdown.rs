@@ -2,7 +2,9 @@
 
 use std::io::{self, Write};
 
-use super::xhtml::marker_of;
+use rupdf_display::StructureRole;
+
+use super::xhtml::{ListDepthTracker, marker_of};
 use super::{ImageOutput, OutputOptions, image, string, text};
 use crate::letters::ListMarker;
 use crate::{Block, BlockContent, Style, Table, TextBlock, TextChar, TextPage, TextRole};
@@ -23,35 +25,122 @@ pub(super) fn write(
     page: &TextPage,
     options: &OutputOptions,
 ) -> io::Result<()> {
+    let mut has_blocks = false;
+    let mut last_was_table = false;
+    write_joined(
+        out,
+        page,
+        options,
+        &mut has_blocks,
+        &mut last_was_table,
+        None,
+    )
+}
+
+pub(super) fn write_joined(
+    out: &mut dyn Write,
+    page: &TextPage,
+    options: &OutputOptions,
+    has_blocks: &mut bool,
+    last_was_table: &mut bool,
+    continued_table: Option<usize>,
+) -> io::Result<()> {
     let mut parts = Vec::new();
-    collect(page, page.blocks(), options, &mut parts);
+    let mut tracker = ListDepthTracker::default();
+    let mut pending_continuation = continued_table.filter(|_| *last_was_table);
+    collect(
+        page,
+        page.blocks(),
+        options,
+        &mut tracker,
+        0,
+        &mut pending_continuation,
+        &mut parts,
+    );
+    if parts.is_empty() {
+        return Ok(());
+    }
+    if *has_blocks && !parts[0].continues_table {
+        writeln!(out)?;
+    }
     let mut was_item = false;
     for (index, part) in parts.iter().enumerate() {
         // The items of a list follow each other without empty lines.
         if index > 0 && !(was_item && part.is_item) {
             writeln!(out)?;
         }
-        writeln!(out, "{}", part.text)?;
+        if !part.text.is_empty() {
+            writeln!(out, "{}", part.text)?;
+        }
         was_item = part.is_item;
     }
+    *has_blocks = true;
+    *last_was_table = parts.last().is_some_and(|part| part.is_table);
     Ok(())
 }
 
 struct Part {
     text: String,
     is_item: bool,
+    is_table: bool,
+    continues_table: bool,
 }
 
-fn collect(page: &TextPage, blocks: &[Block], options: &OutputOptions, parts: &mut Vec<Part>) {
+fn collect(
+    page: &TextPage,
+    blocks: &[Block],
+    options: &OutputOptions,
+    list_tracker: &mut ListDepthTracker,
+    list_ancestors: usize,
+    pending_continuation: &mut Option<usize>,
+    parts: &mut Vec<Part>,
+) {
     for block in blocks {
-        let (text, is_item) = match &block.content {
-            BlockContent::Text(text) => (paragraph(page, text), text.role == TextRole::ListItem),
+        let (text, is_item, is_table, continues_table) = match &block.content {
+            BlockContent::Text(text) => {
+                let is_item = text.role == TextRole::ListItem;
+                let list_depth = if is_item {
+                    list_tracker.depth(page, text, list_ancestors.saturating_sub(1))
+                } else {
+                    list_tracker.reset();
+                    0
+                };
+                (paragraph(page, text, list_depth), is_item, false, false)
+            }
             BlockContent::Structure(structure) => {
-                collect(page, &structure.children, options, parts);
+                let is_list =
+                    structure.role == Some(StructureRole::List) || structure.name.as_ref() == "L";
+                collect(
+                    page,
+                    &structure.children,
+                    options,
+                    list_tracker,
+                    list_ancestors + usize::from(is_list),
+                    pending_continuation,
+                    parts,
+                );
                 continue;
             }
-            BlockContent::Grid(table) => (table_text(page, table), false),
+            BlockContent::Grid(table) => {
+                list_tracker.reset();
+                if parts.is_empty()
+                    && let Some(repeated_rows) = pending_continuation.take()
+                {
+                    let cont = table_continuation_text(page, table, repeated_rows);
+                    parts.push(Part {
+                        text: cont,
+                        is_item: false,
+                        is_table: true,
+                        continues_table: true,
+                    });
+                    continue;
+                }
+                *pending_continuation = None;
+                (table_text(page, table), false, true, false)
+            }
             BlockContent::Image(block) => {
+                list_tracker.reset();
+                *pending_continuation = None;
                 let description = escaped(block.alternate.as_deref().unwrap_or(""));
                 let address = match options.images {
                     ImageOutput::Embed => image::data_uri(
@@ -65,17 +154,23 @@ fn collect(page: &TextPage, blocks: &[Block], options: &OutputOptions, parts: &m
                     || description.clone(),
                     |address| format!("![{description}]({address})"),
                 );
-                (text, false)
+                (text, false, false, false)
             }
             BlockContent::Vector(_) => continue,
         };
         if !text.is_empty() {
-            parts.push(Part { text, is_item });
+            *pending_continuation = None;
+            parts.push(Part {
+                text,
+                is_item,
+                is_table,
+                continues_table,
+            });
         }
     }
 }
 
-fn paragraph(page: &TextPage, block: &TextBlock) -> String {
+fn paragraph(page: &TextPage, block: &TextBlock, list_depth: usize) -> String {
     let lines = page.block_lines(block);
     let chars = page.running_text(lines);
     match block.role {
@@ -88,19 +183,26 @@ fn paragraph(page: &TextPage, block: &TextBlock) -> String {
             let fence = "`".repeat(longest_run(&text, '`').max(2) + 1);
             format!("{fence}\n{text}{fence}")
         }
-        TextRole::ListItem => match marker_of(page, block) {
-            Some((marker, length)) => {
-                let rest = chars.get(length..).unwrap_or_default();
-                match marker {
-                    ListMarker::Bullet => format!("- {}", inline(rest, Style::default())),
-                    ListMarker::Number(number) => {
-                        format!("{number}. {}", inline(rest, Style::default()))
+        TextRole::ListItem => {
+            let indent = "  ".repeat(list_depth);
+            match marker_of(page, block) {
+                Some((marker, length)) => {
+                    let rest = chars.get(length..).unwrap_or_default();
+                    match marker {
+                        ListMarker::Bullet => {
+                            format!("{indent}- {}", inline(rest, Style::default()))
+                        }
+                        ListMarker::Number(number) => {
+                            format!("{indent}{number}. {}", inline(rest, Style::default()))
+                        }
+                        ListMarker::Letter => {
+                            format!("{indent}- {}", inline(&chars, Style::default()))
+                        }
                     }
-                    ListMarker::Letter => format!("- {}", inline(&chars, Style::default())),
                 }
+                None => format!("{indent}- {}", inline(&chars, Style::default())),
             }
-            None => format!("- {}", inline(&chars, Style::default())),
-        },
+        }
         _ => guarded(inline(&chars, Style::default())),
     }
 }
@@ -132,6 +234,20 @@ fn table_text(page: &TextPage, table: &Table) -> String {
         if index == 0 {
             text.push_str(&format!("|{}\n", " --- |".repeat(cells.len())));
         }
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
+fn table_continuation_text(page: &TextPage, table: &Table, repeated_rows: usize) -> String {
+    let mut text = String::new();
+    for row in page.table_rows(table).iter().skip(repeated_rows) {
+        let cells: Vec<String> = page
+            .row_text(row)
+            .iter()
+            .map(|cell| escaped(cell))
+            .collect();
+        text.push_str(&format!("| {} |\n", cells.join(" | ")));
     }
     text.truncate(text.trim_end().len());
     text

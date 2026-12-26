@@ -1,8 +1,11 @@
 //! JPEG decoder.
 //!
-//! `zune-jpeg` does the entropy decoding and the transform. This file finds out what the
-//! samples mean, because that depends on markers and on settings outside the file, and puts
-//! metadata together.
+//! `zune-jpeg` does the entropy decoding and the transform for 8-bit images, and [`dct12`]
+//! handles 12-bit Extended Sequential DCT (`SOF1`) frames. This file finds out what the samples
+//! mean, because that depends on markers and on settings outside the file, and puts metadata
+//! together.
+
+mod dct12;
 
 use std::borrow::Cow;
 
@@ -45,7 +48,7 @@ pub(super) fn info(data: &[u8]) -> Result<ImageInfo, CodecError> {
         width: u32::from(markers.width),
         height: u32::from(markers.height),
         frames: 1,
-        bits_per_component: 8,
+        bits_per_component: if markers.precision > 8 { 16 } else { 8 },
         model: markers.model()?,
         dpi: markers.dpi.or(markers.exif.dpi),
     })
@@ -64,14 +67,19 @@ pub(super) fn decode_as(
 ) -> Outcome {
     let markers = Markers::read(data)?;
     let model = markers.model()?;
-    if markers.precision != 8 {
-        return Err(CodecError::Unsupported("JPEG samples that are not 8 bits"));
-    }
     let convert = match transform {
         Transform::FromFile => markers.is_transformed(options.color_transform),
         Transform::Always => markers.components.len() >= 3,
         Transform::Never => false,
     };
+    if markers.precision == 12 && !markers.lossless {
+        return dct12::decode_12bit(data, &markers, model, convert, inks, options);
+    }
+    if markers.precision != 8 {
+        return Err(CodecError::Unsupported(
+            "JPEG samples that are not 8 or 12 bits",
+        ));
+    }
     // A height of 0 means that it comes after the first scan. Putting it where it belongs lets
     // every kind of JPEG be decoded.
     let mut data = Cow::Borrowed(data);
@@ -464,5 +472,196 @@ mod tests {
         assert_eq!((markers.width, markers.height), (9, 7));
         assert_eq!(markers.late_height_at, Some(7));
         assert!(markers.has_end);
+    }
+
+    /// Appends a big-endian marker segment (`0xFF`, `marker`, `u16` length, `body`).
+    fn push_marker(out: &mut Vec<u8>, marker: u8, body: &[u8]) {
+        out.extend([0xff, marker]);
+        out.extend((body.len() as u16 + 2).to_be_bytes());
+        out.extend_from_slice(body);
+    }
+
+    #[derive(Default)]
+    struct JpegBits {
+        bytes: Vec<u8>,
+        buf: u32,
+        count: u8,
+    }
+
+    impl JpegBits {
+        fn put(&mut self, bits: u32, len: u8) {
+            for shift in (0..len).rev() {
+                self.buf = (self.buf << 1) | ((bits >> shift) & 1);
+                self.count += 1;
+                if self.count == 8 {
+                    let b = self.buf as u8;
+                    self.bytes.push(b);
+                    if b == 0xff {
+                        self.bytes.push(0x00);
+                    }
+                    self.buf = 0;
+                    self.count = 0;
+                }
+            }
+        }
+
+        fn encode_diff(&mut self, category_bits: (u32, u8), diff: i32) {
+            self.put(category_bits.0, category_bits.1);
+            if diff != 0 {
+                let mag = diff.unsigned_abs();
+                let cat = (32 - mag.leading_zeros()) as u8;
+                let code = if diff > 0 {
+                    mag
+                } else {
+                    mag ^ ((1_u32 << cat) - 1)
+                };
+                self.put(code, cat);
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.count > 0 {
+                let pad = 8 - self.count;
+                self.put((1_u32 << pad) - 1, pad);
+            }
+            self.bytes
+        }
+    }
+
+    /// Builds a minimal 12-bit Extended Sequential (`SOF1`) JPEG with 16-bit quantization (`Pq=1`),
+    /// 4:2:0 `YCbCr` subsampling (`Y` 2x2 blocks per 16x16 MCU, `Cb` and `Cr` 1x1), and DC+AC
+    /// Huffman tables supporting categories `0..=15`.
+    fn sample_12bit_sof1_ycbcr(y_blocks_12: [u16; 4], cb_12: u16, cr_12: u16) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+
+        // 16-bit DQT (`Pq = 1`, `Tq = 0`), every step = 1.
+        let mut dqt = vec![0x10];
+        for _ in 0..64 {
+            dqt.extend(1_u16.to_be_bytes());
+        }
+        push_marker(&mut out, 0xdb, &dqt);
+
+        // SOF1 (`0xFFC1`): precision = 12, 16x16, 3 components (Y 2x2, Cb 1x1, Cr 1x1).
+        push_marker(
+            &mut out,
+            0xc1,
+            &[
+                12, 0, 16, 0, 16, 3, // P=12, H=16, W=16, Nf=3
+                1, 0x22, 0, // Y: 2x2, Tq=0
+                2, 0x11, 0, // Cb: 1x1, Tq=0
+                3, 0x11, 0, // Cr: 1x1, Tq=0
+            ],
+        );
+
+        // DC table 0: 15 symbols (`0..=14`) of length 4 (`0000..1110`) and 1 symbol (`15`) of length 5 (`11110`).
+        let mut dc_dht = vec![0x00];
+        let mut dc_counts = [0_u8; 16];
+        dc_counts[3] = 15;
+        dc_counts[4] = 1;
+        dc_dht.extend_from_slice(&dc_counts);
+        dc_dht.extend(0_u8..=15);
+        push_marker(&mut out, 0xc4, &dc_dht);
+
+        // AC table 0: symbol 0x00 (EOB) at length 1 (`0`), symbol 0x0C (run=0, cat=12) at length 2 (`10`).
+        let mut ac_dht = vec![0x10];
+        let mut ac_counts = [0_u8; 16];
+        ac_counts[0] = 1;
+        ac_counts[1] = 1;
+        ac_dht.extend_from_slice(&ac_counts);
+        ac_dht.extend([0x00, 0x0c]);
+        push_marker(&mut out, 0xc4, &ac_dht);
+
+        // SOS: 3 interleaved components using DC=0, AC=0.
+        push_marker(&mut out, 0xda, &[3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0]);
+
+        let dc_code = |diff: i32| -> (u32, u8) {
+            let cat = if diff == 0 {
+                0
+            } else {
+                (32 - diff.unsigned_abs().leading_zeros()) as u8
+            };
+            if cat < 15 {
+                (u32::from(cat), 4)
+            } else {
+                (0b11110, 5)
+            }
+        };
+
+        let mut bits = JpegBits::default();
+        // Encode 4 Y blocks in 16x16 MCU (`DC = 8 * (y_12 - 2048)`, testing category > 12 too!).
+        let mut prev_y_dc = 0_i32;
+        for y12 in y_blocks_12 {
+            let dc = (i32::from(y12) - 2048) * 8;
+            let diff = dc - prev_y_dc;
+            prev_y_dc = dc;
+            bits.encode_diff(dc_code(diff), diff);
+            bits.put(0, 1); // EOB
+        }
+        // Cb block (`DC = 8 * (cb_12 - 2048)`).
+        let cb_dc = (i32::from(cb_12) - 2048) * 8;
+        bits.encode_diff(dc_code(cb_dc), cb_dc);
+        bits.put(0, 1); // EOB
+        // Cr block (`DC = 8 * (cr_12 - 2048)`).
+        let cr_dc = (i32::from(cr_12) - 2048) * 8;
+        bits.encode_diff(dc_code(cr_dc), cr_dc);
+        bits.put(0, 1); // EOB
+
+        out.extend(bits.finish());
+        out.extend([0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn twelve_bit_sof1_jpeg_decodes_to_sixteen_bit_samples() {
+        // Quadrant 0: black (Y=0), Quadrant 1: mid-gray (Y=2048), Quadrant 2: bright (Y=4095),
+        // Quadrant 3: warm tint when chroma is non-neutral; first test neutral chroma (Cb=Cr=2048).
+        let neutral = sample_12bit_sof1_ycbcr([0, 2048, 3072, 4095], 2048, 2048);
+        let meta = info(&neutral).expect("12-bit info");
+        assert_eq!(meta.bits_per_component, 16);
+        assert_eq!(meta.model, SampleModel::Rgb);
+        assert_eq!((meta.width, meta.height), (16, 16));
+
+        let image = decode_image(&neutral, &DecodeOptions::default()).expect("12-bit decode");
+        assert_eq!(image.bits_per_component, 16);
+        assert_eq!(image.model, SampleModel::Rgb);
+        let pixel_16 = |img: &ImageData, x: usize, y: usize| -> [u16; 3] {
+            let at = y * img.stride + x * 6;
+            [
+                u16::from_be_bytes([img.data[at], img.data[at + 1]]),
+                u16::from_be_bytes([img.data[at + 2], img.data[at + 3]]),
+                u16::from_be_bytes([img.data[at + 4], img.data[at + 5]]),
+            ]
+        };
+        assert_eq!(pixel_16(&image, 2, 2), [0, 0, 0]);
+        let mid = pixel_16(&image, 12, 2);
+        assert!(mid[0].abs_diff(32_776) <= 16 && mid[0] == mid[1] && mid[1] == mid[2]);
+        assert_eq!(pixel_16(&image, 12, 12), [65_535, 65_535, 65_535]);
+
+        // Non-neutral chroma: Y = 2048, Cb = 1548 (-500), Cr = 2548 (+500) -> R > G, R > B.
+        let colored = sample_12bit_sof1_ycbcr([2048; 4], 1548, 2548);
+        let rgb_img = decode_image(&colored, &DecodeOptions::default()).expect("12-bit color");
+        let [r, g, b] = pixel_16(&rgb_img, 8, 8);
+        let want_r = (((2048.0_f64 + 1.402 * 500.0).round() as u32) * 65_535 + 2047) / 4095;
+        let want_g =
+            (((2048.0_f64 + 0.344_136 * 500.0 - 0.714_136 * 500.0).round() as u32) * 65_535 + 2047)
+                / 4095;
+        let want_b = (((2048.0_f64 - 1.772 * 500.0).round() as u32) * 65_535 + 2047) / 4095;
+        assert!(r.abs_diff(want_r as u16) <= 32, "r={r} want={want_r}");
+        assert!(g.abs_diff(want_g as u16) <= 32, "g={g} want={want_g}");
+        assert!(b.abs_diff(want_b as u16) <= 32, "b={b} want={want_b}");
+
+        // Reduced decoding keeps 16-bit depth and shrinks dimensions.
+        let small = decode_image(
+            &colored,
+            &DecodeOptions {
+                reduce: 1,
+                ..DecodeOptions::default()
+            },
+        )
+        .expect("reduced 12-bit");
+        assert_eq!(
+            (small.width, small.height, small.bits_per_component),
+            (8, 8, 16)
+        );
     }
 }

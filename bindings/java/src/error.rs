@@ -16,13 +16,16 @@ use rupdf_codec::CodecError;
 use rupdf_color::ColorError;
 use rupdf_core::archive::ArchiveError;
 use rupdf_core::options::OptionError;
+use rupdf_core::xml::XmlError;
 use rupdf_display::DeviceError;
 use rupdf_font::FontError;
 use rupdf_ocr::OcrError;
 use rupdf_output::OutputError;
+use rupdf_pdf::content::ContentError;
 use rupdf_pdf::interactive::InteractiveError;
 use rupdf_pdf::protect::ProtectError;
 use rupdf_pdf::syntax::SyntaxError;
+use rupdf_pdf::writer::WritePdfError;
 use rupdf_reflow::html::{DomError, StoryError};
 use rupdf_render::{PixmapError, RenderError};
 use rupdf_stext::SearchError;
@@ -54,6 +57,12 @@ pub enum JniBindingError {
     Interactive(InteractiveError),
     /// PDF signature, redaction, or protection error.
     Protect(ProtectError),
+    /// PDF content-stream parsing or rewriting error.
+    Content(ContentError),
+    /// PDF builder or OCR layer writer error.
+    WritePdf(WritePdfError),
+    /// XML parsing error.
+    Xml(XmlError),
     /// Rendering or raster device error.
     Render(RenderError),
     /// Pixmap allocation or pixel format error.
@@ -122,6 +131,9 @@ impl fmt::Display for JniBindingError {
             Self::Syntax(err) => err.fmt(f),
             Self::Interactive(err) => err.fmt(f),
             Self::Protect(err) => err.fmt(f),
+            Self::Content(err) => err.fmt(f),
+            Self::WritePdf(err) => err.fmt(f),
+            Self::Xml(err) => err.fmt(f),
             Self::Render(err) => err.fmt(f),
             Self::Pixmap(err) => err.fmt(f),
             Self::Device(err) => err.fmt(f),
@@ -149,6 +161,9 @@ impl StdError for JniBindingError {
             Self::Syntax(err) => Some(err),
             Self::Interactive(err) => Some(err),
             Self::Protect(err) => Some(err),
+            Self::Content(err) => Some(err),
+            Self::WritePdf(err) => Some(err),
+            Self::Xml(err) => Some(err),
             Self::Render(err) => Some(err),
             Self::Pixmap(err) => Some(err),
             Self::Device(err) => Some(err),
@@ -204,6 +219,24 @@ impl From<InteractiveError> for JniBindingError {
 impl From<ProtectError> for JniBindingError {
     fn from(value: ProtectError) -> Self {
         Self::Protect(value)
+    }
+}
+
+impl From<ContentError> for JniBindingError {
+    fn from(value: ContentError) -> Self {
+        Self::Content(value)
+    }
+}
+
+impl From<WritePdfError> for JniBindingError {
+    fn from(value: WritePdfError) -> Self {
+        Self::WritePdf(value)
+    }
+}
+
+impl From<XmlError> for JniBindingError {
+    fn from(value: XmlError) -> Self {
+        Self::Xml(value)
     }
 }
 

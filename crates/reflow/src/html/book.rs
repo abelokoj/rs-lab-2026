@@ -5,9 +5,10 @@ use std::error::Error;
 use std::fmt;
 use std::ops::Range;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use rayon::prelude::*;
+use rupdf_codec::crypto::sha256;
 use rupdf_core::archive::normalize_name;
 use rupdf_core::{Cache, CancelToken, Cancelled, DocumentFormat, Rect};
 use rupdf_display::{
@@ -18,7 +19,7 @@ use rupdf_display::{
 use super::chapter::{ChapterLayout, Document, PageContent, PageNumbers, ReaderCss};
 use super::dom::NodeId;
 use super::resource::Resources;
-use super::{BookBuilder, Chapter, HtmlSource, TocEntry};
+use super::{BookBuilder, Chapter, HtmlSource, PageSizing, Syntax, TocEntry};
 use crate::OpenOptions;
 use crate::fixed::uri;
 
@@ -31,10 +32,421 @@ const MAX_TOC_DEPTH: usize = 64;
 /// Rough size of a drawing event in memory, for the cache.
 const EVENT_BYTES: usize = 256;
 
+/// Pagination schema version encoded into [`LayoutCacheKey`].
+const LAYOUT_VERSION: u32 = 2;
+
+/// Default maximum number of chapter entries retained in [`LayoutCache`].
+const DEFAULT_LAYOUT_CACHE_CAPACITY: usize = 4096;
+
+/// Header magic identifying serialized [`LayoutCache`] blobs.
+const LAYOUT_CACHE_MAGIC: &[u8; 8] = b"RuPDFLC1";
+
+/// Serialized size in bytes of a single `(LayoutCacheKey, u64)` cache entry.
+const LAYOUT_CACHE_ENTRY_BYTES: usize = 56;
+
+/// Maximum number of entries decoded from an external [`LayoutCache`] blob.
+const MAX_DESERIALIZED_CACHE_ENTRIES: usize = 65_536;
+
+static GLOBAL_LAYOUT_CACHE: LazyLock<LayoutCache> = LazyLock::new(LayoutCache::default);
+
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value.is_nan() {
+        f32::NAN.to_bits()
+    } else if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// Key identifying a chapter's page count for a specific layout configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LayoutCacheKey {
+    /// SHA-256 digest of the chapter content/identity and active CSS settings.
+    pub content_hash: [u8; 32],
+    /// Canonical IEEE-754 bits of [`Layout::width`].
+    pub width_bits: u32,
+    /// Canonical IEEE-754 bits of [`Layout::height`].
+    pub height_bits: u32,
+    /// Canonical IEEE-754 bits of [`Layout::font_size`].
+    pub font_size_bits: u32,
+    /// Reflow pagination version that produced the count.
+    pub layout_version: u32,
+}
+
+impl LayoutCacheKey {
+    /// Creates a cache key for `content_hash` at the given viewport and base font dimensions.
+    #[must_use]
+    pub fn new(content_hash: [u8; 32], width: f32, height: f32, font_size: f32) -> Self {
+        Self {
+            content_hash,
+            width_bits: canonical_f32_bits(width),
+            height_bits: canonical_f32_bits(height),
+            font_size_bits: canonical_f32_bits(font_size),
+            layout_version: LAYOUT_VERSION,
+        }
+    }
+}
+
+struct LruEntries {
+    capacity: usize,
+    clock: u64,
+    entries: HashMap<LayoutCacheKey, (usize, u64)>,
+}
+
+impl LruEntries {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &LayoutCacheKey) -> Option<usize> {
+        if key.layout_version != LAYOUT_VERSION {
+            return None;
+        }
+        let slot = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        slot.1 = self.clock;
+        Some(slot.0)
+    }
+
+    fn insert(&mut self, key: LayoutCacheKey, page_count: usize) {
+        if key.layout_version != LAYOUT_VERSION || page_count == 0 {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some(slot) = self.entries.get_mut(&key) {
+            *slot = (page_count, tick);
+            return;
+        }
+        if self.entries.len() >= self.capacity
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(k, _)| *k)
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, (page_count, tick));
+    }
+
+    fn ordered_entries(&self) -> Vec<(LayoutCacheKey, usize)> {
+        let mut list: Vec<(u64, LayoutCacheKey, usize)> = self
+            .entries
+            .iter()
+            .map(|(key, &(count, tick))| (tick, *key, count))
+            .collect();
+        list.sort_by_key(|(tick, ..)| *tick);
+        list.into_iter()
+            .map(|(_, key, count)| (key, count))
+            .collect()
+    }
+}
+
+/// Thread-safe bounded LRU cache of paginated chapter page counts.
+#[derive(Clone)]
+pub struct LayoutCache {
+    inner: Arc<Mutex<LruEntries>>,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_LAYOUT_CACHE_CAPACITY)
+    }
+}
+
+impl fmt::Debug for LayoutCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (len, capacity) = {
+            let guard = self.inner.lock().expect("lock poisoned");
+            (guard.entries.len(), guard.capacity)
+        };
+        f.debug_struct("LayoutCache")
+            .field("len", &len)
+            .field("capacity", &capacity)
+            .finish()
+    }
+}
+
+impl LayoutCache {
+    /// Creates an empty cache retaining up to `capacity` chapter page-count entries.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(LruEntries::new(capacity))),
+        }
+    }
+
+    /// Returns the process-wide shared [`LayoutCache`].
+    #[must_use]
+    pub fn global() -> &'static Self {
+        &GLOBAL_LAYOUT_CACHE
+    }
+
+    /// Looks up a cached chapter page count and refreshes its LRU recency.
+    #[must_use]
+    pub fn get(&self, key: &LayoutCacheKey) -> Option<usize> {
+        self.inner.lock().expect("lock poisoned").get(key)
+    }
+
+    /// Records a chapter's page count under `key`, evicting the least-recently-used entry if full.
+    pub fn insert(&self, key: LayoutCacheKey, page_count: usize) {
+        self.inner
+            .lock()
+            .expect("lock poisoned")
+            .insert(key, page_count);
+    }
+
+    /// Returns the number of cached entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.lock().expect("lock poisoned").entries.len()
+    }
+
+    /// Returns `true` when the cache holds no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Removes all cached entries.
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().expect("lock poisoned");
+        guard.entries.clear();
+        guard.clock = 0;
+    }
+
+    /// Serializes all entries currently in the cache into a portable binary blob.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let entries = self.inner.lock().expect("lock poisoned").ordered_entries();
+        encode_cache_entries(&entries)
+    }
+
+    /// Deserializes a [`LayoutCache`] from bytes produced by [`to_bytes`](Self::to_bytes) or
+    /// [`Book::save_layout_cache`].
+    #[must_use]
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        let entries = decode_cache_entries(data)?;
+        let cache = Self::new(entries.len().max(DEFAULT_LAYOUT_CACHE_CAPACITY));
+        {
+            let mut guard = cache.inner.lock().expect("lock poisoned");
+            for (key, count) in entries {
+                guard.insert(key, count);
+            }
+        }
+        Some(cache)
+    }
+
+    /// Loads serialized entries into `self` and returns how many matching-version entries were
+    /// inserted.
+    pub fn load_bytes(&self, data: &[u8]) -> usize {
+        let Some(entries) = decode_cache_entries(data) else {
+            return 0;
+        };
+        let mut loaded = 0;
+        let mut guard = self.inner.lock().expect("lock poisoned");
+        for (key, count) in entries {
+            if key.layout_version == LAYOUT_VERSION && count > 0 {
+                guard.insert(key, count);
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+}
+
+fn encode_cache_entries(entries: &[(LayoutCacheKey, usize)]) -> Vec<u8> {
+    let count = entries.len().min(MAX_DESERIALIZED_CACHE_ENTRIES);
+    let mut out = Vec::with_capacity(12 + count * LAYOUT_CACHE_ENTRY_BYTES);
+    out.extend_from_slice(LAYOUT_CACHE_MAGIC);
+    out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
+    for &(key, pages) in entries.iter().take(count) {
+        out.extend_from_slice(&key.content_hash);
+        out.extend_from_slice(&key.width_bits.to_le_bytes());
+        out.extend_from_slice(&key.height_bits.to_le_bytes());
+        out.extend_from_slice(&key.font_size_bits.to_le_bytes());
+        out.extend_from_slice(&key.layout_version.to_le_bytes());
+        out.extend_from_slice(&u64::try_from(pages).unwrap_or(u64::MAX).to_le_bytes());
+    }
+    out
+}
+
+fn decode_cache_entries(data: &[u8]) -> Option<Vec<(LayoutCacheKey, usize)>> {
+    let magic = data.get(..8)?;
+    if magic != LAYOUT_CACHE_MAGIC {
+        return None;
+    }
+    let count_bytes: [u8; 4] = data.get(8..12)?.try_into().ok()?;
+    let count = usize::try_from(u32::from_le_bytes(count_bytes))
+        .ok()?
+        .min(MAX_DESERIALIZED_CACHE_ENTRIES);
+    let body = data.get(12..)?;
+    if body.len() < count.checked_mul(LAYOUT_CACHE_ENTRY_BYTES)? {
+        return None;
+    }
+    let (chunks, _) =
+        body[..count * LAYOUT_CACHE_ENTRY_BYTES].as_chunks::<LAYOUT_CACHE_ENTRY_BYTES>();
+    let mut entries = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let mut content_hash = [0_u8; 32];
+        content_hash.copy_from_slice(&chunk[..32]);
+        let width_bits = u32::from_le_bytes([chunk[32], chunk[33], chunk[34], chunk[35]]);
+        let height_bits = u32::from_le_bytes([chunk[36], chunk[37], chunk[38], chunk[39]]);
+        let font_size_bits = u32::from_le_bytes([chunk[40], chunk[41], chunk[42], chunk[43]]);
+        let layout_version = u32::from_le_bytes([chunk[44], chunk[45], chunk[46], chunk[47]]);
+        let pages_u64 = u64::from_le_bytes([
+            chunk[48], chunk[49], chunk[50], chunk[51], chunk[52], chunk[53], chunk[54], chunk[55],
+        ]);
+        if let Ok(pages) = usize::try_from(pages_u64)
+            && pages > 0
+        {
+            entries.push((
+                LayoutCacheKey {
+                    content_hash,
+                    width_bits,
+                    height_bits,
+                    font_size_bits,
+                    layout_version,
+                },
+                pages,
+            ));
+        }
+    }
+    Some(entries)
+}
+
+fn push_len_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn push_toc_digest(buf: &mut Vec<u8>, entries: &[TocEntry], depth: usize) {
+    if depth > MAX_TOC_DEPTH {
+        return;
+    }
+    buf.extend_from_slice(
+        &u64::try_from(entries.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    for entry in entries {
+        push_len_bytes(buf, entry.title.as_bytes());
+        match &entry.href {
+            Some(href) => {
+                buf.push(1);
+                push_len_bytes(buf, href.as_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.push(u8::from(entry.collapsed));
+        push_toc_digest(buf, &entry.children, depth + 1);
+    }
+}
+
+fn compute_chapter_hashes(builder: &BookBuilder) -> (Vec<[u8; 32]>, Vec<bool>) {
+    let mut meta_buf = Vec::with_capacity(256);
+    match builder.source_fingerprint {
+        Some(fp) => {
+            meta_buf.push(1);
+            meta_buf.extend_from_slice(&fp);
+        }
+        None => meta_buf.push(0),
+    }
+    push_len_bytes(&mut meta_buf, format_name(builder.format).as_bytes());
+    meta_buf.extend_from_slice(
+        &u64::try_from(builder.chapters.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    for chapter in &builder.chapters {
+        push_len_bytes(&mut meta_buf, normalize_name(chapter.base()).as_bytes());
+    }
+    for (key, value) in &builder.metadata {
+        push_len_bytes(&mut meta_buf, format!("{key:?}").as_bytes());
+        push_len_bytes(&mut meta_buf, value.as_bytes());
+    }
+    push_toc_digest(&mut meta_buf, &builder.toc, 0);
+    for (label, href) in &builder.page_list {
+        push_len_bytes(&mut meta_buf, label.as_bytes());
+        push_len_bytes(&mut meta_buf, href.as_bytes());
+    }
+    if builder.source_fingerprint.is_none()
+        && let Some(archive) = &builder.resources
+    {
+        let mut names = archive.names();
+        names.sort();
+        meta_buf.extend_from_slice(&u64::try_from(names.len()).unwrap_or(u64::MAX).to_le_bytes());
+        for name in names {
+            push_len_bytes(&mut meta_buf, name.as_bytes());
+        }
+    }
+    let book_meta_hash = sha256(&meta_buf);
+    let has_fingerprint = builder.source_fingerprint.is_some();
+
+    let mut hashes = Vec::with_capacity(builder.chapters.len());
+    let mut global_flags = Vec::with_capacity(builder.chapters.len());
+    for (index, chapter) in builder.chapters.iter().enumerate() {
+        let mut ch_buf = Vec::with_capacity(128);
+        if let Some(source) = chapter.ready_source() {
+            ch_buf.extend_from_slice(b"ready");
+            if let Some(fp) = builder.source_fingerprint {
+                ch_buf.push(1);
+                ch_buf.extend_from_slice(&fp);
+            } else {
+                ch_buf.push(0);
+            }
+            push_len_bytes(&mut ch_buf, format_name(builder.format).as_bytes());
+            ch_buf.extend_from_slice(&u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes());
+            ch_buf.push(match source.syntax {
+                Syntax::Html => 0,
+                Syntax::Xhtml => 1,
+            });
+            push_len_bytes(&mut ch_buf, normalize_name(&source.base).as_bytes());
+            push_len_bytes(&mut ch_buf, source.html.as_bytes());
+            ch_buf.extend_from_slice(
+                &u64::try_from(source.css.len())
+                    .unwrap_or(u64::MAX)
+                    .to_le_bytes(),
+            );
+            for css in &source.css {
+                push_len_bytes(&mut ch_buf, css.as_bytes());
+            }
+            match source.page {
+                PageSizing::Layout => ch_buf.push(0),
+                PageSizing::Document => ch_buf.push(1),
+                PageSizing::Fixed { width, height } => {
+                    ch_buf.push(2);
+                    ch_buf.extend_from_slice(&canonical_f32_bits(width).to_le_bytes());
+                    ch_buf.extend_from_slice(&canonical_f32_bits(height).to_le_bytes());
+                }
+            }
+            hashes.push(sha256(&ch_buf));
+            global_flags.push(true);
+        } else {
+            ch_buf.extend_from_slice(b"deferred");
+            ch_buf.extend_from_slice(&book_meta_hash);
+            ch_buf.extend_from_slice(&u64::try_from(index).unwrap_or(u64::MAX).to_le_bytes());
+            push_len_bytes(&mut ch_buf, normalize_name(chapter.base()).as_bytes());
+            hashes.push(sha256(&ch_buf));
+            global_flags.push(has_fingerprint);
+        }
+    }
+    (hashes, global_flags)
+}
+
 /// What all layouts of a book share.
 struct Shared {
     format: DocumentFormat,
     chapters: Vec<Chapter>,
+    chapter_hashes: Vec<[u8; 32]>,
+    uses_global_cache: Vec<bool>,
     documents: Vec<OnceLock<Arc<Document>>>,
     /// Chapters by their path.
     paths: HashMap<String, usize>,
@@ -75,6 +487,8 @@ pub struct Book {
     pages: Cache<usize, PageContent>,
     /// Labels of a printed edition with the pages on which they start.
     labels: OnceLock<Vec<(usize, String)>>,
+    /// Optional caller-supplied or deserialized [`LayoutCache`] layered ahead of [`LayoutCache::global`].
+    explicit_cache: Option<LayoutCache>,
 }
 
 impl fmt::Debug for Book {
@@ -89,6 +503,7 @@ impl fmt::Debug for Book {
 
 impl Book {
     pub(super) fn from_builder(builder: BookBuilder, options: &OpenOptions) -> Self {
+        let (chapter_hashes, uses_global_cache) = compute_chapter_hashes(&builder);
         let mut paths = HashMap::new();
         for (index, chapter) in builder.chapters.iter().enumerate() {
             paths.entry(normalize_name(chapter.base())).or_insert(index);
@@ -97,23 +512,169 @@ impl Book {
             format: builder.format,
             documents: builder.chapters.iter().map(|_| OnceLock::new()).collect(),
             chapters: builder.chapters,
+            chapter_hashes,
+            uses_global_cache,
             paths,
             resources: Arc::new(Resources::new(builder.resources, options)),
             toc: builder.toc,
             page_list: builder.page_list,
             metadata: builder.metadata,
         };
-        Self::with_shared(Arc::new(shared), options.layout.clone())
+        Self::with_shared(Arc::new(shared), options.layout.clone(), None)
     }
 
-    fn with_shared(shared: Arc<Shared>, layout: Layout) -> Self {
+    fn with_shared(
+        shared: Arc<Shared>,
+        layout: Layout,
+        explicit_cache: Option<LayoutCache>,
+    ) -> Self {
         Self {
             reader: ReaderCss::new(&layout.user_css, &shared.resources),
             layouts: shared.chapters.iter().map(|_| Mutex::new(None)).collect(),
             pages: Cache::new(shared.resources.limits.max_cache),
             labels: OnceLock::new(),
+            explicit_cache,
             shared,
             layout,
+        }
+    }
+
+    /// Attaches a dedicated [`LayoutCache`] instance to this book.
+    #[must_use]
+    pub fn with_cache(mut self, cache: LayoutCache) -> Self {
+        self.explicit_cache = Some(cache);
+        self
+    }
+
+    /// Restores cached chapter page counts serialized by [`save_layout_cache`](Self::save_layout_cache)
+    /// so `page_count` and [`go_to_page`](Self::go_to_page) resolve without re-laying-out untouched
+    /// chapters.
+    #[must_use]
+    pub fn with_layout_cache(mut self, data: &[u8]) -> Self {
+        let cache = self.explicit_cache.take().unwrap_or_default();
+        cache.load_bytes(data);
+        LayoutCache::global().load_bytes(data);
+        self.explicit_cache = Some(cache);
+        self
+    }
+
+    /// Loads serialized [`LayoutCache`] bytes into this book's active cache and returns how many
+    /// entries matched the current layout schema version.
+    pub fn load_layout_cache(&self, data: &[u8]) -> usize {
+        let loaded_global = LayoutCache::global().load_bytes(data);
+        if let Some(cache) = &self.explicit_cache {
+            cache.load_bytes(data)
+        } else {
+            loaded_global
+        }
+    }
+
+    /// Serializes all known chapter page-count entries for this book's current layout.
+    #[must_use]
+    pub fn save_layout_cache(&self) -> Vec<u8> {
+        let mut entries = Vec::with_capacity(self.chapter_count());
+        for chapter in 0..self.chapter_count() {
+            if let (Some(key), Some(count)) = (
+                self.chapter_cache_key(chapter),
+                self.cached_page_count(chapter),
+            ) {
+                entries.push((key, count));
+            }
+        }
+        encode_cache_entries(&entries)
+    }
+
+    /// Resolves a 0-based document `page` to `(chapter_index, page_in_chapter)`, laying out only
+    /// the target chapter while using [`LayoutCache`] counts for untouched chapters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PageError::NoSuchPage`] if `page` is out of range, or [`PageError::Cancelled`]
+    /// if `cancel` stops layout of the target chapter.
+    pub fn go_to_page(
+        &self,
+        page: usize,
+        cancel: &CancelToken,
+    ) -> Result<(usize, usize), PageError> {
+        let (chapter, own_page) = self.locate(page, cancel)?;
+        let missing = || PageError::NoSuchPage(page);
+        let layout = self.chapter(chapter, cancel)?.ok_or_else(missing)?;
+        if own_page < layout.page_count() {
+            return Ok((chapter, own_page));
+        }
+        // Self-heal if an external cache blob held an outdated count for this chapter.
+        let (chapter, own_page) = self.locate(page, cancel)?;
+        let layout = self.chapter(chapter, cancel)?.ok_or_else(missing)?;
+        if own_page < layout.page_count() {
+            Ok((chapter, own_page))
+        } else {
+            Err(missing())
+        }
+    }
+
+    fn chapter_cache_key(&self, chapter: usize) -> Option<LayoutCacheKey> {
+        let base_hash = *self.shared.chapter_hashes.get(chapter)?;
+        let content_hash = if self.layout.user_css.is_empty() && self.layout.document_css {
+            base_hash
+        } else {
+            let mut buf = Vec::with_capacity(33 + self.layout.user_css.len());
+            buf.extend_from_slice(&base_hash);
+            buf.push(u8::from(self.layout.document_css));
+            buf.extend_from_slice(self.layout.user_css.as_bytes());
+            sha256(&buf)
+        };
+        Some(LayoutCacheKey::new(
+            content_hash,
+            self.layout.width,
+            self.layout.height,
+            self.layout.font_size,
+        ))
+    }
+
+    fn cached_page_count(&self, chapter: usize) -> Option<usize> {
+        if let Some(known) = self
+            .layouts
+            .get(chapter)?
+            .lock()
+            .expect("lock poisoned")
+            .as_ref()
+            .map(|layout| layout.page_count())
+        {
+            return Some(known);
+        }
+        let key = self.chapter_cache_key(chapter)?;
+        if let Some(cache) = &self.explicit_cache
+            && let Some(count) = cache.get(&key)
+        {
+            return Some(count);
+        }
+        if self
+            .shared
+            .uses_global_cache
+            .get(chapter)
+            .copied()
+            .unwrap_or(false)
+        {
+            return LayoutCache::global().get(&key);
+        }
+        None
+    }
+
+    fn store_cached_page_count(&self, chapter: usize, page_count: usize) {
+        let Some(key) = self.chapter_cache_key(chapter) else {
+            return;
+        };
+        if let Some(cache) = &self.explicit_cache {
+            cache.insert(key, page_count);
+        }
+        if self
+            .shared
+            .uses_global_cache
+            .get(chapter)
+            .copied()
+            .unwrap_or(false)
+        {
+            LayoutCache::global().insert(key, page_count);
         }
     }
 
@@ -188,21 +749,28 @@ impl Book {
             Arc::clone(&self.shared.resources),
             cancel,
         )?);
+        let page_count = layout.page_count();
         *place = Some(Arc::clone(&layout));
+        drop(place);
+        self.store_cached_page_count(chapter, page_count);
         Ok(Some(layout))
     }
 
-    /// Lays out chapters and returns their numbers of pages.
+    /// Lays out chapters (or reads their cached page counts) and returns their numbers of pages.
     fn counts(
         &self,
         chapters: Range<usize>,
         cancel: &CancelToken,
     ) -> Result<Vec<usize>, Cancelled> {
         let count = |chapter: usize| {
+            cancel.check()?;
+            if let Some(known) = self.cached_page_count(chapter) {
+                return Ok(known);
+            }
             let layout = self.chapter(chapter, cancel)?;
             Ok(layout.map_or(0, |layout| layout.page_count()))
         };
-        if chapters.len() == 1 {
+        if chapters.len() <= 1 {
             return chapters.map(count).collect();
         }
         chapters.into_par_iter().map(count).collect()
@@ -230,7 +798,7 @@ impl Book {
         if let Some(known) = self.pages.get(&page) {
             return Ok(known);
         }
-        let (chapter, own_page) = self.locate(page, cancel)?;
+        let (chapter, own_page) = self.go_to_page(page, cancel)?;
         let missing = || PageError::NoSuchPage(page);
         let layout = self.chapter(chapter, cancel)?.ok_or_else(missing)?;
         let pages = if layout.shows_page_count() {
@@ -419,7 +987,7 @@ impl PagedDocument for Book {
 
     fn page_size(&self, page: usize) -> Result<(f32, f32), PageError> {
         let cancel = CancelToken::new();
-        let (chapter, own_page) = self.locate(page, &cancel)?;
+        let (chapter, own_page) = self.go_to_page(page, &cancel)?;
         self.chapter(chapter, &cancel)?
             .and_then(|layout| layout.page_size(own_page))
             .ok_or(PageError::NoSuchPage(page))
@@ -530,7 +1098,11 @@ impl PagedDocument for Book {
     }
 
     fn with_layout(&self, layout: &Layout) -> Option<Arc<dyn PagedDocument>> {
-        let book = Self::with_shared(Arc::clone(&self.shared), layout.clone());
+        let book = Self::with_shared(
+            Arc::clone(&self.shared),
+            layout.clone(),
+            self.explicit_cache.clone(),
+        );
         Some(Arc::new(book))
     }
 
@@ -976,5 +1548,188 @@ mod tests {
             found.iter().any(|(piece, ..)| piece.contains("十一")),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn layout_cache_skips_untouched_deferred_chapters_on_reopen_and_serialize() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let make_chapters = |loads: &[Arc<AtomicUsize>; 3]| {
+            let texts = [
+                "<p>ch0a</p><div style='break-before:page'>ch0b</div>",
+                "<p>ch1a</p><div style='break-before:page'>ch1b</div><div style='break-before:page'>ch1c</div>",
+                "<p>ch2a</p>",
+            ];
+            (0..3)
+                .map(|idx| {
+                    let counter = Arc::clone(&loads[idx]);
+                    let html = texts[idx].to_owned();
+                    let base = format!("ch{idx}.xhtml");
+                    Chapter::deferred(base.clone(), move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(HtmlSource::xhtml(html.clone(), base.clone()))
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let fp = sha256(b"rupdf-ref19-fingerprint-test");
+        let opts = options(220.0, 120.0);
+        let loads1 = [
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ];
+        let first = Book::builder(DocumentFormat::Epub)
+            .source_fingerprint(fp)
+            .chapters(make_chapters(&loads1))
+            .build(&opts);
+        assert_eq!(first.page_count(&CancelToken::new()).ok(), Some(6));
+        assert_eq!(
+            loads1
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .sum::<usize>(),
+            3
+        );
+        let saved_bytes = first.save_layout_cache();
+        assert!(!saved_bytes.is_empty());
+
+        // Reopening with the same fingerprint + dimensions hits `LayoutCache::global()` with zero
+        // chapter loads for `page_count`, and loads only chapter 1 for `go_to_page(3)`.
+        let loads2 = [
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ];
+        let reopened = Book::builder(DocumentFormat::Epub)
+            .source_fingerprint(fp)
+            .chapters(make_chapters(&loads2))
+            .build(&opts);
+        assert_eq!(reopened.page_count(&CancelToken::new()).ok(), Some(6));
+        assert_eq!(
+            loads2
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            vec![0, 0, 0]
+        );
+        assert_eq!(
+            reopened.go_to_page(3, &CancelToken::new()).ok(),
+            Some((1, 1))
+        );
+        assert_eq!(
+            loads2
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            vec![0, 1, 0]
+        );
+
+        // Restoring serialized cache bytes onto an unfingerprinted book also resolves `page_count`
+        // with zero chapter loads, while changing dimensions invalidates the cache key.
+        let loads3 = [
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ];
+        let plain_first = Book::builder(DocumentFormat::Epub)
+            .chapters(make_chapters(&loads3))
+            .build(&opts)
+            .with_cache(LayoutCache::new(16));
+        assert_eq!(plain_first.page_count(&CancelToken::new()).ok(), Some(6));
+        let plain_bytes = plain_first.save_layout_cache();
+
+        let loads4 = [
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ];
+        let restored = Book::builder(DocumentFormat::Epub)
+            .chapters(make_chapters(&loads4))
+            .build(&opts)
+            .with_cache(LayoutCache::new(16))
+            .with_layout_cache(&plain_bytes);
+        assert_eq!(restored.page_count(&CancelToken::new()).ok(), Some(6));
+        assert_eq!(
+            loads4
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            vec![0, 0, 0]
+        );
+
+        let wider = restored
+            .with_layout(&Layout {
+                width: 300.0,
+                ..opts.layout
+            })
+            .expect("reflowable");
+        assert_eq!(wider.page_count(&CancelToken::new()).ok(), Some(6));
+        assert_eq!(
+            loads4
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            vec![1, 1, 1]
+        );
+    }
+
+    #[test]
+    fn cited_footnotes_render_at_bottom_of_citing_page_while_uncited_stay_in_place() {
+        let html = "<html xmlns:epub='http://www.idpf.org/2007/ops'><body>\
+            <p>Lead text<a href='#fn1'>1</a> and inline<a href='#fn2'>2</a><span id='fn2' class='rupdf-footnote-body'>InlineFootnote</span>.</p>\
+            <div style='break-before:page'>Second page body.</div>\
+            <aside id='fn1' epub:type='footnote'><p>BlockFootnote</p></aside>\
+            <aside id='fn_uncited' epub:type='footnote'><p>UncitedFootnote</p></aside>\
+            <aside id='en1' epub:type='endnote'><p>TrailingEndnote</p></aside>\
+            </body></html>";
+        let rendered = Book::builder(DocumentFormat::Epub)
+            .chapter(HtmlSource::xhtml(html, "ch1.xhtml"))
+            .build(&options(240.0, 160.0));
+        assert_eq!(rendered.page_count(&CancelToken::new()).ok(), Some(2));
+
+        let p0 = page_text(&rendered, 0);
+        let p1 = page_text(&rendered, 1);
+        let y_on = |items: &[(String, i32, i32)], needle: &str| {
+            items
+                .iter()
+                .find(|(t, ..)| t.contains(needle))
+                .map(|(_, _, y)| *y)
+        };
+        let lead_y = y_on(&p0, "Lead").expect("lead text on page 0");
+        let fn1_y = y_on(&p0, "BlockFootnote").expect("cited block footnote on page 0");
+        let fn2_y = y_on(&p0, "InlineFootnote").expect("cited inline footnote on page 0");
+        assert!(
+            fn1_y > lead_y + 40,
+            "footnote should sit at bottom of page 0: {p0:?}"
+        );
+        assert!(fn2_y > fn1_y, "second cited footnote follows first: {p0:?}");
+        assert!(y_on(&p0, "UncitedFootnote").is_none(), "{p0:?}");
+        assert!(y_on(&p0, "TrailingEndnote").is_none(), "{p0:?}");
+
+        // Page 0 draws the thin footnote separator rule via FillPath, and `#fn1` links resolve to page 0.
+        let p0_list = rendered
+            .display_list(0, &PageOptions::default())
+            .expect("page 0 renders");
+        assert!(
+            p0_list
+                .events()
+                .any(|event| matches!(event, Event::FillPath { .. })),
+            "expected thin footnote rule on page 0"
+        );
+        let links = rendered.links(0).expect("links on page 0");
+        assert!(
+            links.iter().any(|link| matches!(
+                link.target,
+                LinkTarget::Internal(Destination { page: 0, .. })
+            )),
+            "footnote link should target page 0: {links:?}"
+        );
+
+        // Uncited footnotes and endnotes remain in normal flow on page 1.
+        assert!(y_on(&p1, "BlockFootnote").is_none(), "{p1:?}");
+        assert!(y_on(&p1, "UncitedFootnote").is_some(), "{p1:?}");
+        assert!(y_on(&p1, "TrailingEndnote").is_some(), "{p1:?}");
     }
 }

@@ -508,3 +508,143 @@ fn convert_mode(mode: RawCompositeMode) -> CompositeMode {
         _ => CompositeMode::SourceOver,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SyntheticStyle;
+    use crate::testing::TestFont;
+
+    fn build_cpal_v0() -> Vec<u8> {
+        let mut cpal = Vec::new();
+        cpal.extend_from_slice(&0_u16.to_be_bytes()); // version 0
+        cpal.extend_from_slice(&2_u16.to_be_bytes()); // numPaletteEntries
+        cpal.extend_from_slice(&1_u16.to_be_bytes()); // numPalettes
+        cpal.extend_from_slice(&2_u16.to_be_bytes()); // numColorRecords
+        cpal.extend_from_slice(&14_u32.to_be_bytes()); // colorRecordsArrayOffset
+        cpal.extend_from_slice(&0_u16.to_be_bytes()); // colorRecordIndices[0]
+        // BGRA records: (B=0x10, G=0x20, R=0xE0, A=0xFF) and (B=0xFF, G=0x80, R=0x00, A=0x80)
+        cpal.extend_from_slice(&[0x10, 0x20, 0xE0, 0xFF, 0xFF, 0x80, 0x00, 0x80]);
+        cpal
+    }
+
+    fn build_colr_v0() -> Vec<u8> {
+        let mut colr = Vec::new();
+        colr.extend_from_slice(&0_u16.to_be_bytes()); // version 0
+        colr.extend_from_slice(&1_u16.to_be_bytes()); // numBaseGlyphRecords
+        colr.extend_from_slice(&14_u32.to_be_bytes()); // baseGlyphRecordsOffset
+        colr.extend_from_slice(&20_u32.to_be_bytes()); // layerRecordsOffset
+        colr.extend_from_slice(&2_u16.to_be_bytes()); // numLayerRecords
+        // BaseGlyphRecord for glyph 1: firstLayerIndex = 0, numLayers = 2
+        colr.extend_from_slice(&1_u16.to_be_bytes());
+        colr.extend_from_slice(&0_u16.to_be_bytes());
+        colr.extend_from_slice(&2_u16.to_be_bytes());
+        // Layer 0: glyph 1 with palette index 0; Layer 1: glyph 2 with foreground (0xFFFF)
+        colr.extend_from_slice(&1_u16.to_be_bytes());
+        colr.extend_from_slice(&0_u16.to_be_bytes());
+        colr.extend_from_slice(&2_u16.to_be_bytes());
+        colr.extend_from_slice(&FOREGROUND.to_be_bytes());
+        colr
+    }
+
+    fn minimal_png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1A\n".to_vec();
+        png.extend_from_slice(&13_u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&0_u32.to_be_bytes()); // CRC placeholder
+        png.extend_from_slice(&0_u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&0xAE42_6082_u32.to_be_bytes());
+        png
+    }
+
+    fn build_sbix(glyph_count: usize, png: &[u8]) -> Vec<u8> {
+        // Strike header: ppem (2) + ppi (2) + (glyph_count + 1) * 4 offsets.
+        let strike_hdr_len = 4 + (glyph_count + 1) * 4;
+        let rec_len = 8 + png.len();
+        let mut strike = Vec::new();
+        strike.extend_from_slice(&32_u16.to_be_bytes()); // ppem
+        strike.extend_from_slice(&72_u16.to_be_bytes()); // ppi
+        // Glyph 0 empty, Glyph 1 has the PNG record, remaining glyphs empty.
+        for g in 0..=glyph_count {
+            let off = if g <= 1 {
+                strike_hdr_len
+            } else {
+                strike_hdr_len + rec_len
+            };
+            strike.extend_from_slice(&(off as u32).to_be_bytes());
+        }
+        strike.extend_from_slice(&4_i16.to_be_bytes()); // originOffsetX
+        strike.extend_from_slice(&(-2_i16).to_be_bytes()); // originOffsetY
+        strike.extend_from_slice(b"png ");
+        strike.extend_from_slice(png);
+
+        let mut sbix = Vec::new();
+        sbix.extend_from_slice(&1_u16.to_be_bytes()); // version 1
+        sbix.extend_from_slice(&1_u16.to_be_bytes()); // flags
+        sbix.extend_from_slice(&1_u32.to_be_bytes()); // numStrikes
+        sbix.extend_from_slice(&12_u32.to_be_bytes()); // strikeOffsets[0]
+        sbix.extend_from_slice(&strike);
+        sbix
+    }
+
+    #[test]
+    fn colr_v0_layers_and_sbix_png_bitmaps_extract_cleanly() {
+        let mut colr_font = TestFont::squares("ColrFont", "ab");
+        colr_font.extra = vec![(*b"CPAL", build_cpal_v0()), (*b"COLR", build_colr_v0())];
+        let font = colr_font.font();
+
+        let Some(ColorGlyph::Paint(nodes)) = font.color_glyph(GlyphId(1)) else {
+            panic!("expected COLR v0 paint tree for glyph 1");
+        };
+        assert_eq!(nodes.len(), 2);
+        match &nodes[0] {
+            PaintNode::ClipPath(path, children) => {
+                assert!(!path.is_empty());
+                assert_eq!(
+                    children.as_slice(),
+                    &[PaintNode::Fill(PaintBrush::Solid(GlyphColor::Fixed(
+                        ColorRgba8::rgba(0xE0, 0x20, 0x10, 0xFF)
+                    )))]
+                );
+            }
+            other => panic!("unexpected first layer node: {other:?}"),
+        }
+        match &nodes[1] {
+            PaintNode::ClipPath(_, children) => {
+                assert_eq!(
+                    children.as_slice(),
+                    &[PaintNode::Fill(PaintBrush::Solid(GlyphColor::Foreground {
+                        alpha: 1.0
+                    }))]
+                );
+            }
+            other => panic!("unexpected second layer node: {other:?}"),
+        }
+        assert!(font.color_glyph(GlyphId(2)).is_none());
+
+        let slanted = font.with_synthetic(SyntheticStyle {
+            embolden: 0.0,
+            slant: 0.2,
+        });
+        assert!(matches!(
+            slanted.color_glyph(GlyphId(1)),
+            Some(ColorGlyph::Paint(ref root))
+                if root.len() == 1 && matches!(root[0], PaintNode::Transform(_, _))
+        ));
+
+        let png = minimal_png_header(16, 12);
+        let mut sbix_font = TestFont::squares("SbixFont", "ab");
+        sbix_font.extra = vec![(*b"sbix", build_sbix(3, &png))];
+        let bitmap_font = sbix_font.font();
+        let Some(ColorGlyph::Bitmap(bmp)) = bitmap_font.color_glyph(GlyphId(1)) else {
+            panic!("expected sbix PNG bitmap glyph for glyph 1");
+        };
+        assert_eq!((bmp.width, bmp.height), (16, 12));
+        assert_eq!(bmp.pixels, BitmapPixels::Png(png));
+        assert!(bmp.bounds.width() > 0.0 && bmp.bounds.height() > 0.0);
+    }
+}

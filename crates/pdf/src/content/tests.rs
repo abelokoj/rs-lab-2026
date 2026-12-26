@@ -1161,3 +1161,122 @@ fn cancellation_determinism_and_multithreaded_reads_with_concurrent_edits() {
         assert_eq!(doc.page_label(0), None);
     });
 }
+
+#[test]
+fn extgstate_transfer_functions_and_ais_apply_to_painted_colors_and_groups() {
+    // Exponential transfer function `f(x) = 1 - x` (`C0 [1]`, `C1 [0]`, `N 1`).
+    let invert_fn = "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>";
+    let mask_group = stream_object(
+        "/Type /XObject /Subtype /Form /BBox [0 0 20 20] \
+         /Group << /S /Transparency /I true /CS /DeviceGray >>",
+        "0.5 g 0 0 20 20 re f",
+    );
+    let inner_group = stream_object(
+        "/Type /XObject /Subtype /Form /BBox [0 0 20 20] \
+         /Group << /S /Transparency /I true /K true >>",
+        "0.2 0.4 0.8 rg 0 0 10 10 re f",
+    );
+    let file = page_file(
+        "/GSInv gs 0.25 0.5 0.75 rg 0 0 10 10 re f \
+         /GSId gs 0.25 0.5 0.75 rg 10 0 10 10 re f \
+         /GSAis gs /Fm1 Do",
+        "/Resources << \
+            /XObject << /Fm1 12 0 R >> \
+            /ExtGState << \
+                /GSInv << /TR2 10 0 R >> \
+                /GSId << /TR2 /Default >> \
+                /GSAis << /AIS true /ca 0.5 /SMask << /S /Alpha /G 11 0 R >> >> \
+            >> \
+         >>",
+        &[(10, invert_fn), (11, &mask_group), (12, &inner_group)],
+    );
+    let recorded = events(&file);
+    let fills: Vec<_> = recorded
+        .iter()
+        .filter_map(|ev| match ev {
+            Event::FillPath { paint, .. } => Some(paint),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        fills.len() >= 3,
+        "expected at least 3 fills, got {}",
+        fills.len()
+    );
+    // First fill has `TR2` `1 - x` applied to `[0.25, 0.5, 0.75]` -> `[0.75, 0.5, 0.25]`.
+    assert!((fills[0].components[0] - 0.75).abs() < 1e-5);
+    assert!((fills[0].components[1] - 0.5).abs() < 1e-5);
+    assert!((fills[0].components[2] - 0.25).abs() < 1e-5);
+    // Second fill reset `/TR2 /Default` -> `[0.25, 0.5, 0.75]`.
+    assert!((fills[1].components[0] - 0.25).abs() < 1e-5);
+    assert!((fills[1].components[1] - 0.5).abs() < 1e-5);
+    assert!((fills[1].components[2] - 0.75).abs() < 1e-5);
+    // Form transparency group pushes a soft mask + isolated knockout group.
+    assert!(recorded.iter().any(|ev| matches!(ev, Event::BeginMask(_))));
+    assert!(
+        recorded
+            .iter()
+            .any(|ev| matches!(ev, Event::BeginGroup(g) if g.isolated && g.knockout))
+    );
+}
+
+#[test]
+fn type3_word_spacing_applies_only_to_single_byte_0x20_and_scales_glyph_widths() {
+    let glyph_a = stream_object("", "50 0 0 0 40 80 d1 0 0 40 80 re f");
+    let glyph_sp = stream_object("", "20 0 d0");
+    let t3_font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] \
+                   /FontMatrix [0.01 0 0 0.01 0 0] \
+                   /CharProcs << /A 11 0 R /altsp 12 0 R >> \
+                   /Encoding << /Differences [33 /altsp 65 /A] >> \
+                   /FirstChar 65 /LastChar 65 /Widths [50] >>";
+    // At size 10 and Tw = 7:
+    // - 'A' (65) advances by `50 * 0.01 * 10 = 5.0` -> next glyph at x = 15.0
+    // - ' ' (32, `0x20`, width 0) advances by `0 + Tw = 7.0` -> next 'A' at x = 22.0
+    // - '!' (33, `/altsp`, `d0` width 20, NOT `0x20`) advances by `20 * 0.01 * 10 = 2.0` (NO `Tw`!) -> final 'A' at x = 29.0
+    let file = page_file(
+        "BT /F3 10 Tf 7 Tw 10 50 Td (A A!A) Tj ET",
+        "/Resources << /Font << /F3 10 0 R >> >>",
+        &[(10, t3_font), (11, &glyph_a), (12, &glyph_sp)],
+    );
+    let recorded = events(&file);
+    let text = recorded
+        .iter()
+        .find_map(|ev| match ev {
+            Event::FillText { text, .. } => Some(text),
+            _ => None,
+        })
+        .expect("FillText event");
+    let span = &text.spans[0];
+    let origins_x: Vec<f32> = span.glyphs.iter().map(|g| g.origin.x).collect();
+    assert_eq!(origins_x.len(), 5);
+    assert!((origins_x[0] - 10.0).abs() < 1e-4);
+    assert!((origins_x[1] - 15.0).abs() < 1e-4);
+    assert!((origins_x[2] - 22.0).abs() < 1e-4);
+    assert!((origins_x[3] - 27.0).abs() < 1e-4);
+    assert!((origins_x[4] - 29.0).abs() < 1e-4);
+}
+
+#[test]
+fn document_with_zoom_switches_ocg_usage_zoom_layers() {
+    let file = build(
+        "/OCProperties << /OCGs [10 0 R] /D << /BaseState /ON >> >>",
+        "/Resources << /Properties << /LZoom 10 0 R >> >>",
+        "/OC /LZoom BDC 10 10 30 30 re f EMC",
+        &[(
+            10,
+            "<< /Type /OCG /Name (HighZoom) /Usage << /Zoom << /min 2.0 /max 5.0 >> >> >>",
+        )],
+    );
+    let doc = document(file);
+    let low = doc
+        .with_zoom(1.0)
+        .display_list(0, &PageOptions::default())
+        .expect("1x display list");
+    assert!(!low.events().any(|e| matches!(e, Event::FillPath { .. })));
+
+    let high = doc
+        .with_zoom(2.5)
+        .display_list(0, &PageOptions::default())
+        .expect("2.5x display list");
+    assert!(high.events().any(|e| matches!(e, Event::FillPath { .. })));
+}

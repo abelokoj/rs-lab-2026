@@ -281,4 +281,57 @@ mod tests {
         assert!(ring.ink[8 * GRID + 8].abs() < 1e-3);
         assert!((ring.ink[0] - 1.0).abs() < 1e-3);
     }
+
+    #[test]
+    fn curved_glyphs_rank_by_shape_distance_and_zero_advance_blanks_do_not_match() {
+        let mut oval = Path::new();
+        oval.move_to(Point::new(0.3, 0.0));
+        oval.curve_to(
+            Point::new(0.55, 0.0),
+            Point::new(0.55, 0.7),
+            Point::new(0.3, 0.7),
+        );
+        oval.curve_to(
+            Point::new(0.05, 0.7),
+            Point::new(0.05, 0.0),
+            Point::new(0.3, 0.0),
+        );
+        oval.close();
+
+        let mut slightly_shifted_oval = Path::new();
+        slightly_shifted_oval.move_to(Point::new(0.31, 0.0));
+        slightly_shifted_oval.curve_to(
+            Point::new(0.56, 0.01),
+            Point::new(0.56, 0.69),
+            Point::new(0.31, 0.7),
+        );
+        slightly_shifted_oval.curve_to(
+            Point::new(0.06, 0.69),
+            Point::new(0.06, 0.01),
+            Point::new(0.31, 0.0),
+        );
+        slightly_shifted_oval.close();
+
+        let mut stem = Path::new();
+        stem.rect(Rect::new(0.25, 0.0, 0.35, 0.7));
+
+        let fp_oval = Fingerprint::new(&oval).expect("oval fingerprint");
+        let fp_shifted = Fingerprint::new(&slightly_shifted_oval).expect("shifted fingerprint");
+        let fp_stem = Fingerprint::new(&stem).expect("stem fingerprint");
+
+        assert!(fp_oval.distance(&fp_oval) < 1e-6);
+        let d_near = fp_oval.distance(&fp_shifted);
+        let d_far = fp_oval.distance(&fp_stem);
+        assert!(
+            d_near < 0.08 && d_near < d_far,
+            "expected curved oval distance {d_near} < stem distance {d_far}"
+        );
+
+        let matcher = GlyphMatcher::new();
+        let mut zero_adv = TestFont::squares("ZeroAdv", " ");
+        zero_adv.glyphs[0].1.clear();
+        zero_adv.extra = vec![(*b"hmtx", vec![0_u8; 8])];
+        let zero_font = zero_adv.font();
+        assert_eq!(matcher.identify(&zero_font, GlyphId(1)), None);
+    }
 }

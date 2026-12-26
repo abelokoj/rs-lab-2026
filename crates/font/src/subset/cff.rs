@@ -2,6 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use read_fonts::ps::cff::CffFontRef;
+use read_fonts::ps::charstring::CommandSink;
+use read_fonts::types::{Fixed, GlyphId as RawGlyphId};
+use rupdf_core::{Path, PathSegment, Point};
+
 use super::{CffKeying, u16_at, u32_at};
 use crate::FontError;
 use crate::encoding::BaseEncoding;
@@ -120,6 +125,9 @@ pub(super) fn subset(
     glyphs: &BTreeSet<u32>,
     keying: CffKeying,
 ) -> Result<Subset, FontError> {
+    if data.first() == Some(&2) {
+        return subset_bare_cff2(data, glyphs, keying);
+    }
     let font = Font::parse(data)?;
     let usage = Usage::find(&font, glyphs);
     let has_new_cids = keying == CffKeying::Identity;
@@ -174,7 +182,6 @@ impl<'a> Font<'a> {
     fn parse(data: &'a [u8]) -> Result<Self, FontError> {
         match data.first() {
             Some(1) => Self::read(data).ok_or(FontError::Corrupt("damaged CFF font")),
-            Some(2) => Err(FontError::Unsupported("CFF2 outlines in a PDF file")),
             _ => Err(FontError::Corrupt("not a CFF font")),
         }
     }
@@ -951,6 +958,391 @@ fn standard_string(code: u8) -> Option<u16> {
     // The standard numbers its strings in the order of the encoding, from 1.
     let codes = (0..=code).filter(|&code| BaseEncoding::Standard.name(code).is_some());
     u16::try_from(codes.count()).ok()
+}
+
+/// Collects `CFF2` charstring commands into a font-unit [`Path`].
+#[derive(Default)]
+struct Cff2PathSink {
+    path: Path,
+}
+
+impl CommandSink for Cff2PathSink {
+    fn move_to(&mut self, x: Fixed, y: Fixed) {
+        self.path.move_to(Point::new(x.to_f32(), y.to_f32()));
+    }
+
+    fn line_to(&mut self, x: Fixed, y: Fixed) {
+        self.path.line_to(Point::new(x.to_f32(), y.to_f32()));
+    }
+
+    fn curve_to(&mut self, x0: Fixed, y0: Fixed, x1: Fixed, y1: Fixed, x: Fixed, y: Fixed) {
+        self.path.curve_to(
+            Point::new(x0.to_f32(), y0.to_f32()),
+            Point::new(x1.to_f32(), y1.to_f32()),
+            Point::new(x.to_f32(), y.to_f32()),
+        );
+    }
+
+    fn close(&mut self) {
+        self.path.close();
+    }
+}
+
+/// Converts a bare `CFF2` table at its default instance into a standalone Version 1 `CFF` subset.
+fn subset_bare_cff2(
+    data: &[u8],
+    glyphs: &BTreeSet<u32>,
+    keying: CffKeying,
+) -> Result<Subset, FontError> {
+    let cff =
+        CffFontRef::new_cff2(data, None).map_err(|_| FontError::Corrupt("damaged CFF2 font"))?;
+    let glyph_count = cff.num_glyphs();
+    if glyph_count == 0 {
+        return Err(FontError::Corrupt("the CFF2 font has no glyphs"));
+    }
+    if glyph_count > u32::from(u16::MAX) {
+        return Err(FontError::LimitExceeded);
+    }
+
+    let mut kept_glyphs = BTreeMap::new();
+    for gid in std::iter::once(0).chain(glyphs.range(..glyph_count).copied()) {
+        if kept_glyphs.contains_key(&gid) {
+            continue;
+        }
+        let raw = RawGlyphId::new(gid);
+        let subfont_idx = cff
+            .subfont_index(raw)
+            .map_err(|_| FontError::Corrupt("damaged CFF2 FDSelect"))?;
+        let subfont = cff
+            .subfont(subfont_idx, &[])
+            .map_err(|_| FontError::Corrupt("damaged CFF2 subfont"))?;
+        let mut sink = Cff2PathSink::default();
+        cff.evaluate_charstring(&subfont, raw, &[], &mut sink)
+            .map_err(|_| FontError::Corrupt("damaged CFF2 charstring"))?;
+        kept_glyphs.insert(gid, (sink.path, None));
+    }
+
+    synthesize_v1(b"CFF2Subset", 1000, glyph_count, &kept_glyphs, keying)
+}
+
+/// Synthesizes a standalone Version 1 `CFF` font from extracted font-unit outlines and optional
+/// horizontal advance widths.
+pub(super) fn synthesize_v1(
+    name: &[u8],
+    units: u16,
+    glyph_count: u32,
+    kept_glyphs: &BTreeMap<u32, (Path, Option<i16>)>,
+    keying: CffKeying,
+) -> Result<Subset, FontError> {
+    let count = usize::try_from(glyph_count).map_err(|_| FontError::LimitExceeded)?;
+    if count == 0 {
+        return Err(FontError::Corrupt("the font has no glyphs"));
+    }
+    let _ = u16::try_from(count).map_err(|_| FontError::LimitExceeded)?;
+
+    let is_cid_keyed = keying == CffKeying::Identity;
+    let clean_name = sanitize_cff_name(name);
+
+    let mut encoded_kept: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut font_bounds = [0_i16; 4];
+    let mut has_bounds = false;
+    let mut kept = BTreeSet::new();
+
+    for (&gid, (outline, advance)) in kept_glyphs {
+        if gid >= glyph_count {
+            continue;
+        }
+        kept.insert(gid);
+        let (code, bounds) = encode_type2_outline(outline, *advance);
+        if let Some(b) = bounds {
+            if has_bounds {
+                font_bounds[0] = font_bounds[0].min(b[0]);
+                font_bounds[1] = font_bounds[1].min(b[1]);
+                font_bounds[2] = font_bounds[2].max(b[2]);
+                font_bounds[3] = font_bounds[3].max(b[3]);
+            } else {
+                font_bounds = b;
+                has_bounds = true;
+            }
+        }
+        encoded_kept.insert(gid, code);
+    }
+    if !kept.contains(&0) {
+        kept.insert(0);
+        encoded_kept.insert(0, vec![charstring::END_CHAR]);
+    }
+
+    let empty_charstring = [charstring::END_CHAR];
+    let charstrings: Vec<&[u8]> = (0..glyph_count)
+        .map(|gid| {
+            encoded_kept
+                .get(&gid)
+                .map_or(&empty_charstring[..], Vec::as_slice)
+        })
+        .collect();
+
+    let owned_strings: Vec<Vec<u8>> = if is_cid_keyed {
+        vec![b"Adobe".to_vec(), b"Identity".to_vec()]
+    } else {
+        (STANDARD_STRINGS..count)
+            .map(|gid| {
+                let gid_u32 = gid as u32;
+                if kept.contains(&gid_u32) {
+                    format!("g{gid}").into_bytes()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    };
+    let string_slices: Vec<&[u8]> = owned_strings.iter().map(Vec::as_slice).collect();
+
+    let charset_ids: Vec<u16> = (0..count).map(|gid| gid as u16).collect();
+    let charset_bytes = write_charset(&charset_ids);
+    let private_bytes = [139_u8, 20, 139, 21];
+
+    let build_top = |places: &Places| -> Result<Vec<u8>, FontError> {
+        let mut top = Vec::new();
+        if is_cid_keyed {
+            push_entry(
+                &mut top,
+                op::ROS,
+                &[to_i32(STANDARD_STRINGS)?, to_i32(STANDARD_STRINGS + 1)?, 0],
+            );
+            push_entry(&mut top, op::CID_COUNT, &[to_i32(count)?]);
+        }
+        if units != 1000 && units > 0 {
+            let scale = 1.0 / f64::from(units);
+            for value in [scale, 0.0, 0.0, scale, 0.0, 0.0] {
+                push_real_operand(&mut top, value);
+            }
+            top.extend([12, 7]);
+        }
+        let bbox_i32 = font_bounds.map(i32::from);
+        push_entry(&mut top, 5, &bbox_i32);
+        push_entry(&mut top, op::CHARSET, &[places.charset]);
+        push_entry(&mut top, op::CHAR_STRINGS, &[places.charstrings]);
+        if is_cid_keyed {
+            push_entry(&mut top, op::FD_ARRAY, &[places.fd_array]);
+            push_entry(&mut top, op::FD_SELECT, &[places.fd_select]);
+        } else {
+            push_entry(&mut top, op::ENCODING, &[0]);
+            push_entry(&mut top, op::PRIVATE, &places.private);
+        }
+        write_index(&[top])
+    };
+
+    let mut file = vec![1, 0, 4, 4];
+    file.extend(write_index(&[clean_name.as_slice()])?);
+
+    let mut places = Places::default();
+    let mut body = Body {
+        start: file.len() + build_top(&places)?.len(),
+        data: Vec::new(),
+    };
+
+    body.add(&write_index(&string_slices)?)?;
+    body.add(&write_index::<&[u8]>(&[])?)?;
+    places.charset = body.add(&charset_bytes)?;
+    places.charstrings = body.add(&write_index(&charstrings)?)?;
+    places.private = [to_i32(private_bytes.len())?, body.add(&private_bytes)?];
+
+    if is_cid_keyed {
+        let mut fd = Vec::new();
+        push_entry(&mut fd, op::PRIVATE, &places.private);
+        places.fd_array = body.add(&write_index(&[fd])?)?;
+        let selected = vec![0_u8; count];
+        places.fd_select = body.add(&write_fd_select(&selected)?)?;
+    }
+
+    file.extend(build_top(&places)?);
+    file.append(&mut body.data);
+
+    Ok(Subset {
+        data: file,
+        is_cid_keyed,
+        kept,
+        glyph_count,
+    })
+}
+
+fn sanitize_cff_name(raw: &[u8]) -> Vec<u8> {
+    let filtered: Vec<u8> = raw
+        .iter()
+        .copied()
+        .filter(|&b| {
+            (33..=126).contains(&b)
+                && !matches!(
+                    b,
+                    b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'<' | b'>' | b'/' | b'%'
+                )
+        })
+        .take(63)
+        .collect();
+    if filtered.is_empty() {
+        b"CFF2Subset".to_vec()
+    } else {
+        filtered
+    }
+}
+
+/// Encodes a font-unit [`Path`] and optional advance width into a Type 2 charstring.
+fn encode_type2_outline(outline: &Path, advance: Option<i16>) -> (Vec<u8>, Option<[i16; 4]>) {
+    const LINE_OP: u8 = 5;
+    const CURVE_OP: u8 = 8;
+    const MOVE_OP: u8 = 21;
+    const ARG_LIMIT: usize = 48;
+
+    struct Pen {
+        code: Vec<u8>,
+        at: (i32, i32),
+        operator: u8,
+        operands: Vec<i32>,
+    }
+
+    impl Pen {
+        fn flush(&mut self) {
+            if self.operands.is_empty() {
+                return;
+            }
+            for operand in self.operands.drain(..) {
+                push_charstring_int(&mut self.code, operand);
+            }
+            self.code.push(self.operator);
+        }
+
+        fn add(&mut self, operator: u8, points: &[(i32, i32)]) {
+            let is_full = self.operands.len() + points.len() * 2 > ARG_LIMIT;
+            if self.operator != operator || operator == MOVE_OP || is_full {
+                self.flush();
+            }
+            self.operator = operator;
+            for &point in points {
+                self.operands.push(point.0 - self.at.0);
+                self.operands.push(point.1 - self.at.1);
+                self.at = point;
+            }
+        }
+    }
+
+    let place = |point: Point| {
+        (
+            point.x.round().clamp(-16_000.0, 16_000.0) as i32,
+            point.y.round().clamp(-16_000.0, 16_000.0) as i32,
+        )
+    };
+
+    let mut pen = Pen {
+        code: Vec::new(),
+        at: (0, 0),
+        operator: 0,
+        operands: Vec::new(),
+    };
+    if let Some(adv) = advance {
+        push_charstring_int(&mut pen.code, i32::from(adv));
+    }
+
+    let mut start = (0, 0);
+    let mut is_closed = false;
+    for segment in outline.segments() {
+        let was_closed = std::mem::replace(&mut is_closed, *segment == PathSegment::Close);
+        if was_closed && !matches!(segment, PathSegment::MoveTo(_) | PathSegment::Close) {
+            pen.add(MOVE_OP, &[start]);
+        }
+        match *segment {
+            PathSegment::MoveTo(point) => {
+                start = place(point);
+                pen.add(MOVE_OP, &[start]);
+            }
+            PathSegment::LineTo(point) => pen.add(LINE_OP, &[place(point)]),
+            PathSegment::CurveTo(a, b, end) => {
+                pen.add(CURVE_OP, &[place(a), place(b), place(end)]);
+            }
+            PathSegment::Close => {}
+        }
+    }
+    pen.flush();
+    pen.code.push(charstring::END_CHAR);
+
+    let area = outline.bounds();
+    let bounds = (!outline.is_empty() && area.is_valid()).then(|| {
+        [
+            area.x0.floor().clamp(-16_000.0, 16_000.0) as i16,
+            area.y0.floor().clamp(-16_000.0, 16_000.0) as i16,
+            area.x1.ceil().clamp(-16_000.0, 16_000.0) as i16,
+            area.y1.ceil().clamp(-16_000.0, 16_000.0) as i16,
+        ]
+    });
+
+    (pen.code, bounds)
+}
+
+fn push_charstring_int(code: &mut Vec<u8>, value: i32) {
+    match value {
+        -107..=107 => code.push((value + 139) as u8),
+        108..=1131 => {
+            let rest = value - 108;
+            code.extend([(rest / 256 + 247) as u8, (rest % 256) as u8]);
+        }
+        -1131..=-108 => {
+            let rest = -value - 108;
+            code.extend([(rest / 256 + 251) as u8, (rest % 256) as u8]);
+        }
+        _ => {
+            let clamped = value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            code.push(28);
+            code.extend(clamped.to_be_bytes());
+        }
+    }
+}
+
+fn push_real_operand(dict: &mut Vec<u8>, value: f64) {
+    let text = format!("{value:.10}");
+    let trimmed = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text.as_str()
+    };
+    let text = if trimmed.is_empty() || trimmed == "-" {
+        "0"
+    } else {
+        trimmed
+    };
+    let mut nibbles = Vec::with_capacity(text.len() + 2);
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let nibble = match bytes[idx] {
+            b'.' => 0x0A,
+            b'e' | b'E' => {
+                if bytes.get(idx + 1) == Some(&b'-') {
+                    idx += 1;
+                    0x0C
+                } else {
+                    if bytes.get(idx + 1) == Some(&b'+') {
+                        idx += 1;
+                    }
+                    0x0B
+                }
+            }
+            b'-' => 0x0E,
+            digit => digit.wrapping_sub(b'0') & 0x0F,
+        };
+        nibbles.push(nibble);
+        idx += 1;
+    }
+    nibbles.push(0x0F);
+    if nibbles.len() % 2 == 1 {
+        nibbles.push(0x0F);
+    }
+    dict.push(30);
+    dict.extend(
+        nibbles
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| (pair[0] << 4) | pair[1]),
+    );
 }
 
 #[cfg(test)]

@@ -22,6 +22,18 @@ public class Point {
         this(p.x, p.y);
     }
 
+    public Point offset(float dx, float dy) {
+        this.x += dx;
+        this.y += dy;
+        return this;
+    }
+
+    public float distanceTo(Point other) {
+        float dx = other.x - x;
+        float dy = other.y - y;
+        return (float) Math.hypot(dx, dy);
+    }
+
     /** Transforms this point in place by affine matrix {@code tm}. */
     public Point transform(Matrix tm) {
         float nx = x * tm.a + y * tm.c + tm.e;
@@ -29,6 +41,11 @@ public class Point {
         this.x = nx;
         this.y = ny;
         return this;
+    }
+
+    /** Returns a new {@code Point} transformed by {@code tm} without mutating this point. */
+    public Point transformed(Matrix tm) {
+        return new Point(this).transform(tm);
     }
 
     @Override

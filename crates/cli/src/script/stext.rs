@@ -63,6 +63,12 @@ pub(crate) struct JsArchive {
     limit: usize,
 }
 
+impl JsArchive {
+    pub(crate) fn inner_arc(&self) -> Arc<dyn Archive> {
+        Arc::clone(&self.inner)
+    }
+}
+
 /// HTML layout story exposed as `Story`.
 #[derive(Debug)]
 pub(crate) struct JsStory(pub(crate) RefCell<Story>);
@@ -180,6 +186,36 @@ fn register_structured_text(runtime: &mut Runtime) -> Result<(), ScriptError> {
         .method("getBounds", 0, |this, _, _| {
             Ok(rect_to_js_array(this.0.borrow().bounds()))
         })
+        .method("isEmpty", 0, |this, _, _| {
+            Ok(Value::Bool(this.0.borrow().blocks().is_empty()))
+        })
+        .method("snapSelection", 3, |this, scope, args| {
+            let a = val_to_point(scope, arg(args, 0))?;
+            let b = val_to_point(scope, arg(args, 1))?;
+            let mode = match val_to_string(scope, arg(args, 2))?
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "word" | "1" => SelectionMode::Word,
+                "line" | "2" => SelectionMode::Line,
+                _ => SelectionMode::Character,
+            };
+            let sel = this.0.borrow().select(a, b, mode);
+            let quads = this.0.borrow().highlight(a, b);
+            let obj = scope.object()?;
+            scope.set(
+                &obj,
+                "text",
+                &Value::String(this.0.borrow().copy(sel.chars)),
+            )?;
+            scope.set(
+                &obj,
+                "quads",
+                &Value::Array(quads.into_iter().map(quad_to_js_array).collect()),
+            )?;
+            Ok(Value::Object(obj))
+        })
         .method("getBlocks", 0, |this, scope, _| {
             let json_text = this.format_as(StextFormat::Json)?;
             let parsed: serde_json::Value = serde_json::from_str(&json_text)
@@ -262,6 +298,7 @@ fn register_structured_text(runtime: &mut Runtime) -> Result<(), ScriptError> {
                         let img = Value::Object(scope.create(JsImage {
                             image: ib.image.clone(),
                             dpi: (72.0, 72.0),
+                            interpolate: std::cell::Cell::new(true),
                         })?);
                         call_walker(
                             scope,

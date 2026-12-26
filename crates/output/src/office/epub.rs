@@ -194,7 +194,7 @@ impl EpubWriter {
                     } else {
                         ""
                     };
-                    let runs = build_runs(page, slice, links);
+                    let runs = build_runs(page, slice, links, self.context.page_map());
                     let html = format!("<li{attrs}{dir}>{}</li>\n", format_runs(&runs, true));
                     self.push_html(&html)?;
                 }
@@ -241,7 +241,7 @@ impl EpubWriter {
         } else {
             ""
         };
-        let runs = build_runs(page, &chars, links);
+        let runs = build_runs(page, &chars, links, self.context.page_map());
         match block.role {
             TextRole::Heading(level) => {
                 let level = level.clamp(1, 6);
@@ -345,7 +345,7 @@ impl EpubWriter {
                             html.push_str("<br/>");
                         }
                         let chars = running_chars(page, page.block_lines(tb));
-                        let runs = build_runs(page, &chars, links);
+                        let runs = build_runs(page, &chars, links, self.context.page_map());
                         html.push_str(&format_runs(&runs, true));
                         wrote = true;
                     }
@@ -651,27 +651,28 @@ fn nav_xhtml(
     xml
 }
 
-/// Emits a valid nested `<ol>/<li>` TOC hierarchy from flat `(level, title, href)` entries.
+/// Emits a valid nested `<ol>/<li>` TOC hierarchy with a single root `<ol>`.
 fn write_nested_toc(xml: &mut String, toc: &[TocEntry]) {
-    if toc.is_empty() {
+    let Some(first) = toc.first() else {
         return;
-    }
-    let mut stack: Vec<u8> = Vec::new();
-    for entry in toc {
-        while stack.last().is_some_and(|&top| top > entry.level) {
-            xml.push_str("</li>\n</ol>\n");
-            stack.pop();
-        }
-        if let Some(&top) = stack.last() {
-            if top == entry.level {
-                xml.push_str("</li>\n");
-            } else {
-                xml.push_str("\n<ol>\n");
-                stack.push(entry.level);
+    };
+    xml.push_str("<ol>\n");
+    let mut stack: Vec<u8> = vec![first.level];
+    for (idx, entry) in toc.iter().enumerate() {
+        if idx > 0 {
+            while stack.len() > 1 && stack[stack.len() - 2] >= entry.level {
+                xml.push_str("</li>\n</ol>\n");
+                stack.pop();
             }
-        } else {
-            xml.push_str("<ol>\n");
-            stack.push(entry.level);
+            if let Some(top) = stack.last_mut() {
+                if entry.level <= *top {
+                    *top = entry.level;
+                    xml.push_str("</li>\n");
+                } else {
+                    xml.push_str("\n<ol>\n");
+                    stack.push(entry.level);
+                }
+            }
         }
         let _ = write!(
             xml,
@@ -946,5 +947,86 @@ mod tests {
             "{nav}"
         );
         assert!(nav.contains("epub:type=\"page-list\""), "{nav}");
+    }
+
+    #[test]
+    fn epub_nested_toc_keeps_single_root_ol_and_remaps_page_subset_links() {
+        let toc = vec![
+            TocEntry {
+                level: 2,
+                title: "Preface".to_owned(),
+                href: "chapters/chapter-0001.xhtml#h1".to_owned(),
+            },
+            TocEntry {
+                level: 1,
+                title: "Chapter One".to_owned(),
+                href: "chapters/chapter-0001.xhtml#h2".to_owned(),
+            },
+            TocEntry {
+                level: 3,
+                title: "Deep Note".to_owned(),
+                href: "chapters/chapter-0001.xhtml#h3".to_owned(),
+            },
+            TocEntry {
+                level: 2,
+                title: "Section 1.1".to_owned(),
+                href: "chapters/chapter-0001.xhtml#h4".to_owned(),
+            },
+        ];
+        let nav_xml = nav_xhtml("Test", "en", &toc, 0, &HashMap::new());
+        let doc = Document::parse(nav_xml.as_bytes()).expect("valid nav.xhtml XML");
+        let root = doc.root().expect("html root");
+        let toc_nav = root
+            .find_all("nav")
+            .find(|n| n.attr("id") == Some("toc"))
+            .expect("toc nav element");
+        let direct_ols = toc_nav.elements().filter(|n| n.matches("ol")).count();
+        assert_eq!(direct_ols, 1, "expected single root <ol> in {nav_xml}");
+        for li in toc_nav.find_all("li") {
+            let child_ols = li.elements().filter(|n| n.matches("ol")).count();
+            assert!(
+                child_ols <= 1,
+                "each <li> may contain at most one child <ol>: {nav_xml}"
+            );
+        }
+
+        let p5 = epub_page("Chapter Five", "JumpNext. JumpOut.", false);
+        let p6 = epub_page("Chapter Six", "Destination page.", false);
+        let extras5 = PageExtras {
+            links: vec![
+                Link {
+                    areas: vec![Quad::from_rect(Rect::new(18.0, 75.0, 80.0, 100.0))],
+                    target: LinkTarget::Internal(Destination::page_top(5)),
+                    description: None,
+                },
+                Link {
+                    areas: vec![Quad::from_rect(Rect::new(90.0, 75.0, 180.0, 100.0))],
+                    target: LinkTarget::Internal(Destination::page_top(1)),
+                    description: None,
+                },
+            ],
+        };
+        let map = [usize::MAX, usize::MAX, usize::MAX, usize::MAX, 0, 1];
+        let options = WriterOptions::default().with_page_map(Some(&map));
+        let (sink, buffer) = Sink::memory();
+        let mut writer = create_writer(OutputFormat::Epub, options, sink).expect("writer");
+        writer.add_page_with(&p5, &extras5).expect("p5");
+        writer.add_page(&p6).expect("p6");
+        writer.finish().expect("finish");
+
+        let zip = archive::open(buffer.take().into()).expect("ZIP");
+        let ch1 = String::from_utf8(
+            zip.read("EPUB/chapters/chapter-0001.xhtml", 4 << 20)
+                .expect("ch1"),
+        )
+        .expect("UTF-8");
+        assert!(
+            ch1.contains("href=\"chapter-0002.xhtml#page_2\""),
+            "remapped link to page 6 -> output page 2 missing: {ch1}"
+        );
+        assert!(
+            !ch1.contains("page_1\"") || !ch1.contains(">JumpOut"),
+            "excluded page link should be dropped: {ch1}"
+        );
     }
 }

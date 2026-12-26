@@ -2,25 +2,28 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File as FsFile};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rupdf::{Document, OpenOptions};
+use rupdf_codec::crypto::md5;
 use rupdf_core::CancelToken;
 use rupdf_core::number::format_real_f32;
 use rupdf_display::{Device, DisplayList, Event, ReplayOptions, TraceDevice};
 use rupdf_font::WritingMode;
 use rupdf_font::cmap::CMap;
-use rupdf_stext::{NeedleSyntax, SearchOptions, Searcher, StextOptions, TextPage};
+use rupdf_stext::{
+    FlattenOptions, NeedleSyntax, SearchIndex, SearchOptions, Searcher, StextOptions, TextPage,
+};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     DirCMapSource, OpenOptionFlags, RunIo, apply_parsed_resource_dirs, build_open_options,
-    write_output_bytes,
+    hex_lower, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -40,6 +43,10 @@ const GREP_LONG: &[LongFlag] = &[
     LongFlag::switch("ignore-case"),
     LongFlag::switch("case-sensitive"),
     LongFlag::switch("ignore-diacritics"),
+    LongFlag::switch("keep-lines"),
+    LongFlag::switch("keep-paragraphs"),
+    LongFlag::switch("keep-hyphens"),
+    LongFlag::value("index"),
     LongFlag::switch("count"),
     LongFlag::switch("files-with-matches"),
     LongFlag::switch("page-number"),
@@ -384,6 +391,18 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         !use_exact && !use_regex
     };
     let whole_words = parsed.has('w') || parsed.has_long("whole-words");
+    let keep_lines = parsed.has_long("keep-lines");
+    let keep_paragraphs = parsed.has_long("keep-paragraphs");
+    let keep_hyphens = parsed.has_long("keep-hyphens");
+    let index_arg = parsed.long_value("index").map(str::to_owned);
+    if let Some(ref idx_target) = index_arg
+        && files.len() > 1
+        && !Path::new(idx_target).is_dir()
+    {
+        return Err(CliError::usage(
+            "--index <file> with multiple input documents requires an existing directory path",
+        ));
+    }
 
     let search_opts = SearchOptions {
         syntax: if use_regex {
@@ -396,7 +415,11 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         ignore_case,
         ignore_diacritics,
         whole_words,
-        ..SearchOptions::default()
+        flatten: FlattenOptions {
+            keep_lines,
+            keep_paragraphs,
+            keep_hyphens,
+        },
     };
 
     let searcher = Searcher::new([pattern.as_str()], &search_opts)
@@ -430,38 +453,110 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         };
         let cancel = CancelToken::new();
 
-        let per_page: Vec<Vec<GrepMatch>> = selected
+        let (candidate_pages, cached_pages): (Vec<usize>, BTreeMap<usize, TextPage>) =
+            if let Some(ref idx_target) = index_arg {
+                let raw_doc_bytes = fs::read(file_path)?;
+                let doc_hash = md5(&raw_doc_bytes);
+                drop(raw_doc_bytes);
+                let idx_path = if Path::new(idx_target).is_dir() {
+                    Path::new(idx_target).join(format!("{}.idx", hex_lower(&doc_hash)))
+                } else {
+                    PathBuf::from(idx_target)
+                };
+
+                let existing_index = if idx_path.is_file() {
+                    FsFile::open(&idx_path)
+                        .ok()
+                        .and_then(|f| SearchIndex::read_from(doc_hash, BufReader::new(f)).ok())
+                } else {
+                    None
+                };
+
+                if let Some(index) = existing_index {
+                    let filtered = selected
+                        .into_iter()
+                        .filter(|&page_index| index.may_match(page_index, &searcher))
+                        .collect();
+                    (filtered, BTreeMap::new())
+                } else {
+                    let all_indices: Vec<usize> = (0..page_count).collect();
+                    let extracted: Vec<(usize, TextPage)> = all_indices
+                        .par_iter()
+                        .map(|&p_idx| -> CliResult<(usize, TextPage)> {
+                            let page = doc.page(p_idx)?;
+                            let list = page.display_list()?;
+                            let tp = TextPage::from_display_list(&list, &stext_opts, &cancel)?;
+                            Ok((p_idx, tp))
+                        })
+                        .collect::<CliResult<Vec<_>>>()?;
+
+                    let mut built_index = SearchIndex::new();
+                    let mut cache = BTreeMap::new();
+                    for (p_idx, tp) in extracted {
+                        built_index.insert(p_idx, &tp);
+                        if selected.binary_search(&p_idx).is_ok() || selected.contains(&p_idx) {
+                            cache.insert(p_idx, tp);
+                        }
+                    }
+                    if let Some(parent) = idx_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let mut out_idx = BufWriter::new(FsFile::create(&idx_path)?);
+                    built_index.write_to(doc_hash, &mut out_idx)?;
+                    out_idx.flush()?;
+
+                    let filtered: Vec<usize> = selected
+                        .into_iter()
+                        .filter(|&page_index| built_index.may_match(page_index, &searcher))
+                        .collect();
+                    cache.retain(|k, _| filtered.contains(k));
+                    (filtered, cache)
+                }
+            } else {
+                (selected, BTreeMap::new())
+            };
+
+        let collect_page_hits = |page_index: usize, text_page: &TextPage| -> Vec<GrepMatch> {
+            let hits = searcher.search_page(text_page, page_index);
+            let mut out = Vec::with_capacity(hits.len());
+            for hit in hits {
+                let matched = text_page.copy(hit.chars.clone());
+                let line_text = text_page
+                    .line_of(hit.chars.start)
+                    .and_then(|i| text_page.lines().get(i))
+                    .map(|line| text_page.line_text(line))
+                    .unwrap_or_default();
+                let quads = hit
+                    .quads
+                    .iter()
+                    .map(|q| {
+                        [
+                            q.ul.x, q.ul.y, q.ur.x, q.ur.y, q.ll.x, q.ll.y, q.lr.x, q.lr.y,
+                        ]
+                    })
+                    .collect();
+                out.push(GrepMatch {
+                    page: page_index + 1,
+                    line_text,
+                    matched,
+                    quads,
+                });
+            }
+            out
+        };
+
+        let per_page: Vec<Vec<GrepMatch>> = candidate_pages
             .par_iter()
             .map(|&page_index| -> CliResult<Vec<GrepMatch>> {
+                if let Some(cached) = cached_pages.get(&page_index) {
+                    return Ok(collect_page_hits(page_index, cached));
+                }
                 let page = doc.page(page_index)?;
                 let list = page.display_list()?;
                 let text_page = TextPage::from_display_list(&list, &stext_opts, &cancel)?;
-                let hits = searcher.search_page(&text_page, page_index);
-                let mut out = Vec::with_capacity(hits.len());
-                for hit in hits {
-                    let matched = text_page.copy(hit.chars.clone());
-                    let line_text = text_page
-                        .line_of(hit.chars.start)
-                        .and_then(|i| text_page.lines().get(i))
-                        .map(|line| text_page.line_text(line))
-                        .unwrap_or_default();
-                    let quads = hit
-                        .quads
-                        .iter()
-                        .map(|q| {
-                            [
-                                q.ul.x, q.ul.y, q.ur.x, q.ur.y, q.ll.x, q.ll.y, q.lr.x, q.lr.y,
-                            ]
-                        })
-                        .collect();
-                    out.push(GrepMatch {
-                        page: page_index + 1,
-                        line_text,
-                        matched,
-                        quads,
-                    });
-                }
-                Ok(out)
+                Ok(collect_page_hits(page_index, &text_page))
             })
             .collect::<CliResult<Vec<_>>>()?;
 
@@ -592,6 +687,10 @@ fn write_grep_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -E / --exact               Exact literal match\n\
            -S / --ignore-diacritics   Ignore diacritics / accents\n\
            -w / --whole-words         Whole words only\n\
+           --keep-lines               Preserve line breaks instead of joining lines with spaces\n\
+           --keep-paragraphs          Preserve paragraph breaks during text flattening\n\
+           --keep-hyphens             Preserve trailing line-break hyphens without dehyphenating\n\
+           --index <file>             Load or build a persistent trigram SearchIndex file\n\
            -c / --count               Print match count per file\n\
            -l / --files-with-matches  Print only matching file paths\n\
            -n / --page-number         Prefix output with 1-based page numbers\n\
@@ -796,7 +895,7 @@ struct ExtractedSections {
     bf_ranges: Vec<BfEntry>,
 }
 
-/// Tokenizes a PostScript `CMap` stream to extract codespace, CID, notdef, and BF tables.
+/// Tokenizes a `PostScript` `CMap` stream to extract codespace, CID, notdef, and BF tables.
 fn parse_cmap_sections(bytes: &[u8]) -> ExtractedSections {
     let tokens = tokenize_ps_cmap(bytes);
     let mut out = ExtractedSections {

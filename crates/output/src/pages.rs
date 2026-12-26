@@ -103,6 +103,9 @@ pub struct WriterOptions {
     pub diagnostics: Diagnostics,
     /// Draws glyphs that fonts store as SVG documents.
     pub svg_glyphs: Option<Arc<dyn SvgGlyphs>>,
+    /// Optional mapping from 0-based source page index to 0-based output page index (`usize::MAX`
+    /// marks pages outside the converted subset whose internal links are dropped).
+    pub page_map: Option<Arc<[usize]>>,
 }
 
 impl WriterOptions {
@@ -113,6 +116,14 @@ impl WriterOptions {
     /// Returns [`OutputError::Option`] if the text is malformed.
     pub fn parse(text: &str) -> Result<Self, OutputError> {
         Ok(Options::parse(text)?.into())
+    }
+
+    /// Attaches an optional source-to-output 0-based `page_map` for remapping internal links when
+    /// converting a subset of pages (`usize::MAX` marks excluded source pages).
+    #[must_use]
+    pub fn with_page_map(mut self, page_map: Option<&[usize]>) -> Self {
+        self.page_map = page_map.map(Arc::from);
+        self
     }
 }
 
@@ -132,6 +143,7 @@ pub(crate) struct Context {
     pub(crate) cancel: CancelToken,
     pub(crate) diagnostics: Diagnostics,
     pub(crate) svg_glyphs: Option<Arc<dyn SvgGlyphs>>,
+    pub(crate) page_map: Option<Arc<[usize]>>,
 }
 
 impl Context {
@@ -143,6 +155,23 @@ impl Context {
         options.diagnostics = self.diagnostics.clone();
         options.svg_glyphs.clone_from(&self.svg_glyphs);
         options
+    }
+
+    /// Returns the optional source-to-output 0-based page map.
+    pub(crate) fn page_map(&self) -> Option<&[usize]> {
+        self.page_map.as_deref()
+    }
+}
+
+/// Maps a 0-based `source_page` through an optional `page_map`, returning `None` when the target
+/// page lies outside the converted subset (`usize::MAX` or out of bounds).
+pub(crate) fn remap_page(page_map: Option<&[usize]>, source_page: usize) -> Option<usize> {
+    match page_map {
+        None => Some(source_page),
+        Some(map) => map
+            .get(source_page)
+            .copied()
+            .filter(|&out_page| out_page != usize::MAX),
     }
 }
 
@@ -225,12 +254,14 @@ pub fn create_writer(
         cancel,
         diagnostics,
         svg_glyphs,
+        page_map,
     } = options;
     let context = Context {
         limits,
         cancel: cancel.clone(),
         diagnostics: diagnostics.clone(),
         svg_glyphs,
+        page_map,
     };
     let start: Start = match format {
         OutputFormat::Pdf => {

@@ -2,6 +2,7 @@
 //! `Outline`, `OutlineIterator`, `Buffer`, `Archive`, `TreeArchive`, and `DocumentWriter`.
 
 use std::fs;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use jni::EnvUnowned;
@@ -12,22 +13,23 @@ use rupdf::{
     Permissions, RenderConfig, SearchOptions, Sink, WriterOptions, compare_documents,
     create_writer,
 };
-use rupdf_core::archive::{FolderArchive, MemoryArchive, open as open_archive};
+use rupdf_core::archive::{FolderArchive, MemoryArchive, MultiArchive, open as open_archive};
 use rupdf_core::{CancelToken, IntRect, Limits, Matrix};
 use rupdf_display::{Destination, DestinationView, LinkTarget, OutlineItem, ReplayOptions};
-use rupdf_pdf::protect::set_outline;
+use rupdf_pdf::protect::{read_metadata, set_metadata as set_pdf_metadata, set_outline};
 use rupdf_pdf::syntax::Available;
 use rupdf_render::{AlphaChannel, Background, Depth};
 use serde::Serialize;
 
 use crate::convert::{
-    LinkDto, OutlineDto, index_from_jint, matrix_from_coords, new_byte_array, new_float_array,
-    new_jstring, quad_to_array, read_bytes, read_opt_string, read_string, rect_from_coords,
-    rect_to_array, to_json_jstring, usize_to_jint,
+    LinkDto, LinkTargetDto, OutlineDto, index_from_jint, matrix_from_coords, new_byte_array,
+    new_float_array, new_int_array, new_jstring, quad_to_array, read_bytes, read_opt_string,
+    read_string, rect_from_coords, rect_to_array, to_json_jstring, usize_to_jint,
 };
 use crate::error::{BindingResult, JniBindingError, ThrowRuPdfException};
 use crate::handles::{
-    DocumentSession, HandleEntry, NativeDeviceKind, OutlineCursor, WriterSession, global_handles,
+    ArcArchiveAdapter, CookieState, DocumentSession, HandleEntry, NativeDeviceKind, OutlineCursor,
+    WriterSession, global_handles,
 };
 
 /// Releases any native handle allocated by `rupdf-java`. Idempotent for closed or zero handles.
@@ -72,7 +74,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_activeHandleCount<'local>(
 // Cookie / CancelToken
 // ---------------------------------------------------------------------------
 
-/// Allocates a new cooperative [`CancelToken`] backing `Cookie` and `CancelToken`.
+/// Allocates a new cooperative [`CookieState`] backing `Cookie` and `CancelToken`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_cancelTokenNew<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -80,7 +82,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_cancelTokenNew<'local>(
 ) -> jlong {
     unowned_env
         .with_env(|_env| -> BindingResult<jlong> {
-            Ok(global_handles().insert(HandleEntry::CancelToken(Arc::new(CancelToken::new()))))
+            Ok(global_handles().insert(HandleEntry::CancelToken(Arc::new(CookieState::new()))))
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -114,6 +116,60 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_cancelTokenIsAborted<'local>(
             Ok(token.is_cancelled())
         })
         .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns `[aborted(0/1), incomplete(0/1), progress, progressMax, errors]` of a `Cookie`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_cookieMetrics<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JIntArray<'local>> {
+            let cookie = global_handles().cookie(handle)?;
+            let metrics = [
+                i32::from(cookie.token.is_cancelled()),
+                i32::from(cookie.incomplete.load(Ordering::Relaxed)),
+                cookie.progress.load(Ordering::Relaxed),
+                cookie.progress_max.load(Ordering::Relaxed),
+                cookie.errors.load(Ordering::Relaxed),
+            ];
+            new_int_array(env, &metrics)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Updates `Cookie` counters (`0`=setProgress, `1`=setProgressMax, `2`=setIncomplete, `3`=addErrors, `4`=reset).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_cookieUpdate<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    op: jint,
+    value: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let cookie = global_handles().cookie(handle)?;
+            match op {
+                0 => cookie.progress.store(value, Ordering::Relaxed),
+                1 => cookie.progress_max.store(value, Ordering::Relaxed),
+                2 => cookie.incomplete.store(value != 0, Ordering::Relaxed),
+                3 => {
+                    cookie.errors.fetch_add(value, Ordering::Relaxed);
+                }
+                4 => {
+                    cookie.incomplete.store(false, Ordering::Relaxed);
+                    cookie.progress.store(0, Ordering::Relaxed);
+                    cookie.progress_max.store(0, Ordering::Relaxed);
+                    cookie.errors.store(0, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuPdfException>();
 }
 
 // ---------------------------------------------------------------------------
@@ -347,6 +403,92 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_docGetMetaData<'local>(
                 Some(val) => new_jstring(env, &val),
                 None => Ok(JString::default()),
             }
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Updates a metadata key on an editable PDF document (`info:Title`, `info:Author`, etc.).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_docSetMetaData<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    key: JString<'local>,
+    value: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let key_str = read_string(env, &key, "key")?;
+            let val_opt = read_opt_string(env, &value)?;
+            let doc = global_handles().document(handle)?;
+            let mut guard = doc.lock().expect("document session lock poisoned");
+            let file = guard
+                .document
+                .pdf_file()
+                .cloned()
+                .ok_or(rupdf::Error::NotPdf)?;
+            let mut meta = read_metadata(&file);
+            match parse_metadata_key(&key_str) {
+                Some(MetadataKey::Title) => meta.title = val_opt,
+                Some(MetadataKey::Author) => meta.author = val_opt,
+                Some(MetadataKey::Subject) => meta.subject = val_opt,
+                Some(MetadataKey::Keywords) => meta.keywords = val_opt,
+                Some(MetadataKey::Creator) => meta.creator = val_opt,
+                Some(MetadataKey::Producer) => meta.producer = val_opt,
+                Some(MetadataKey::Language) => meta.language = val_opt,
+                _ => {
+                    return Err(JniBindingError::InvalidArgument(format!(
+                        "unsupported writable metadata key: {key_str}"
+                    )));
+                }
+            }
+            let updated = set_pdf_metadata(&file, &meta);
+            guard.push_pdf_file(updated, "set metadata")
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Resolves an internal URI (`#page=N`, `#N`, or named destination) into a [`LinkTargetDto`] JSON string.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_docResolveLinkJson<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    uri: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JString<'local>> {
+            let raw = read_string(env, &uri, "uri")?;
+            let doc = global_handles().document(handle)?;
+            let snapshot = doc
+                .lock()
+                .expect("document session lock poisoned")
+                .document
+                .clone();
+            let trimmed = raw.strip_prefix('#').unwrap_or(&raw);
+            if let Some(num_str) = trimmed.strip_prefix("page=")
+                && let Ok(one_based) = num_str.parse::<usize>()
+                && one_based >= 1
+            {
+                let dest = Destination {
+                    page: one_based - 1,
+                    view: DestinationView::Fit,
+                };
+                return to_json_jstring(env, &LinkTargetDto::from_destination(dest));
+            }
+            if let Some(dest) = snapshot.named_destination(trimmed) {
+                return to_json_jstring(env, &LinkTargetDto::from_destination(dest));
+            }
+            if let Ok(one_based) = trimmed.parse::<usize>()
+                && one_based >= 1
+            {
+                let dest = Destination {
+                    page: one_based - 1,
+                    view: DestinationView::Fit,
+                };
+                return to_json_jstring(env, &LinkTargetDto::from_destination(dest));
+            }
+            Ok(JString::default())
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -1008,6 +1150,37 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_displayListEventCount<'local>
         .resolve::<ThrowRuPdfException>()
 }
 
+/// Searches a `DisplayList` for `needle` and returns JSON quad groups.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_displayListSearchJson<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    needle: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JString<'local>> {
+            let query = read_string(env, &needle, "needle")?;
+            let list = global_handles().display_list(handle)?;
+            let text_page = rupdf_stext::TextPage::from_display_list(
+                &list,
+                &rupdf_stext::StextOptions::default(),
+                &CancelToken::new(),
+            )?;
+            let searcher = rupdf_stext::Searcher::new(
+                [query.as_str()],
+                &rupdf_stext::SearchOptions::default(),
+            )?;
+            let hits = searcher.search_page(&text_page, 0);
+            let quads: Vec<Vec<[f32; 8]>> = hits
+                .into_iter()
+                .map(|h| h.quads.into_iter().map(quad_to_array).collect())
+                .collect();
+            to_json_jstring(env, &quads)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
 /// Replays a `DisplayList` into a native `Device` with an affine matrix and optional `Cookie`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_displayListRun<'local>(
@@ -1223,6 +1396,67 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_bufferSave<'local>(
         .resolve::<ThrowRuPdfException>();
 }
 
+/// Reads a single unsigned byte (`0..255`) at `offset` in a `Buffer`, or `-1` if out of range.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_bufferReadByte<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    offset: jint,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jint> {
+            if offset < 0 {
+                return Ok(-1);
+            }
+            let buf = global_handles().buffer(handle)?;
+            let guard = buf.lock().expect("buffer lock poisoned");
+            Ok(guard.get(offset as usize).map_or(-1, |&b| i32::from(b)))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Reads up to `length` bytes starting at `offset` from a `Buffer` into a new `byte[]`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_bufferReadSlice<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    offset: jint,
+    length: jint,
+) -> JByteArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JByteArray<'local>> {
+            if offset < 0 || length <= 0 {
+                return new_byte_array(env, &[]);
+            }
+            let buf = global_handles().buffer(handle)?;
+            let guard = buf.lock().expect("buffer lock poisoned");
+            let start = (offset as usize).min(guard.len());
+            let end = start.saturating_add(length as usize).min(guard.len());
+            new_byte_array(env, &guard[start..end])
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Truncates a `Buffer` to `new_length` bytes (`0` clears the buffer).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_bufferTruncate<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    new_length: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let len = usize::try_from(new_length.max(0)).unwrap_or(0);
+            let buf = global_handles().buffer(handle)?;
+            buf.lock().expect("buffer lock poisoned").truncate(len);
+            Ok(())
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
 // ---------------------------------------------------------------------------
 // Archive & TreeArchive
 // ---------------------------------------------------------------------------
@@ -1362,6 +1596,66 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_archiveListEntries<'local>(
             },
         )
         .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns the number of entries in an `Archive`, `TreeArchive`, or `MultiArchive`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_archiveCountEntries<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jint> {
+            let arch = global_handles().archive(handle)?;
+            Ok(usize_to_jint(arch.names().len()))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Creates an empty [`MultiArchive`] handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_multiArchiveNew<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            Ok(
+                global_handles().insert(HandleEntry::MultiArchive(Arc::new(Mutex::new(
+                    MultiArchive::new(),
+                )))),
+            )
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Mounts `sub_archive_handle` under folder `prefix` (empty or null mounts at root) in a `MultiArchive`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_multiArchiveMount<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    multi_handle: jlong,
+    sub_archive_handle: jlong,
+    prefix: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            if multi_handle == sub_archive_handle {
+                return Err(JniBindingError::InvalidArgument(
+                    "cannot mount a MultiArchive onto itself".into(),
+                ));
+            }
+            let prefix_str = read_opt_string(env, &prefix)?.unwrap_or_default();
+            let sub = global_handles().archive(sub_archive_handle)?;
+            let multi = global_handles().multi_archive(multi_handle)?;
+            multi
+                .lock()
+                .expect("multi archive lock poisoned")
+                .mount(&prefix_str, Box::new(ArcArchiveAdapter(sub)));
+            Ok(())
+        })
+        .resolve::<ThrowRuPdfException>();
 }
 
 // ---------------------------------------------------------------------------

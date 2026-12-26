@@ -22,14 +22,38 @@ public class ColorSpace extends NativeHandle {
         return new ColorSpace(NativeBridge.colorSpaceFromIcc(iccProfile, components));
     }
 
+    public static ColorSpace fromIcc(Buffer iccProfile, int components) {
+        return fromIcc(iccProfile.getBytes(), components);
+    }
+
     /** Returns the number of color components in this color space. */
     public int getNumberOfComponents() {
         return NativeBridge.colorSpaceComponents(requireHandle());
     }
 
-    /** Returns the canonical family name (e.g., {@code "DeviceRGB"}, {@code "ICCBased"}). */
+    /** Returns the canonical family name (for example {@code "DeviceRGB"} or {@code "ICCBased"}). */
     public String getName() {
         return NativeBridge.colorSpaceName(requireHandle());
+    }
+
+    public boolean isGray() {
+        return getNumberOfComponents() == 1;
+    }
+
+    public boolean isRGB() {
+        return "DeviceRGB".equals(getName());
+    }
+
+    public boolean isCMYK() {
+        return getNumberOfComponents() == 4;
+    }
+
+    /** Converts a single color sample tuple {@code srcValues} from this color space into {@code destination}. */
+    public float[] convertColor(float[] srcValues, ColorSpace destination) {
+        return NativeBridge.colorSpaceConvert(
+                requireHandle(),
+                srcValues,
+                destination != null ? destination.requireHandle() : DeviceRGB.requireHandle());
     }
 
     @Override

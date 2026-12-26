@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use rupdf_barcode::{
     AztecStyle, BarcodeFormat, DataMatrixShape, DecodeOptions, EccLevel, EncodeOptions,
-    decode_pixmap, encode, encode_bytes,
+    MaxiCodeMode, StackedMode, decode_pixmap, encode, encode_bytes,
 };
 use rupdf_color::ColorSpace;
 use rupdf_core::IntRect;
@@ -690,5 +690,155 @@ fn rxing_encode_to_rupdf_decode_all_supported_formats() {
         0,
         24,
         &no_hints,
+    );
+}
+
+#[test]
+fn rupdf_and_rxing_interop_for_databar_rmqr_maxicode_dxfilmedge_and_dm144() {
+    let default = EncodeOptions::default();
+
+    // 1. BAR-06: GS1 DataBar Omnidirectional (RuPDF -> rxing RSS_14, and rxing vector -> RuPDF).
+    for gtin in ["00012345678905", "09501101530003", "24012345678905"] {
+        assert_rupdf_to_rxing(
+            BarcodeFormat::DataBar,
+            RxFormat::RSS_14,
+            gtin,
+            gtin,
+            &default,
+        );
+    }
+
+    // GS1 DataBar Expanded single-row and stacked (RuPDF -> rxing RSS_EXPANDED).
+    for expanded in [
+        "(01)09501101530003(10)ABC123",
+        "(01)00012345678905(17)261231(10)LOT99",
+        "(10)BATCH-2026",
+    ] {
+        assert_rupdf_to_rxing(
+            BarcodeFormat::DataBarExpanded,
+            RxFormat::RSS_EXPANDED,
+            expanded,
+            expanded,
+            &default,
+        );
+    }
+    let mut stacked_exp = EncodeOptions::default();
+    stacked_exp.stacked = StackedMode::Stacked;
+    assert_rupdf_to_rxing(
+        BarcodeFormat::DataBarExpanded,
+        RxFormat::RSS_EXPANDED,
+        "(01)09501101530003(17)261231(10)STACKED7",
+        "(01)09501101530003(17)261231(10)STACKED7",
+        &stacked_exp,
+    );
+
+    // GS1 DataBar Limited (ISO/IEC 24724 Clause 5.3 + Mod-89 check character round-trip).
+    for lim_gtin in ["00012345678905", "15012345678907"] {
+        let lim_sym =
+            encode(BarcodeFormat::DataBarLimited, lim_gtin, &default).expect("encode limited");
+        assert_eq!(lim_sym.width(), 79);
+        let lim_pm = lim_sym.to_pixmap(5).expect("limited pixmap");
+        let lim_dec = decode_pixmap(
+            &lim_pm,
+            &DecodeOptions {
+                formats: vec![BarcodeFormat::DataBarLimited],
+                ..DecodeOptions::default()
+            },
+        )
+        .expect("decode limited");
+        assert_eq!(lim_dec[0].text, lim_gtin);
+    }
+
+    // 2. BAR-05: Rectangular Micro QR (ISO/IEC 23941) Levels M and H -> rxing RECTANGULAR_MICRO_QR_CODE.
+    for (payload, ecc) in [
+        ("01234567890123456789", EccLevel::Medium),
+        ("RMQR-ISO-23941-INTEROP", EccLevel::High),
+        ("https://rupdf.example/rmqr/23941?ok=true", EccLevel::Medium),
+    ] {
+        let mut opts = EncodeOptions::default();
+        opts.ecc = ecc;
+        assert_rupdf_to_rxing(
+            BarcodeFormat::RmQrCode,
+            RxFormat::RECTANGULAR_MICRO_QR_CODE,
+            payload,
+            payload,
+            &opts,
+        );
+    }
+
+    // Also verify rxing ISO 23941 rMQR BitMatrix test vector -> RuPDF decode.
+    let rmqr_bm = rxing::common::BitMatrix::parse_strings(
+        "XXXXXXX X X X X X X XXX X X X X X X X X XXX\n\
+         X     X  X XXX  XXXXX XXX      X X XX   X X\n\
+         X XXX X X XXX X X X XXXX XXXX X  X XXXXXXXX\n\
+         X XXX X  XX    XXXXX   XXXXXX   X X   X   X\n\
+         X XXX X   XX  XXX   XXXXXXX  X X  XX  X X X\n\
+         X     X XXXXX XXX XXX XXXXX    XXXXXX X   X\n\
+         XXXXXXX X X X X X X XXX X X X X X X X XXXXX\n",
+        "X",
+        " ",
+    )
+    .expect("parse rMQR vector");
+    let rmqr_pm = rxing_bitmatrix_to_pixmap(&rmqr_bm, 4, 16);
+    let rmqr_got = decode_pixmap(
+        &rmqr_pm,
+        &DecodeOptions {
+            formats: vec![BarcodeFormat::RmQrCode],
+            ..DecodeOptions::default()
+        },
+    )
+    .expect("RuPDF decode rMQR vector");
+    assert_eq!(rmqr_got[0].text, "ABCDEFG");
+
+    // 3. BAR-04: MaxiCode Modes 2, 3, 4, and 5 (RuPDF -> rxing MAXICODE).
+    for (mode, payload) in [
+        (
+            MaxiCodeMode::Mode2,
+            "[)>\x1E01\x1D96152382802\x1D840\x1D001\x1D1Z00004951\x1DUPSN\x1D06X610",
+        ),
+        (
+            MaxiCodeMode::Mode3,
+            "AB12CD\x1D826\x1D002\x1DINTL-PARCEL-2026",
+        ),
+        (MaxiCodeMode::Mode4, "MaxiCode Mode 4 -> rxing 0123456789!"),
+        (MaxiCodeMode::Mode5, "MaxiCode Mode 5 Full-ECC OK"),
+    ] {
+        let mut opts = EncodeOptions::default();
+        opts.maxicode_mode = mode;
+        let sym = encode(BarcodeFormat::MaxiCode, payload, &opts).expect("encode maxicode");
+        let pm = sym.to_pixmap(8).expect("maxicode pixmap");
+        let rx_res = decode_with_rxing(&pm, RxFormat::MAXICODE);
+        assert_eq!(*rx_res.getBarcodeFormat(), RxFormat::MAXICODE);
+        assert_eq!(rx_res.getText(), payload, "MaxiCode {mode:?} mismatch");
+    }
+
+    // 4. BAR-14: SMPTE 254M DX Film Edge (RuPDF -> rxing DXFilmEdge).
+    for dx in ["115-10/11A", "64-3/0", "127-15"] {
+        assert_rupdf_to_rxing(
+            BarcodeFormat::DxFilmEdge,
+            RxFormat::DXFilmEdge,
+            dx,
+            dx,
+            &default,
+        );
+    }
+
+    // 5. BAR-17: Data Matrix 144x144 10-block (8x156 + 2x155) bidirectional RuPDF <-> rxing.
+    let dm144_payload: String = (0..1400).map(|i| (b'A' + (i % 26) as u8) as char).collect();
+    assert_rupdf_to_rxing(
+        BarcodeFormat::DataMatrix,
+        RxFormat::DATA_MATRIX,
+        &dm144_payload,
+        &dm144_payload,
+        &default,
+    );
+    assert_rxing_to_rupdf(
+        RxFormat::DATA_MATRIX,
+        BarcodeFormat::DataMatrix,
+        &dm144_payload,
+        &dm144_payload,
+        0,
+        0,
+        &EncodeHints::default(),
     );
 }

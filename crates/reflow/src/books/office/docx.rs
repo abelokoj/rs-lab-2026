@@ -195,6 +195,7 @@ pub fn open_with(
 
     let mut counters = ListCounters::default();
     let mut used_footnotes: Vec<String> = Vec::new();
+    let mut section_footnotes: Vec<(String, usize)> = Vec::new();
     let mut used_endnotes: Vec<String> = Vec::new();
     let mut used_comments: Vec<String> = Vec::new();
     let mut toc: Vec<TocEntry> = Vec::new();
@@ -217,6 +218,7 @@ pub fn open_with(
         page_fields: None,
         counters: &mut counters,
         used_footnotes: &mut used_footnotes,
+        section_footnotes: &mut section_footnotes,
         used_endnotes: &mut used_endnotes,
         used_comments: &mut used_comments,
         toc: &mut toc,
@@ -294,6 +296,11 @@ pub fn open_with(
             }
         }
 
+        let sec_fns = std::mem::take(ctx.section_footnotes);
+        if !sec_fns.is_empty() {
+            render_section_footnotes(&mut ctx, &footnotes, &sec_fns, &path, &mut html_body);
+        }
+
         let page_css = build_chapter_page_css(
             &package,
             &plan,
@@ -315,9 +322,10 @@ pub fn open_with(
         chapters.push(Chapter::new(source));
     }
 
-    // Append footnotes, endnotes, and (when enabled) comments as a dedicated notes chapter.
+    // Append endnotes and (when enabled) comments as a dedicated notes chapter; cited footnotes
+    // are placed at the bottom of the citing page within each section chapter.
     if let Some(notes_chapter) =
-        build_notes_chapter(&mut ctx, &footnotes, &endnotes, &comments, title, language)
+        build_notes_chapter(&mut ctx, &endnotes, &comments, title, language)
     {
         chapters.push(notes_chapter);
     }
@@ -2104,20 +2112,76 @@ fn read_notes(package: &Package, path: Option<&str>, tag_name: &'static str) -> 
     }
 }
 
+fn render_section_footnotes(
+    ctx: &mut RenderCtx<'_>,
+    store: &NoteStore,
+    entries: &[(String, usize)],
+    path: &str,
+    out: &mut String,
+) {
+    let Some(doc) = &store.doc else {
+        return;
+    };
+    let Some(root) = doc.root() else {
+        return;
+    };
+    let mut note_ctx = ctx.with_rels(&store.rels);
+    let mut section_html = String::new();
+    for (id, label) in entries {
+        let Some(note) = root
+            .elements()
+            .find(|n| n.matches(store.tag_name) && attr_local(*n, "id") == Some(id.as_str()))
+        else {
+            continue;
+        };
+        if matches!(
+            attr_local(note, "type"),
+            Some("separator" | "continuationSeparator" | "continuationNotice")
+        ) {
+            continue;
+        }
+        let note_id = identifier("fn-", id);
+        let mut inner = String::new();
+        for child in note.elements() {
+            note_ctx.render_block(child, path, &mut inner, 0);
+        }
+        let _ = write!(
+            section_html,
+            "<div id=\"{}\" class=\"rupdf-footnote-body\" role=\"doc-footnote\">",
+            escape_attribute(&note_id)
+        );
+        if (inner.starts_with("<p>") || inner.starts_with("<p "))
+            && let Some(close) = inner.find('>')
+        {
+            section_html.push_str(&inner[..=close]);
+            let _ = write!(section_html, "<strong>[{label}]</strong> ");
+            section_html.push_str(&inner[close + 1..]);
+        } else {
+            let _ = write!(section_html, "<strong>[{label}]</strong> {inner}");
+        }
+        section_html.push_str("</div>");
+    }
+    let remaining = note_ctx.blocks_left;
+    ctx.blocks_left = remaining;
+    if !section_html.is_empty() {
+        out.push_str("<aside class=\"rupdf-footnote-container\">");
+        out.push_str(&section_html);
+        out.push_str("</aside>");
+    }
+}
+
 fn build_notes_chapter(
     ctx: &mut RenderCtx<'_>,
-    footnotes: &NoteStore,
     endnotes: &NoteStore,
     comments: &NoteStore,
     title: &str,
     language: Option<&str>,
 ) -> Option<Chapter> {
     let show_comments = ctx.include_comments && !ctx.used_comments.is_empty();
-    if ctx.used_footnotes.is_empty() && ctx.used_endnotes.is_empty() && !show_comments {
+    if ctx.used_endnotes.is_empty() && !show_comments {
         return None;
     }
     let mut out = String::new();
-    let fn_ids = ctx.used_footnotes.clone();
     let en_ids = ctx.used_endnotes.clone();
     let cm_ids = if show_comments {
         ctx.used_comments.clone()
@@ -2126,15 +2190,6 @@ fn build_notes_chapter(
     };
     let notes_path = "text/notes.xhtml";
 
-    render_note_group(
-        ctx,
-        footnotes,
-        &fn_ids,
-        "Footnotes",
-        "fn",
-        notes_path,
-        &mut out,
-    );
     render_note_group(
         ctx, endnotes, &en_ids, "Endnotes", "en", notes_path, &mut out,
     );
@@ -2247,6 +2302,7 @@ struct RenderCtx<'a> {
     page_fields: Option<PageFieldInfo>,
     counters: &'a mut ListCounters,
     used_footnotes: &'a mut Vec<String>,
+    section_footnotes: &'a mut Vec<(String, usize)>,
     used_endnotes: &'a mut Vec<String>,
     used_comments: &'a mut Vec<String>,
     toc: &'a mut Vec<TocEntry>,
@@ -2270,6 +2326,7 @@ impl RenderCtx<'_> {
             page_fields: self.page_fields.clone(),
             counters: self.counters,
             used_footnotes: self.used_footnotes,
+            section_footnotes: self.section_footnotes,
             used_endnotes: self.used_endnotes,
             used_comments: self.used_comments,
             toc: self.toc,
@@ -2844,9 +2901,16 @@ impl RenderCtx<'_> {
                 "footnoteReference" => {
                     if let Some(id) = attr_local(child, "id") {
                         let num = record_note_ref(self.used_footnotes, id);
+                        if !self
+                            .section_footnotes
+                            .iter()
+                            .any(|(existing, _)| existing == id)
+                        {
+                            self.section_footnotes.push((id.to_owned(), num));
+                        }
                         let _ = write!(
                             inner,
-                            "<sup><a class=\"note-ref\" href=\"/text/notes.xhtml#{}\">{num}</a></sup>",
+                            "<sup><a class=\"note-ref\" role=\"doc-noteref\" href=\"#{}\">{num}</a></sup>",
                             escape_attribute(&identifier("fn-", id))
                         );
                     }
@@ -4405,7 +4469,8 @@ mod tests {
         let numbering = Numbering::default();
         let bookmarks = HashMap::new();
         let mut counters = ListCounters::default();
-        let (mut fns, mut ens, mut cms, mut toc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut fns, mut sec_fns, mut ens, mut cms, mut toc) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut hid = 0_usize;
         let mut ctx = RenderCtx {
             package: &pkg,
@@ -4421,6 +4486,7 @@ mod tests {
             page_fields: None,
             counters: &mut counters,
             used_footnotes: &mut fns,
+            section_footnotes: &mut sec_fns,
             used_endnotes: &mut ens,
             used_comments: &mut cms,
             toc: &mut toc,
@@ -4469,6 +4535,82 @@ mod tests {
         assert!(
             out.contains("background-color:#d9e2f3;"),
             "band1Horz shading missing: {out}"
+        );
+    }
+
+    #[test]
+    fn docx_footnotes_render_on_citing_page_while_endnotes_stay_at_end() {
+        let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+        </Relationships>"#;
+        let doc_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rIdF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+            <Relationship Id="rIdE" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/>
+        </Relationships>"#;
+        let footnotes = br#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:footnote w:type="separator" w:id="-1"><w:p/></w:footnote>
+            <w:footnote w:id="1"><w:p><w:r><w:t>SamePageDocxFootnote</w:t></w:r></w:p></w:footnote>
+        </w:footnotes>"#;
+        let endnotes =
+            br#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:endnote w:id="1"><w:p><w:r><w:t>TrailingDocxEndnote</w:t></w:r></w:p></w:endnote>
+        </w:endnotes>"#;
+        let document =
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+              <w:p>
+                <w:r><w:t>First page claim</w:t></w:r>
+                <w:r><w:footnoteReference w:id="1"/></w:r>
+                <w:r><w:endnoteReference w:id="1"/></w:r>
+              </w:p>
+              <w:p><w:r><w:br w:type="page"/><w:t>Second page paragraph</w:t></w:r></w:p>
+              <w:sectPr><w:pgSz w:w="8640" w:h="6480"/></w:sectPr>
+            </w:body>
+        </w:document>"#;
+
+        let file = zip(&[
+            ("_rels/.rels", rels),
+            ("word/_rels/document.xml.rels", doc_rels),
+            ("word/footnotes.xml", footnotes),
+            ("word/endnotes.xml", endnotes),
+            ("word/document.xml", document),
+        ]);
+        let doc = open(file, &test_options()).expect("opens DOCX");
+        let pages = doc.page_count(&CancelToken::new()).expect("pages");
+        assert_eq!(
+            pages, 3,
+            "page 0, page 1 after page break, and page 2 endnotes"
+        );
+
+        let text_on = |p: usize| {
+            let list = doc
+                .display_list(p, &PageOptions::default())
+                .expect("renders page");
+            let mut out = String::new();
+            for event in list.events() {
+                if let Event::FillText { text, .. } = event {
+                    for span in &text.spans {
+                        out.push_str(span.text());
+                    }
+                    out.push(' ');
+                }
+            }
+            out
+        };
+        let p0 = text_on(0);
+        let p1 = text_on(1);
+        let p2 = text_on(2);
+        assert!(p0.contains("First page claim"), "p0: {p0}");
+        assert!(
+            p0.contains("SamePageDocxFootnote"),
+            "footnote must appear on citing page 0: {p0}"
+        );
+        assert!(!p0.contains("TrailingDocxEndnote"), "p0: {p0}");
+        assert!(p1.contains("Second page paragraph"), "p1: {p1}");
+        assert!(!p1.contains("SamePageDocxFootnote"), "p1: {p1}");
+        assert!(
+            p2.contains("TrailingDocxEndnote") && !p2.contains("SamePageDocxFootnote"),
+            "endnote stays in trailing notes chapter without duplicating footnote: {p2}"
         );
     }
 }

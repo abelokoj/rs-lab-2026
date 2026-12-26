@@ -32,10 +32,13 @@ int main(int argc, char **argv) {
             cfg.dpi = 150.0f;
             rupdf_pixmap *pix = rupdf_page_render(page, &cfg, &err);
             if (pix) {
-                if (rupdf_pixmap_save_png(pix, argv[2], &err) == RUPDF_ERR_OK) {
+                rupdf_pixmap *deskewed = rupdf_pixmap_deskew(pix, &err);
+                const rupdf_pixmap *to_save = deskewed ? deskewed : pix;
+                if (rupdf_pixmap_save_png(to_save, argv[2], &err) == RUPDF_ERR_OK) {
                     printf("Saved %ux%u PNG to %s\n",
-                           rupdf_pixmap_width(pix), rupdf_pixmap_height(pix), argv[2]);
+                           rupdf_pixmap_width(to_save), rupdf_pixmap_height(to_save), argv[2]);
                 }
+                rupdf_pixmap_free(deskewed);
                 rupdf_pixmap_free(pix);
             }
 

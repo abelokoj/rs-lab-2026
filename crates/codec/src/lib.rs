@@ -17,7 +17,7 @@ use std::error::Error;
 use std::fmt;
 
 pub use ascii::{encode_ascii_hex, encode_ascii85};
-pub use ccitt::encode_ccitt_g4;
+pub use ccitt::{encode_ccitt_g3_1d, encode_ccitt_g4};
 pub use flate::{encode_brotli, encode_flate};
 pub use predictor::apply_png_predictor;
 pub use run_length::{decode_packbits, encode_packbits, encode_run_length};

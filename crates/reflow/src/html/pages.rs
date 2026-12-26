@@ -22,6 +22,29 @@ const AVOIDED: Penalty = 2;
 /// Inside a low table row, or beside other content.
 const BESIDE: Penalty = 3;
 
+/// Space between main page content and the footnote separator rule, in points.
+pub(super) const FOOTNOTE_GAP_ABOVE: f32 = 6.0;
+
+/// Thickness of the thin footnote separator rule, in points.
+pub(super) const FOOTNOTE_RULE_HEIGHT: f32 = 0.5;
+
+/// Space between the footnote separator rule and the first footnote, in points.
+pub(super) const FOOTNOTE_GAP_BELOW: f32 = 4.0;
+
+/// Vertical gap between consecutive footnotes on the same page, in points.
+pub(super) const FOOTNOTE_ITEM_GAP: f32 = 2.0;
+
+/// A footnote anchored to the strip position of its citation.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FootnoteEntry {
+    /// Index into `Strip::footnotes`.
+    pub(super) index: usize,
+    /// Bottom edge of the citing line or unit in strip coordinates.
+    pub(super) cite_bottom: f32,
+    /// Rendered block height of the footnote fragment.
+    pub(super) height: f32,
+}
+
 /// Something that belongs on one page.
 #[derive(Debug, Clone, Copy)]
 struct Unit {
@@ -168,6 +191,8 @@ pub(super) struct Slicer {
     headers: Vec<Header>,
     /// Names of the pages from each height on.
     names: Vec<(f32, Arc<str>)>,
+    /// Cited footnotes sorted by `cite_bottom`.
+    footnotes: Vec<FootnoteEntry>,
 }
 
 /// What is known about the boxes around a fragment.
@@ -214,6 +239,60 @@ impl Slicer {
             .collect();
         slicer.tops.reverse();
         slicer
+    }
+
+    /// Attaches cited footnotes so page breaking reserves bottom-of-page height on citing pages.
+    pub(super) fn with_footnotes(mut self, mut footnotes: Vec<FootnoteEntry>) -> Self {
+        footnotes.sort_by(|a, b| {
+            a.cite_bottom
+                .total_cmp(&b.cite_bottom)
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        self.footnotes = footnotes;
+        self
+    }
+
+    /// Total vertical space reserved at the bottom of a slice spanning `(shown, cut]`.
+    pub(super) fn footnote_height(&self, shown: f32, cut: f32) -> f32 {
+        if self.footnotes.is_empty() || cut <= shown + SLACK {
+            return 0.0;
+        }
+        let start = self
+            .footnotes
+            .partition_point(|entry| entry.cite_bottom <= shown + SLACK);
+        let end = self
+            .footnotes
+            .partition_point(|entry| entry.cite_bottom <= cut + SLACK);
+        let active = self.footnotes.get(start..end).unwrap_or_default();
+        if active.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = active.iter().map(|entry| entry.height.max(0.0)).sum();
+        let gaps = (active.len().saturating_sub(1) as f32) * FOOTNOTE_ITEM_GAP;
+        FOOTNOTE_GAP_ABOVE + FOOTNOTE_RULE_HEIGHT + FOOTNOTE_GAP_BELOW + sum + gaps
+    }
+
+    /// Returns the footnote indices cited within `slice`, in citation order.
+    pub(super) fn footnotes_in(&self, slice: &Slice) -> Vec<usize> {
+        if self.footnotes.is_empty() {
+            return Vec::new();
+        }
+        let (shown, cut) = (slice.main.shown, slice.main.bottom);
+        if cut <= shown + SLACK {
+            return Vec::new();
+        }
+        let start = self
+            .footnotes
+            .partition_point(|entry| entry.cite_bottom <= shown + SLACK);
+        let end = self
+            .footnotes
+            .partition_point(|entry| entry.cite_bottom <= cut + SLACK);
+        self.footnotes
+            .get(start..end)
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| entry.index)
+            .collect()
     }
 
     /// Returns the name of the page that starts at a place.
@@ -449,32 +528,43 @@ impl Slicer {
         let limit = from.start + room;
         let least = from.start.max(from.shown) + SLACK;
         let content_end = self.units.last().map_or(from.start, |unit| unit.bottom);
+        let total_at_end = content_end + self.footnote_height(from.shown, content_end);
 
-        // Look for the best place among those that fit, up to the first that is forced.
+        // Look for the best place among those that fit (including any footnotes cited up to that
+        // candidate), up to the first that is forced.
         let first = self
             .candidates
             .partition_point(|candidate| candidate.end <= least);
         let mut best: Option<Candidate> = None;
+        let mut first_after_least: Option<Candidate> = None;
         for candidate in self.candidates.get(first..).unwrap_or_default() {
-            if candidate.end > limit + SLACK {
+            if first_after_least.is_none() {
+                first_after_least = Some(*candidate);
+            }
+            let needed = candidate.end + self.footnote_height(from.shown, candidate.end);
+            if needed > limit + SLACK {
                 break;
             }
             if candidate.forced.is_some() {
                 best = Some(*candidate);
                 break;
             }
-            if content_end > limit + SLACK
+            if total_at_end > limit + SLACK
                 && best.is_none_or(|best| candidate.penalty <= best.penalty)
             {
                 best = Some(*candidate);
             }
         }
         let forced = best.and_then(|best| best.forced);
-        let is_last = forced.is_none() && content_end <= limit + SLACK;
+        let is_last = forced.is_none() && total_at_end <= limit + SLACK;
         let cut = if is_last {
             content_end.max(from.start)
+        } else if let Some(best) = best {
+            best.end
+        } else if self.footnote_height(from.shown, limit) > 0.0 {
+            first_after_least.map_or(limit, |candidate| candidate.end.min(limit))
         } else {
-            best.map_or(limit, |best| best.end)
+            limit
         };
         let rest = self
             .units
@@ -612,5 +702,39 @@ mod tests {
             [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)]
         );
         assert!(slicer.slice(Cursor::default(), 10.0).0.cuts_content);
+    }
+
+    #[test]
+    fn footnotes_reserve_bottom_space_and_move_late_citations() {
+        // Ten 10pt lines (0..100). Line 2 (10..20) cites a 15pt footnote -> total overhead =
+        // 6.0 + 0.5 + 4.0 + 15.0 = 25.5pt, so Page 0 at height 100pt can fit 70pt of main lines
+        // (70 + 25.5 = 95.5 <= 100) rather than 100pt.
+        let units: Vec<(f32, f32)> = (0..10)
+            .map(|i| (i as f32 * 10.0, (i + 1) as f32 * 10.0))
+            .collect();
+        let candidates: Vec<(f32, Penalty)> = (1..10).map(|i| (i as f32 * 10.0, 0)).collect();
+        let early = slicer(&units, &candidates).with_footnotes(vec![FootnoteEntry {
+            index: 0,
+            cite_bottom: 20.0,
+            height: 15.0,
+        }]);
+        assert_eq!(cuts(&early, 100.0), [(0.0, 70.0), (70.0, 100.0)]);
+        let (first_slice, second_cursor) = early.slice(Cursor::default(), 100.0);
+        assert_eq!(early.footnotes_in(&first_slice), vec![0]);
+        let (second_slice, _) = early.slice(second_cursor.expect("second page"), 100.0);
+        assert!(early.footnotes_in(&second_slice).is_empty());
+
+        // Line 9 (80..90) cites a 15pt footnote (90 + 25.5 = 115.5 > 100): Page 0 breaks at 80
+        // (no footnote on Page 0) and Page 1 carries 80..100 alongside the cited footnote.
+        let late = slicer(&units, &candidates).with_footnotes(vec![FootnoteEntry {
+            index: 0,
+            cite_bottom: 90.0,
+            height: 15.0,
+        }]);
+        assert_eq!(cuts(&late, 100.0), [(0.0, 80.0), (80.0, 100.0)]);
+        let (p0, c1) = late.slice(Cursor::default(), 100.0);
+        assert!(late.footnotes_in(&p0).is_empty());
+        let (p1, _) = late.slice(c1.expect("second page"), 100.0);
+        assert_eq!(late.footnotes_in(&p1), vec![0]);
     }
 }

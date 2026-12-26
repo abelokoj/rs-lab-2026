@@ -9,30 +9,35 @@ use std::sync::{Arc, Mutex};
 use jni::EnvUnowned;
 use jni::objects::{JByteArray, JByteBuffer, JClass, JFloatArray, JIntArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
-use rupdf_codec::image::encode::{jpeg as encode_jpeg, png as encode_png};
+use rupdf_codec::image::encode::{
+    jpeg as encode_jpeg, pam as encode_pam, png as encode_png, pnm as encode_pnm,
+};
 use rupdf_codec::image::{AlphaMode, DecodeOptions, ImageData, SampleModel, decode_image};
 use rupdf_color::{
-    ColorSpace, ColorSpaceKind, DefaultColorSpaces, SeparationBehavior, Separations,
+    ColorParams, ColorSpace, ColorSpaceKind, Converter, DefaultColorSpaces, SeparationBehavior,
+    Separations,
 };
 use rupdf_core::{
-    CancelToken, ColorRgba8, IntRect, Limits, Matrix, Path, PathSegment, Point, Rect,
+    CancelToken, ColorRgba8, IntRect, Limits, Matrix, Path, PathSegment, Point, Quad, Rect,
 };
 use rupdf_display::{
-    BlendMode, BoundsDevice, ColorFunction, Device, DisplayList, Event, FillRule, Group, Image,
-    ImageKind, ImageRequest, ImageSource, ImageSourceError, LineCap, LineJoin, Paint, Raster,
-    RasterSamples, Shading, ShadingKind, StrokeStyle, Text, TextFont, TextSpan,
+    Backdrop, BlendMode, BoundsDevice, ColorFunction, Device, DisplayList, Event, FillRule, Group,
+    Image, ImageKind, ImageRequest, ImageSource, ImageSourceError, LineCap, LineJoin, Mask,
+    MaskKind, Paint, Raster, RasterSamples, Shading, ShadingKind, StrokeStyle, StructureRole, Text,
+    TextFont, TextSpan, Tile,
 };
-use rupdf_font::{Font, FontLibrary, GlyphId, WritingMode};
+use rupdf_font::{Font, FontLibrary, GlyphId, ShapeOptions, WritingMode, shape};
 use rupdf_render::{
     AlphaChannel, Background, Depth, Halftone, PixelFormat, Pixmap, RasterDevice, RenderOptions,
-    Samples,
+    Samples, autowarp, deskew, detect_document, detect_skew, warp,
 };
 use serde::Serialize;
 
 use crate::convert::{
     color_params_from_codes, color_space_from_code, index_from_jint, matrix_from_coords,
-    new_byte_array, new_float_array, new_int_array, new_jstring, read_bytes, read_floats,
-    read_string, rect_from_coords, rect_to_array, to_json_jstring, usize_to_jint,
+    new_byte_array, new_float_array, new_int_array, new_jstring, quad_from_slice, quad_to_array,
+    read_bytes, read_floats, read_string, rect_from_coords, rect_to_array, to_json_jstring,
+    usize_to_jint,
 };
 use crate::error::{BindingResult, JniBindingError, ThrowRuPdfException};
 use crate::handles::{HandleEntry, NativeDeviceKind, global_handles};
@@ -146,6 +151,35 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_colorSpaceName<'local>(
                 _ => "Unknown",
             };
             new_jstring(env, name)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Converts a single color vector from `src_cs_handle` into `dst_cs_handle`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_colorSpaceConvert<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    src_cs_handle: jlong,
+    src_values: JFloatArray<'local>,
+    dst_cs_handle: jlong,
+) -> JFloatArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JFloatArray<'local>> {
+            let src_cs = global_handles().color_space(src_cs_handle)?;
+            let dst_cs = global_handles().color_space(dst_cs_handle)?;
+            let input = read_floats(env, &src_values, "srcValues")?;
+            if input.len() < src_cs.components() {
+                return Err(JniBindingError::InvalidArgument(format!(
+                    "expected {} components, got {}",
+                    src_cs.components(),
+                    input.len()
+                )));
+            }
+            let converter = Converter::new(&src_cs, &dst_cs, ColorParams::default())?;
+            let mut output = vec![0.0_f32; dst_cs.components()];
+            converter.convert(&input[..src_cs.components()], &mut output);
+            new_float_array(env, &output)
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -546,6 +580,412 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapToBitmap<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
+/// Returns `[xres, yres]` in DPI of a `Pixmap`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapResolution<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JIntArray<'local>> {
+            let pix = global_handles().pixmap(handle)?;
+            let (xr, yr) = pix.lock().expect("pixmap lock poisoned").resolution();
+            new_int_array(env, &[xr.round() as i32, yr.round() as i32])
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns a `ColorSpace` handle for the color space of a `Pixmap`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapColorSpace<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let pix = global_handles().pixmap(handle)?;
+            let space = pix
+                .lock()
+                .expect("pixmap lock poisoned")
+                .color_space()
+                .clone();
+            Ok(global_handles().insert(HandleEntry::ColorSpace(Arc::new(space))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Reads one 8-bit channel sample (`0..255`) at 0-based pixel `(x, y)` and `channel` of a `Pixmap`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapGetSample<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    x: jint,
+    y: jint,
+    channel: jint,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jint> {
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            let ch = index_from_jint(channel, "channel")?;
+            if x < 0
+                || y < 0
+                || (x as u32) >= guard.width()
+                || (y as u32) >= guard.height()
+                || ch >= guard.channels()
+            {
+                return Err(JniBindingError::InvalidArgument(
+                    "pixmap sample coordinate out of bounds".into(),
+                ));
+            }
+            let area = guard.area();
+            let px = guard
+                .pixel(area.x0 + x, area.y0 + y)
+                .ok_or_else(|| JniBindingError::InvalidArgument("pixel out of bounds".into()))?;
+            let unit = px.get(ch).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            Ok((unit * 255.0).round() as i32)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Sets one 8-bit channel sample (`0..255`) at 0-based pixel `(x, y)` and `channel` of a `Pixmap`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapSetSample<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    x: jint,
+    y: jint,
+    channel: jint,
+    value: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let pix = global_handles().pixmap(handle)?;
+            let mut guard = pix.lock().expect("pixmap lock poisoned");
+            let ch = index_from_jint(channel, "channel")?;
+            if x < 0
+                || y < 0
+                || (x as u32) >= guard.width()
+                || (y as u32) >= guard.height()
+                || ch >= guard.channels()
+            {
+                return Err(JniBindingError::InvalidArgument(
+                    "pixmap sample coordinate out of bounds".into(),
+                ));
+            }
+            let byte_val = value.clamp(0, 255) as u8;
+            let idx = (y as usize) * guard.stride() + (x as usize) * guard.channels() + ch;
+            let area = guard.area();
+            let format = guard.format().clone();
+            let stride = guard.stride();
+            let res = guard.resolution();
+            let placeholder = Pixmap::from_samples(
+                IntRect::new(0, 0, 1, 1),
+                PixelFormat::new(ColorSpace::device_gray()),
+                1,
+                Samples::Eight(vec![0]),
+            )?;
+            let old = std::mem::replace(&mut *guard, placeholder);
+            let mut samples = old.into_samples();
+            match &mut samples {
+                Samples::Eight(vec) => {
+                    if let Some(slot) = vec.get_mut(idx) {
+                        *slot = byte_val;
+                    }
+                }
+                Samples::Sixteen(vec) => {
+                    if let Some(slot) = vec.get_mut(idx) {
+                        *slot = u16::from(byte_val) * 257;
+                    }
+                }
+            }
+            let mut updated = Pixmap::from_samples(area, format, stride, samples)?;
+            updated.set_resolution(res);
+            *guard = updated;
+            Ok(())
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Detects the clockwise text-line skew angle in degrees (`-15..=15`) of a scanned `Pixmap`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapDetectSkew<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jfloat {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jfloat> {
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            Ok(detect_skew(&guard)?)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Straightens a skewed scanned `Pixmap` and returns a new `Pixmap` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapDeskew<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            let leveled = deskew(&guard)?;
+            Ok(global_handles().insert(HandleEntry::Pixmap(Arc::new(Mutex::new(leveled)))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Detects a quadrilateral page outline in a photo `Pixmap`, returning 8 floats or empty array if none.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapDetectDocument<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JFloatArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JFloatArray<'local>> {
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            match detect_document(&guard)? {
+                Some(q) => new_float_array(env, &quad_to_array(q)),
+                None => new_float_array(env, &[]),
+            }
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Perspective-warps `quad_arr` (`8` floats) from a `Pixmap` into a `(width, height)` rectangle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapWarp<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    quad_arr: JFloatArray<'local>,
+    width: jint,
+    height: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> BindingResult<jlong> {
+            if width <= 0 || height <= 0 {
+                return Err(JniBindingError::InvalidArgument(
+                    "warp dimensions must be positive".into(),
+                ));
+            }
+            let raw = read_floats(env, &quad_arr, "quad")?;
+            let coords: &[f32; 8] =
+                raw.get(..8)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| {
+                        JniBindingError::InvalidArgument("quad must contain 8 floats".into())
+                    })?;
+            let quad = quad_from_slice(coords);
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            let warped = warp(&guard, &quad, width as u32, height as u32)?;
+            Ok(global_handles().insert(HandleEntry::Pixmap(Arc::new(Mutex::new(warped)))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Automatically detects and perspective-rectifies a photographed page in a `Pixmap` (or clones if none found).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapAutowarp<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            let out = autowarp(&guard)?.unwrap_or_else(|| guard.clone());
+            Ok(global_handles().insert(HandleEntry::Pixmap(Arc::new(Mutex::new(out)))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Resamples a `Pixmap` to `(width, height)` pixels and returns a new `Pixmap` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapScale<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    width: jint,
+    height: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            if width <= 0 || height <= 0 {
+                return Err(JniBindingError::InvalidArgument(
+                    "scaled width and height must be positive".into(),
+                ));
+            }
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            let area = guard.area();
+            let quad = Quad::from_rect(Rect::new(
+                area.x0 as f32,
+                area.y0 as f32,
+                area.x1 as f32,
+                area.y1 as f32,
+            ));
+            let scaled = warp(&guard, &quad, width as u32, height as u32)?;
+            Ok(global_handles().insert(HandleEntry::Pixmap(Arc::new(Mutex::new(scaled)))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Converts a `Pixmap` into `dst_cs_handle` using `color_params` and returns a new `Pixmap` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapConvert<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    dst_cs_handle: jlong,
+    intent: jint,
+    black_point: jboolean,
+    overprint: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let dst_cs = global_handles().color_space(dst_cs_handle)?;
+            let params = color_params_from_codes(intent, black_point, overprint);
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            let converted = guard.convert(&dst_cs, params)?;
+            Ok(global_handles().insert(HandleEntry::Pixmap(Arc::new(Mutex::new(converted)))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Crops a `Pixmap` to `[x0, y0, x1, y1]` and returns a new `Pixmap` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapCrop<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    x0: jint,
+    y0: jint,
+    x1: jint,
+    y1: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let pix = global_handles().pixmap(handle)?;
+            let cropped = pix
+                .lock()
+                .expect("pixmap lock poisoned")
+                .crop(IntRect::new(x0, y0, x1, y1))?;
+            Ok(global_handles().insert(HandleEntry::Pixmap(Arc::new(Mutex::new(cropped)))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Subsamples a `Pixmap` by `2^shift` and returns a new `Pixmap` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapSubsample<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    shift: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let s = u8::try_from(shift.clamp(0, 30)).unwrap_or(0);
+            let pix = global_handles().pixmap(handle)?;
+            let sub = pix.lock().expect("pixmap lock poisoned").subsample(s)?;
+            Ok(global_handles().insert(HandleEntry::Pixmap(Arc::new(Mutex::new(sub)))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns a new opaque `Pixmap` composited over white paper without alpha.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapToOpaque<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            let out = if guard.has_alpha() {
+                guard.to_opaque()?
+            } else {
+                guard.clone()
+            };
+            Ok(global_handles().insert(HandleEntry::Pixmap(Arc::new(Mutex::new(out)))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns the 32-byte SHA-256 content digest of a `Pixmap`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapDigest<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JByteArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JByteArray<'local>> {
+            let pix = global_handles().pixmap(handle)?;
+            let digest = pix.lock().expect("pixmap lock poisoned").digest();
+            new_byte_array(env, &digest)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Encodes a `Pixmap` to PNM (PGM/PPM/PBM) bytes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapAsPnm<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JByteArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JByteArray<'local>> {
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            let opaque = if guard.color_space().kind() == ColorSpaceKind::Cmyk {
+                guard.convert(&ColorSpace::device_rgb(), ColorParams::default())?
+            } else {
+                guard.clone()
+            };
+            let img = pixmap_to_image_data(&opaque)?;
+            let pnm = encode_pnm(&img)?;
+            new_byte_array(env, &pnm)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Encodes a `Pixmap` to PAM (`P7`) bytes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapAsPam<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JByteArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JByteArray<'local>> {
+            let pix = global_handles().pixmap(handle)?;
+            let guard = pix.lock().expect("pixmap lock poisoned");
+            let img = pixmap_to_image_data(&guard)?;
+            let pam = encode_pam(&img)?;
+            new_byte_array(env, &pam)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
 /// Returns `[width, height, colorants, stride]` of a 1-bit `Bitmap`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_bitmapMetrics<'local>(
@@ -716,6 +1156,63 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_fontAdvanceGlyph<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
+/// Returns `[x0, y0, x1, y1]` bounding box (in em) for `glyph_id`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_fontGlyphBBox<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    glyph_id: jint,
+) -> JFloatArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JFloatArray<'local>> {
+            let font = global_handles().font(handle)?;
+            let gid = GlyphId(u32::try_from(glyph_id.max(0)).unwrap_or(0));
+            new_float_array(env, &rect_to_array(font.glyph_bounds(gid)))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Extracts the vector outline `Path` handle (in 1-em space) of `glyph_id`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_fontGlyphOutline<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    glyph_id: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let font = global_handles().font(handle)?;
+            let gid = GlyphId(u32::try_from(glyph_id.max(0)).unwrap_or(0));
+            let path = font.outline(gid).unwrap_or_default();
+            Ok(global_handles().insert(HandleEntry::Path(Arc::new(Mutex::new(path)))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Shapes `text` with `font` and returns the resulting sequence of glyph IDs.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_fontShapeGlyphs<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    text: JString<'local>,
+) -> JIntArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JIntArray<'local>> {
+            let s = read_string(env, &text, "text")?;
+            let font = global_handles().font(handle)?;
+            let shaped = shape(&font, &s, &ShapeOptions::default());
+            let gids: Vec<i32> = shaped
+                .into_iter()
+                .map(|g| i32::try_from(g.glyph.0).unwrap_or(0))
+                .collect();
+            new_int_array(env, &gids)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
 // ---------------------------------------------------------------------------
 // Image & Shade
 // ---------------------------------------------------------------------------
@@ -733,6 +1230,44 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_imageFromBytes<'local>(
             let decoded = decode_image(&raw, &DecodeOptions::default())?;
             let img = image_from_image_data(&decoded)?;
             Ok(global_handles().insert(HandleEntry::Image(Arc::new(img))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Decodes an `Image` from a filesystem path.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_imageOpenPath<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> BindingResult<jlong> {
+            let p = read_string(env, &path, "path")?;
+            let raw = fs::read(p)?;
+            let decoded = decode_image(&raw, &DecodeOptions::default())?;
+            let img = image_from_image_data(&decoded)?;
+            Ok(global_handles().insert(HandleEntry::Image(Arc::new(img))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns a `ColorSpace` handle for an `Image` (or `0` for a 1-bit stencil image mask).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_imageColorSpace<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let img = global_handles().image(handle)?;
+            match img.color_space() {
+                Some(cs) => {
+                    Ok(global_handles().insert(HandleEntry::ColorSpace(Arc::new(cs.clone()))))
+                }
+                None => Ok(0),
+            }
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -875,6 +1410,71 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_shadeBounds<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
+/// Creates a radial two-stop `Shade` between circles `(x0, y0, r0)` and `(x1, y1, r1)`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_shadeNewRadial<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    cs_handle: jlong,
+    x0: jfloat,
+    y0: jfloat,
+    r0: jfloat,
+    x1: jfloat,
+    y1: jfloat,
+    r1: jfloat,
+    start_color: JFloatArray<'local>,
+    end_color: JFloatArray<'local>,
+    extend_start: jboolean,
+    extend_end: jboolean,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> BindingResult<jlong> {
+            let space = if cs_handle > 0 {
+                (*global_handles().color_space(cs_handle)?).clone()
+            } else {
+                ColorSpace::device_rgb()
+            };
+            let c0 = read_floats(env, &start_color, "startColor")?;
+            let c1 = read_floats(env, &end_color, "endColor")?;
+            let shade = Shading {
+                space,
+                background: None,
+                bbox: None,
+                matrix: Matrix::IDENTITY,
+                kind: ShadingKind::Radial {
+                    start: Point::new(x0, y0),
+                    start_radius: r0.max(0.0),
+                    end: Point::new(x1, y1),
+                    end_radius: r1.max(0.0),
+                    domain: [0.0, 1.0],
+                    extend_start,
+                    extend_end,
+                    color: Arc::new(LinearGradientFn {
+                        start_color: c0,
+                        end_color: c1,
+                    }),
+                },
+            };
+            Ok(global_handles().insert(HandleEntry::Shade(Arc::new(shade))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns the `ColorSpace` handle of a `Shade`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_shadeColorSpace<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let shade = global_handles().shade(handle)?;
+            Ok(global_handles().insert(HandleEntry::ColorSpace(Arc::new(shade.space.clone()))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
 // ---------------------------------------------------------------------------
 // Path, StrokeState, Text
 // ---------------------------------------------------------------------------
@@ -888,6 +1488,45 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pathNew<'local>(
     unowned_env
         .with_env(|_env| -> BindingResult<jlong> {
             Ok(global_handles().insert(HandleEntry::Path(Arc::new(Mutex::new(Path::new())))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Clones an existing `Path` into a new `Path` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pathClone<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let copy = global_handles()
+                .path(handle)?
+                .lock()
+                .expect("path lock poisoned")
+                .clone();
+            Ok(global_handles().insert(HandleEntry::Path(Arc::new(Mutex::new(copy)))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns the number of segments recorded in a `Path`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pathCountSegments<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jint> {
+            let len = global_handles()
+                .path(handle)?
+                .lock()
+                .expect("path lock poisoned")
+                .segments()
+                .len();
+            Ok(usize_to_jint(len))
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -1075,6 +1714,61 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_strokeStateNew<'local>(
                 adjust: false,
             };
             Ok(global_handles().insert(HandleEntry::StrokeState(Arc::new(style))))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns `[startCap, dashCap, endCap, lineJoin]` of a `StrokeState`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_strokeStateCapsJoin<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JIntArray<'local>> {
+            let style = global_handles().stroke_state(handle)?;
+            let cap_code = |c: LineCap| match c {
+                LineCap::Butt => 0,
+                LineCap::Round => 1,
+                LineCap::Square => 2,
+                LineCap::Triangle => 3,
+            };
+            let join_code = match style.join {
+                LineJoin::Miter => 0,
+                LineJoin::Round => 1,
+                LineJoin::Bevel => 2,
+                LineJoin::MiterClip => 3,
+            };
+            new_int_array(
+                env,
+                &[
+                    cap_code(style.start_cap),
+                    cap_code(style.dash_cap),
+                    cap_code(style.end_cap),
+                    join_code,
+                ],
+            )
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns `[lineWidth, miterLimit, dashPhase, ...dashes]` of a `StrokeState`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_strokeStateFloats<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JFloatArray<'local> {
+    unowned_env
+        .with_env(|env| -> BindingResult<JFloatArray<'local>> {
+            let style = global_handles().stroke_state(handle)?;
+            let mut out = Vec::with_capacity(3 + style.dashes.len());
+            out.push(style.width);
+            out.push(style.miter_limit);
+            out.push(style.dash_phase);
+            out.extend_from_slice(&style.dashes);
+            new_float_array(env, &out)
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -1610,12 +2304,325 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_deviceScopeOp<'local>(
                 3 => Event::EndMask,
                 4 => Event::EndTile,
                 5 => Event::EndLayer,
+                6 => Event::EndStructure,
                 _ => {
                     return Err(JniBindingError::InvalidArgument(format!(
                         "unknown device scope op {op}"
                     )));
                 }
             };
+            global_handles()
+                .device(device_handle)?
+                .lock()
+                .expect("device lock poisoned")
+                .send_event(&event)
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Sends a `clipPath` (`stroke_handle <= 0`) or `clipStrokePath` (`stroke_handle > 0`) event to a native `Device`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_deviceClipPath<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    device_handle: jlong,
+    path_handle: jlong,
+    stroke_handle: jlong,
+    even_odd: jboolean,
+    a: jfloat,
+    b: jfloat,
+    c: jfloat,
+    d: jfloat,
+    e: jfloat,
+    f: jfloat,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let path = Arc::new(
+                global_handles()
+                    .path(path_handle)?
+                    .lock()
+                    .expect("path lock poisoned")
+                    .clone(),
+            );
+            let transform = matrix_from_coords(a, b, c, d, e, f);
+            let event = if stroke_handle > 0 {
+                let style = global_handles().stroke_state(stroke_handle)?;
+                Event::ClipStrokePath {
+                    path,
+                    style,
+                    transform,
+                }
+            } else {
+                Event::ClipPath {
+                    path,
+                    rule: if even_odd {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::NonZero
+                    },
+                    transform,
+                }
+            };
+            global_handles()
+                .device(device_handle)?
+                .lock()
+                .expect("device lock poisoned")
+                .send_event(&event)
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Sends `strokeText` (`op==0`), `clipText` (`1`), `clipStrokeText` (`2`), or `ignoreText` (`3`) to a native `Device`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_deviceTextOp<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    device_handle: jlong,
+    op: jint,
+    text_handle: jlong,
+    stroke_handle: jlong,
+    a: jfloat,
+    b: jfloat,
+    c: jfloat,
+    d: jfloat,
+    e: jfloat,
+    f: jfloat,
+    cs_handle: jlong,
+    color: JFloatArray<'local>,
+    alpha: jfloat,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let text = Arc::new(
+                global_handles()
+                    .text(text_handle)?
+                    .lock()
+                    .expect("text lock poisoned")
+                    .clone(),
+            );
+            let transform = matrix_from_coords(a, b, c, d, e, f);
+            let event = match op {
+                0 => {
+                    let style = global_handles().stroke_state(stroke_handle)?;
+                    let space = if cs_handle > 0 {
+                        (*global_handles().color_space(cs_handle)?).clone()
+                    } else {
+                        ColorSpace::device_rgb()
+                    };
+                    let comps = read_floats(env, &color, "color")?;
+                    let paint = Paint::new(space, comps).with_alpha(alpha);
+                    Event::StrokeText {
+                        text,
+                        style,
+                        transform,
+                        paint,
+                    }
+                }
+                1 => Event::ClipText { text, transform },
+                2 => {
+                    let style = global_handles().stroke_state(stroke_handle)?;
+                    Event::ClipStrokeText {
+                        text,
+                        style,
+                        transform,
+                    }
+                }
+                3 => Event::IgnoreText { text, transform },
+                _ => {
+                    return Err(JniBindingError::InvalidArgument(format!(
+                        "unknown device text op {op}"
+                    )));
+                }
+            };
+            global_handles()
+                .device(device_handle)?
+                .lock()
+                .expect("device lock poisoned")
+                .send_event(&event)
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Sends `fillImageMask` (`op==0`) or `clipImageMask` (`op==1`) to a native `Device`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_deviceImageMaskOp<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    device_handle: jlong,
+    op: jint,
+    image_handle: jlong,
+    a: jfloat,
+    b: jfloat,
+    c: jfloat,
+    d: jfloat,
+    e: jfloat,
+    f: jfloat,
+    cs_handle: jlong,
+    color: JFloatArray<'local>,
+    alpha: jfloat,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let image = (*global_handles().image(image_handle)?).clone();
+            let transform = matrix_from_coords(a, b, c, d, e, f);
+            let event = if op == 0 {
+                let space = if cs_handle > 0 {
+                    (*global_handles().color_space(cs_handle)?).clone()
+                } else {
+                    ColorSpace::device_rgb()
+                };
+                let comps = read_floats(env, &color, "color")?;
+                let paint = Paint::new(space, comps).with_alpha(alpha);
+                Event::FillStencil {
+                    image,
+                    transform,
+                    paint,
+                }
+            } else {
+                Event::ClipStencil { image, transform }
+            };
+            global_handles()
+                .device(device_handle)?
+                .lock()
+                .expect("device lock poisoned")
+                .send_event(&event)
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Sends `beginMask` to a native `Device`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_deviceBeginMask<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    device_handle: jlong,
+    x0: jfloat,
+    y0: jfloat,
+    x1: jfloat,
+    y1: jfloat,
+    luminosity: jboolean,
+    cs_handle: jlong,
+    backdrop_color: JFloatArray<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let kind = if luminosity {
+                let backdrop = if cs_handle > 0 && !backdrop_color.is_null() {
+                    let space = (*global_handles().color_space(cs_handle)?).clone();
+                    let comps = read_floats(env, &backdrop_color, "backdropColor")?;
+                    Some(Backdrop {
+                        space,
+                        components: Arc::from(comps),
+                    })
+                } else {
+                    None
+                };
+                MaskKind::Luminosity(backdrop)
+            } else {
+                MaskKind::Alpha
+            };
+            let event = Event::BeginMask(Arc::new(Mask {
+                area: rect_from_coords(x0, y0, x1, y1),
+                transform: Matrix::IDENTITY,
+                kind,
+                transfer: None,
+            }));
+            global_handles()
+                .device(device_handle)?
+                .lock()
+                .expect("device lock poisoned")
+                .send_event(&event)
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Sends `beginTile` to a native `Device`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_deviceBeginTile<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    device_handle: jlong,
+    ax0: jfloat,
+    ay0: jfloat,
+    ax1: jfloat,
+    ay1: jfloat,
+    vx0: jfloat,
+    vy0: jfloat,
+    vx1: jfloat,
+    vy1: jfloat,
+    x_step: jfloat,
+    y_step: jfloat,
+    a: jfloat,
+    b: jfloat,
+    c: jfloat,
+    d: jfloat,
+    e: jfloat,
+    f: jfloat,
+    tile_id: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let event = Event::BeginTile(Arc::new(Tile {
+                area: rect_from_coords(ax0, ay0, ax1, ay1),
+                cell: rect_from_coords(vx0, vy0, vx1, vy1),
+                x_step,
+                y_step,
+                transform: matrix_from_coords(a, b, c, d, e, f),
+                id: u64::try_from(tile_id.max(0)).unwrap_or(0),
+            }));
+            global_handles()
+                .device(device_handle)?
+                .lock()
+                .expect("device lock poisoned")
+                .send_event(&event)
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Sends `beginLayer` (`is_structure == false`) or `beginStructure` (`is_structure == true`) to a native `Device`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_deviceBeginNamed<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    device_handle: jlong,
+    is_structure: jboolean,
+    name: JString<'local>,
+    index: jint,
+) {
+    unowned_env
+        .with_env(|env| -> BindingResult<()> {
+            let label = read_string(env, &name, "name")?;
+            let event = if is_structure {
+                Event::BeginStructure {
+                    role: StructureRole::from_name(&label),
+                    name: Arc::from(label.as_str()),
+                    index: u32::try_from(index.max(0)).unwrap_or(0),
+                }
+            } else {
+                Event::BeginLayer(Arc::from(label.as_str()))
+            };
+            global_handles()
+                .device(device_handle)?
+                .lock()
+                .expect("device lock poisoned")
+                .send_event(&event)
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Sends `setDefaultColorSpaces` to a native `Device`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_deviceSetDefaultColorSpaces<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    device_handle: jlong,
+    dcs_handle: jlong,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let dcs = global_handles().default_color_spaces(dcs_handle)?;
+            let event = Event::SetDefaultColorSpaces(dcs);
             global_handles()
                 .device(device_handle)?
                 .lock()

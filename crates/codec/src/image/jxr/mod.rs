@@ -662,4 +662,264 @@ mod tests {
         // A directory that points to itself.
         assert!(info(b"II\xbc\x01\x08\0\0\0\0\0\x08\0\0\0").is_err());
     }
+
+    fn write_common_image_header(w: &mut Writer, color: u32, width: u32, height: u32) {
+        for &byte in b"WMPHOTO\0" {
+            w.put(u32::from(byte), 8);
+        }
+        w.put(1, 4); // version
+        w.put(0, 1); // soft tiles
+        w.put(1, 3);
+        w.put(0, 1); // not tiled
+        w.put(0, 1); // spatial mode
+        w.put(0, 3); // identity orientation
+        w.put(0, 1); // no index table
+        w.put(0, 2); // no overlap
+        w.put(1, 1); // short 16-bit dimensions
+        w.put(1, 1);
+        w.put(0, 1); // no windowing
+        w.put(0, 1); // no trim flexbits
+        w.put(0, 1);
+        w.put(0, 1);
+        w.put(0, 1); // not premultiplied
+        w.put(0, 1); // no alpha
+        w.put(color, 4);
+        w.put(1, 4); // U8 depth
+        w.put(width - 1, 16);
+        w.put(height - 1, 16);
+    }
+
+    #[test]
+    fn multi_macroblock_dc_prediction_matches_reference_quadrants() {
+        // 32 x 32 gray (2 x 2 macroblocks), DC-only, QP = 1 (scale = 1), no overlap.
+        let mut w = Writer::default();
+        write_common_image_header(&mut w, 0, 32, 32);
+        w.put(0, 3); // YOnly
+        w.put(0, 1); // unscaled
+        w.put(3, 4); // DC only
+        w.put(1, 1); // shared DC QP
+        w.put(1, 8); // QP = 1 -> factor 1
+        w.align();
+        w.put(0, 16); // 0 skip bytes before tile
+        w.put(0x0000_0100, 32); // tile start + arbitrary byte
+
+        // MB (0, 0): dc_mode = 3 (none), model_bits = 8, delta = +160 -> low = 160 -> pixel 138.
+        w.put(0, 1);
+        w.put(160, 8);
+        w.put(0, 1);
+        // MB (1, 0): dc_mode = 0 (left = 160), model_bits = 7, delta = +80 -> low = 240 -> pixel 143.
+        w.put(0, 1);
+        w.put(80, 7);
+        w.put(0, 1);
+        // MB (0, 1): dc_mode = 1 (top = 160), model_bits = 6, delta = -48 -> low = 112 -> pixel 135.
+        w.put(0, 1);
+        w.put(48, 6);
+        w.put(1, 1);
+        // MB (1, 1): |160 - 112| = 48, |160 - 240| = 80 -> dc_mode = 2, pred = (112 + 240) >> 1 = 176,
+        // model_bits = 5, delta = +16 -> low = 192 -> pixel 140.
+        w.put(0, 1);
+        w.put(16, 5);
+        w.put(0, 1);
+        w.align();
+
+        let image = decode_image(&w.bytes, &DecodeOptions::default()).expect("2x2 gray JXR");
+        assert_eq!((image.width, image.height), (32, 32));
+        for y in 0..32_usize {
+            for x in 0..32_usize {
+                let want = match (x >= 16, y >= 16) {
+                    (false, false) => 138,
+                    (true, false) => 143,
+                    (false, true) => 135,
+                    (true, true) => 140,
+                };
+                assert_eq!(image.data[y * 32 + x], want, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn multi_channel_rgb_codestream_reconstructs_exact_colors() {
+        // 32 x 16 RGB (2 x 1 macroblocks), InternalColor::Yuv444, DC-only, QP = 1.
+        let mut w = Writer::default();
+        write_common_image_header(&mut w, 7, 32, 16);
+        w.put(3, 3); // InternalColor::Yuv444
+        w.put(0, 1); // unscaled
+        w.put(3, 4); // DC only
+        w.put(0, 8); // chroma centering
+        w.put(1, 1); // shared DC QP
+        w.put(0, 2); // uniform across 3 components
+        w.put(1, 8); // QP = 1 -> factor 1
+        w.align();
+        w.put(0, 16);
+        w.put(0x0000_0100, 32);
+
+        // MB (0, 0): RGB = (134, 124, 126) -> (y, u, v) = (-1, -6, -8) -> DC = (-16, -96, -128).
+        // VAL_DC_YUV code "10" = symbol 0 (all three uncoded, model_bits = [8, 8]).
+        w.put(0b10, 2);
+        for mag in [16_u32, 96, 128] {
+            w.put(mag, 8);
+            w.put(1, 1); // negative
+        }
+        // MB (1, 0): predicted from left (-16, -96, -128); target RGB = (132, 128, 128) ->
+        // (y, u, v) = (1, -2, -4) -> DC = (16, -32, -64) -> deltas (+32, +64, +64), model_bits = [7, 7].
+        w.put(0b10, 2);
+        for delta in [32_u32, 64, 64] {
+            w.put(delta, 7);
+            w.put(0, 1); // positive
+        }
+        w.align();
+
+        let image = decode_image(&w.bytes, &DecodeOptions::default()).expect("2x1 RGB JXR");
+        assert_eq!((image.width, image.height), (32, 16));
+        assert_eq!(image.model, SampleModel::Rgb);
+        for y in 0..16_usize {
+            for x in 0..32_usize {
+                let start = (y * 32 + x) * 3;
+                let got = &image.data[start..start + 3];
+                let want: [u8; 3] = if x < 16 {
+                    [134, 124, 126]
+                } else {
+                    [132, 128, 128]
+                };
+                assert_eq!(got, want, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    /// Builds a 16 x 16 gray 3-band (DC + LP + HP) codestream with a single coded LP coefficient
+    /// at transposed index `lp_transposed_k` (driving `CalcHPPredMode` to horizontal or vertical)
+    /// and a single coded HP coefficient in block 0 only (`pattern == 0x0001`), so blocks 1..15
+    /// obtain their highpass detail purely through `Plane::finish` highpass prediction.
+    fn single_mb_highpass_predicted(lp_transposed_k: usize) -> Vec<u8> {
+        let mut w = Writer::default();
+        write_common_image_header(&mut w, 0, 16, 16);
+        w.put(0, 3); // YOnly
+        w.put(0, 1); // unscaled
+        w.put(1, 4); // missing = 1 -> 3 bands (DC, LP, HP)
+        w.put(1, 1); // shared DC QP
+        w.put(1, 8); // QP = 1
+        w.put(0, 1); // reserved bit
+        w.put(1, 1); // shared LP QP
+        w.put(1, 8); // QP = 1
+        w.put(0, 1); // reserved bit
+        w.put(1, 1); // shared HP QP
+        w.put(1, 8); // QP = 1
+        w.align();
+        w.put(0, 16);
+        w.put(0x0000_0100, 32);
+
+        // DC = 0 (model_bits = 8).
+        w.put(0, 1);
+        w.put(0, 8);
+
+        // LP: uncoded VLC flag 0, then 15 refinement slots of 4 model_bits each.
+        // Slot `lp_transposed_k` gets +8; all others 0.
+        w.put(0, 1);
+        for k in 1..16 {
+            if k == lp_transposed_k {
+                w.put(8, 4);
+                w.put(0, 1); // +8
+            } else {
+                w.put(0, 4);
+            }
+        }
+
+        // CBPHP: 1 active 2x2 group (NUM_CBPHP "01" -> 1, group 0 "00"),
+        // change = 0x06 (NUM_CBPHP "001" -> value 3, extra "01" -> LUMA[9] = 6),
+        // which PredCBPHP444 maps to pattern = 0x0001 (only block 0 coded).
+        w.put(0b01, 2);
+        w.put(0b00, 2);
+        w.put(0b001, 3);
+        w.put(0b01, 2);
+
+        // HP for block 0 (hp_model.bits = 0): FIRST_INDEX table 1 symbol 3 ("000001": no run,
+        // large = true, last), sign 0 (+), ABS_LEVEL table 0 symbol 5 ("00000" -> base 14 + 2-bit
+        // extra 2 = +16) at scan position 1.
+        w.put(0b000_001, 6);
+        w.put(0, 1);
+        w.put(0b00000, 5);
+        w.put(2, 2);
+        w.align();
+        w.bytes
+    }
+
+    #[test]
+    fn highpass_prediction_propagates_across_blocks_horizontally_and_vertically() {
+        // Case 1: k = 1 -> transposed(1, 4) = block 4 -> vertical LP energy = 8 > 0 -> hp_mode = 0.
+        // Horizontal scan position 1 is offset `width` (row 1, col 0 of block 0), which hp_mode = 0
+        // predicts rightward across blocks 1, 2, and 3 in the top block row!
+        let horiz_data = single_mb_highpass_predicted(1);
+        let horiz = decode_image(&horiz_data, &DecodeOptions::default()).expect("hp_mode 0");
+
+        let mut ref_plane = Plane::new(
+            &header::PlaneHeader {
+                color: header::InternalColor::YOnly,
+                scaled: false,
+                bands: 3,
+                components: 1,
+                shift_bits: 0,
+                len_mantissa: 0,
+                exp_bias: 0,
+                dc_qp: Some(vec![1]),
+                lp_qp: Some(vec![1]),
+                hp_qp: Some(vec![1]),
+            },
+            1,
+            1,
+        );
+        ref_plane.components[0].low.data[4] = std::num::Wrapping(8);
+        // Predicted across all 4 blocks (0, 1, 2, 3) of block-row 0 at row 1, col 0.
+        for bx in 0..4 {
+            ref_plane.components[0].high.data[16 + bx * 4] = std::num::Wrapping(16);
+        }
+        transform::reconstruct(&mut ref_plane, 0, &[Region { x: 0..1, y: 0..1 }]);
+        let expected_horiz: Vec<u8> = ref_plane.components[0]
+            .high
+            .data
+            .iter()
+            .map(|v| (v.0 + 128).clamp(0, 255) as u8)
+            .collect();
+        assert_eq!(horiz.data, expected_horiz);
+        // Verify blocks 1..3 in row 0 actually differ from an unpredicted block!
+        assert_ne!(
+            &horiz.data[4..8],
+            &[horiz.data[4]; 4],
+            "predicted HP detail must modulate blocks 1..3"
+        );
+
+        // Case 2: k = 4 -> transposed(4, 4) = block 1 -> horizontal LP energy = 8 > 0 -> hp_mode = 1.
+        // Vertical scan position 1 is offset `1` (row 0, col 1 of block 0), which hp_mode = 1
+        // predicts downward across blocks 4, 8, and 12 in the left block column!
+        let vert_data = single_mb_highpass_predicted(4);
+        let vert = decode_image(&vert_data, &DecodeOptions::default()).expect("hp_mode 1");
+
+        let mut ref_vert = Plane::new(
+            &header::PlaneHeader {
+                color: header::InternalColor::YOnly,
+                scaled: false,
+                bands: 3,
+                components: 1,
+                shift_bits: 0,
+                len_mantissa: 0,
+                exp_bias: 0,
+                dc_qp: Some(vec![1]),
+                lp_qp: Some(vec![1]),
+                hp_qp: Some(vec![1]),
+            },
+            1,
+            1,
+        );
+        ref_vert.components[0].low.data[1] = std::num::Wrapping(8);
+        for by in 0..4 {
+            ref_vert.components[0].high.data[by * 4 * 16 + 1] = std::num::Wrapping(16);
+        }
+        transform::reconstruct(&mut ref_vert, 0, &[Region { x: 0..1, y: 0..1 }]);
+        let expected_vert: Vec<u8> = ref_vert.components[0]
+            .high
+            .data
+            .iter()
+            .map(|v| (v.0 + 128).clamp(0, 255) as u8)
+            .collect();
+        assert_eq!(vert.data, expected_vert);
+    }
 }

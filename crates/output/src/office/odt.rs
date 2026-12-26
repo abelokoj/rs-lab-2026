@@ -213,7 +213,7 @@ impl OdtWriter {
                     };
                     let slice = chars.get(skip..).unwrap_or_default();
                     let style = self.para_style("Text_20_body", is_rtl_chars(slice));
-                    let runs = build_runs(page, slice, links);
+                    let runs = build_runs(page, slice, links, self.context.page_map());
                     let _ = write!(
                         self.body,
                         "<text:list-item><text:p text:style-name=\"{style}\">"
@@ -259,7 +259,7 @@ impl OdtWriter {
                 if idx > 0 {
                     self.body.push_str("<text:line-break/>");
                 }
-                let runs = build_runs(page, page.line_chars(line), links);
+                let runs = build_runs(page, page.line_chars(line), links, self.context.page_map());
                 self.write_runs(&runs);
             }
             self.body.push_str("</text:p>\n");
@@ -268,7 +268,7 @@ impl OdtWriter {
 
         let chars = running_chars(page, lines);
         let rtl = is_rtl_chars(&chars);
-        let runs = build_runs(page, &chars, links);
+        let runs = build_runs(page, &chars, links, self.context.page_map());
         match block.role {
             TextRole::Heading(level) => {
                 let level = level.clamp(1, 6);
@@ -317,7 +317,7 @@ impl OdtWriter {
             let w = line.bbox.width().max(12.0) + 4.0;
             let h = line.bbox.height().max(line.size);
             let style = self.para_style("Text_20_body", is_rtl_chars(chars));
-            let runs = build_runs(page, chars, links);
+            let runs = build_runs(page, chars, links, self.context.page_map());
             let _ = write!(
                 self.body,
                 "<draw:frame draw:style-name=\"fr1\" draw:name=\"{frame_name}\" \
@@ -564,7 +564,7 @@ impl OdtWriter {
                 xml.push_str(" fo:break-before=\"page\"");
             }
             if key.rtl {
-                xml.push_str(" style:writing-mode=\"rl-tb\" fo:text-align=\"end\"");
+                xml.push_str(" style:writing-mode=\"rl-tb\"");
             }
             xml.push_str("/></style:style>\n");
         }
@@ -978,6 +978,10 @@ mod tests {
             let content = String::from_utf8(zip.read("content.xml", 4 << 20).expect("content"))
                 .expect("UTF-8");
             assert!(content.contains("style:writing-mode=\"rl-tb\""), "{mode}");
+            assert!(
+                !content.contains("fo:text-align=\"end\""),
+                "{mode}: natural RTL paragraph must not force fo:text-align end"
+            );
             assert!(content.contains("<table:covered-table-cell/>"), "{mode}");
             assert!(content.contains("<text:a "), "{mode}");
             assert!(content.contains("<draw:image "), "{mode}");

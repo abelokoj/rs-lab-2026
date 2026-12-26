@@ -13,7 +13,7 @@ use rupdf_display::{
 
 use super::cascade::Cascade;
 use super::shapes::{self, Axis, Fit, is_shape, outline, view_box};
-use super::style::{Length, PaintSource, Style, local_id};
+use super::style::{ClipBox, ClipPath, Length, PaintSource, Style, local_id};
 use super::text::Fonts;
 use super::{PIXEL, SvgOptions, parse};
 use crate::fixed::geometry::rect_path;
@@ -538,12 +538,37 @@ impl<'a> Painter<'a> {
         state: &mut State,
         closers: &mut Vec<Event>,
     ) -> Result<bool, Cancelled> {
-        let Some(id) = &target.style.own.clip_path else {
+        let Some(spec) = &target.style.own.clip_path else {
             return Ok(true);
         };
-        match self.resource(id, "clipPath") {
-            Some(clip) => self.clip_to(clip, target, state, closers),
-            None => Ok(true),
+        self.apply_clip_spec(spec, target, state, closers)
+    }
+
+    fn apply_clip_spec(
+        &mut self,
+        spec: &ClipPath,
+        target: Target<'a, '_>,
+        state: &mut State,
+        closers: &mut Vec<Event>,
+    ) -> Result<bool, Cancelled> {
+        match spec {
+            ClipPath::Url(id) => match self.resource(id, "clipPath") {
+                Some(clip) => self.clip_to(clip, target, state, closers),
+                None => Ok(true),
+            },
+            ClipPath::Shape {
+                shape,
+                reference_box,
+            } => {
+                let ref_area = match reference_box {
+                    ClipBox::ObjectBounds => self.bounds(target, state.viewport)?,
+                    ClipBox::ViewBox => Rect::new(0.0, 0.0, state.viewport.0, state.viewport.1),
+                };
+                let Some((path, rule)) = shape.to_path(ref_area) else {
+                    return Ok(false);
+                };
+                Ok(self.clip_path(path, rule, state.transform, state, closers))
+            }
         }
     }
 
@@ -580,9 +605,8 @@ impl<'a> Painter<'a> {
             }
         }
         inner.transform = own_transform(&clip_style, state.viewport).concat(inner.transform);
-        if let Some(id) = &clip_style.own.clip_path
-            && let Some(outer) = self.resource(id, "clipPath")
-            && !self.clip_to(outer, target, state, closers)?
+        if let Some(spec) = &clip_style.own.clip_path
+            && !self.apply_clip_spec(spec, target, state, closers)?
         {
             return Ok(false);
         }
@@ -710,10 +734,8 @@ impl<'a> Painter<'a> {
         let mut own = *state;
         let mut own_closers = Vec::new();
         let mut is_seen = true;
-        if let Some(id) = &mask_style.own.clip_path
-            && let Some(clip) = self.resource(id, "clipPath")
-        {
-            is_seen = self.clip_to(clip, target, &mut own, &mut own_closers)?;
+        if let Some(spec) = &mask_style.own.clip_path {
+            is_seen = self.apply_clip_spec(spec, target, &mut own, &mut own_closers)?;
         }
         if let Some(id) = mask_style.own.mask.as_ref().filter(|_| is_seen)
             && let Some(outer) = self.resource(id, "mask")

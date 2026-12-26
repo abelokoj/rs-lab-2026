@@ -1,6 +1,7 @@
 package org.rupdf;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -47,6 +48,10 @@ public class StructuredText extends NativeHandle {
             this.fontName = fontName;
             this.bidi = bidi;
         }
+
+        public boolean isWhitespace() {
+            return Character.isWhitespace(c);
+        }
     }
 
     /** Immutable line node returned by {@link #getBlocks()}. */
@@ -86,6 +91,27 @@ public class StructuredText extends NativeHandle {
         }
     }
 
+    /** Returns the bounding box of this extracted text page. */
+    public Rect getBounds() {
+        return Rect.fromArray(NativeBridge.stextBounds(requireHandle()));
+    }
+
+    public int getBlockCount() {
+        return NativeBridge.stextStats(requireHandle())[0];
+    }
+
+    public int getLineCount() {
+        return NativeBridge.stextStats(requireHandle())[1];
+    }
+
+    public int getCharCount() {
+        return NativeBridge.stextStats(requireHandle())[2];
+    }
+
+    public boolean isEmpty() {
+        return getCharCount() == 0;
+    }
+
     public Quad[][] search(String needle) {
         List<Object> groups = JsonMini.asArray(JsonMini.parse(NativeBridge.stextSearchJson(requireHandle(), needle)));
         Quad[][] out = new Quad[groups.size()][];
@@ -97,6 +123,14 @@ public class StructuredText extends NativeHandle {
             }
         }
         return out;
+    }
+
+    public Quad[][] search(String needle, int maxHits) {
+        Quad[][] all = search(needle);
+        if (maxHits > 0 && all.length > maxHits) {
+            return Arrays.copyOf(all, maxHits);
+        }
+        return all;
     }
 
     public Quad[] highlight(Point a, Point b) {
@@ -123,6 +157,10 @@ public class StructuredText extends NativeHandle {
 
     public String asText() {
         return format(FORMAT_TEXT, 0);
+    }
+
+    public String asFlatText() {
+        return format(FORMAT_FLAT_TEXT, 0);
     }
 
     public String asHtml() {

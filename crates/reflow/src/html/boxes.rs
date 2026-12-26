@@ -1,20 +1,22 @@
 //! Turning elements and their styles into the boxes that are laid out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use rupdf_core::archive::normalize_name;
 use rupdf_core::text::Script;
 use rupdf_core::{CancelToken, Cancelled};
 
 use super::counters::{Counters, LIST_ITEM, ListNumbering};
 use super::css::{
-    Clear, Content, ContentItem, CssColor, CssImage, Display, Float, Length, ListPosition,
+    Break, Clear, Content, ContentItem, CssColor, CssImage, Display, Float, Length, ListPosition,
     ListStyle, Position, PseudoKind, Rgba, Sides, Size, Style, Styler, TextIndent, TextTransform,
     UnicodeBidi,
 };
 use super::dom::{Dom, Namespace, NodeId};
 use super::math::{self, MathNode};
 use super::resource::{Graphic, NaturalSize, Resources, resolve_reference};
+use crate::fixed::uri;
 
 /// Boxes nested deeper than this lose their own box: their content goes to the box around them.
 /// Layout recurses once for each level.
@@ -223,10 +225,21 @@ impl InlineItem {
     }
 }
 
+/// A cited footnote definition built out of normal flow for bottom-of-page placement.
+#[derive(Debug, Clone)]
+pub(super) struct FootnoteBox {
+    pub(super) def_node: NodeId,
+    /// First node outside `def_node`'s subtree, bounding `NodeId`s belonging to this footnote.
+    pub(super) end_node: Option<NodeId>,
+    pub(super) citations: Vec<NodeId>,
+    pub(super) box_id: BoxId,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct BoxTree {
     boxes: Vec<LayoutBox>,
     pub(super) root: Option<BoxId>,
+    pub(super) footnotes: Vec<FootnoteBox>,
 }
 
 impl BoxTree {
@@ -292,6 +305,11 @@ pub(super) fn build(
         Some(resume) => (Some(resume.main), resume.cells.clone()),
         None => (None, HashMap::new()),
     };
+    let (cited_footnotes, skip_nodes) = if resume.is_none() {
+        scan_footnotes(dom, base)
+    } else {
+        (Vec::new(), HashSet::new())
+    };
     let mut builder = Builder {
         dom,
         styler,
@@ -305,6 +323,7 @@ pub(super) fn build(
         steps: 0,
         from,
         cell_resumes,
+        skip_nodes,
         in_table_head: false,
         is_cut: false,
     };
@@ -333,8 +352,145 @@ pub(super) fn build(
     if builder.from.is_some() {
         // The place is not shown, so nothing is left after it.
         builder.tree.root = None;
+    } else if !cited_footnotes.is_empty() {
+        builder.build_footnotes(&base_style, cited_footnotes)?;
     }
     Ok(builder.tree)
+}
+
+fn has_token(attr: Option<&str>, needle: &str) -> bool {
+    attr.is_some_and(|val| val.split_ascii_whitespace().any(|tok| tok == needle))
+}
+
+fn has_token_ci(attr: Option<&str>, needle: &str) -> bool {
+    attr.is_some_and(|val| {
+        val.split_ascii_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case(needle))
+    })
+}
+
+fn is_footnote_definition(dom: &Dom, node: NodeId) -> bool {
+    let Some(element) = dom.element(node) else {
+        return false;
+    };
+    if has_token(dom.attribute(node, "class"), "rupdf-footnote-body") {
+        return true;
+    }
+    let role = dom.attribute(node, "role");
+    if has_token_ci(role, "doc-endnote") {
+        return false;
+    }
+    if has_token_ci(role, "doc-footnote") {
+        return true;
+    }
+    element.attributes.iter().any(|(key, val)| {
+        (key.eq_ignore_ascii_case("epub:type") || key.ends_with(":type"))
+            && val.split_ascii_whitespace().any(|tok| tok == "footnote")
+    })
+}
+
+fn is_ancestor_or_self(dom: &Dom, ancestor: NodeId, node: NodeId) -> bool {
+    std::iter::successors(Some(node), |&cur| dom.parent(cur)).any(|cur| cur == ancestor)
+}
+
+/// Finds footnote definitions in `dom` that are cited by same-chapter `#id` links.
+///
+/// Uncited footnote definitions and endnotes are excluded from the returned sets so they stay in
+/// normal document flow.
+fn scan_footnotes(dom: &Dom, base: &str) -> (Vec<(NodeId, Vec<NodeId>)>, HashSet<NodeId>) {
+    let mut candidates: Vec<NodeId> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for node in dom.descendants(dom.root()) {
+        if !is_footnote_definition(dom, node) {
+            continue;
+        }
+        let Some(id) = dom
+            .attribute(node, "id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let index = candidates.len();
+        candidates.push(node);
+        by_id.entry(id.to_owned()).or_insert(index);
+        let decoded = uri::percent_decode(id);
+        if decoded != id {
+            by_id.entry(decoded).or_insert(index);
+        }
+    }
+    if candidates.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+
+    let normalized_base = normalize_name(base);
+    let mut citations: Vec<Vec<NodeId>> = vec![Vec::new(); candidates.len()];
+    for node in dom.descendants(dom.root()) {
+        let Some(href) = dom.attribute(node, "href") else {
+            continue;
+        };
+        let (file_part, Some(frag)) = uri::split_fragment(href) else {
+            continue;
+        };
+        let frag = frag.trim();
+        if frag.is_empty() {
+            continue;
+        }
+        let file_trimmed = file_part.trim();
+        let same_chapter = file_trimmed.is_empty()
+            || uri::resolve(base, file_trimmed).as_deref() == Some(normalized_base.as_str());
+        if !same_chapter {
+            continue;
+        }
+        let found = by_id.get(frag).copied().or_else(|| {
+            let decoded = uri::percent_decode(frag);
+            by_id.get(&decoded).copied()
+        });
+        let Some(def_idx) = found else {
+            continue;
+        };
+        let def_node = candidates[def_idx];
+        if !is_ancestor_or_self(dom, def_node, node) {
+            citations[def_idx].push(node);
+        }
+    }
+
+    let mut cited = Vec::new();
+    let mut skip_nodes = HashSet::new();
+    for (def_node, cites) in candidates.iter().copied().zip(citations) {
+        if !cites.is_empty() {
+            skip_nodes.insert(def_node);
+            cited.push((def_node, cites));
+        }
+    }
+    if skip_nodes.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+
+    // Hide dedicated footnote wrapper containers (`class~="rupdf-footnote-container"`) only when
+    // every footnote definition inside them was cited, so uncited notes inside a container remain
+    // visible in normal flow.
+    for node in dom.descendants(dom.root()) {
+        if !has_token(dom.attribute(node, "class"), "rupdf-footnote-container") {
+            continue;
+        }
+        let mut has_cited = false;
+        let mut has_uncited = false;
+        for inner in dom.descendants(node) {
+            if is_footnote_definition(dom, inner) {
+                if skip_nodes.contains(&inner) {
+                    has_cited = true;
+                } else {
+                    has_uncited = true;
+                }
+            }
+        }
+        if has_cited && !has_uncited {
+            skip_nodes.insert(node);
+        }
+    }
+
+    (cited, skip_nodes)
 }
 
 /// Some of the children of a node.
@@ -363,6 +519,8 @@ struct Builder<'b> {
     from: Option<(NodeId, usize)>,
     /// Per-cell resume targets for multi-column table rows split across areas of differing widths.
     cell_resumes: HashMap<NodeId, CellResume>,
+    /// Cited footnote nodes (and exhausted footnote containers) omitted from main flow.
+    skip_nodes: HashSet<NodeId>,
     /// Whether the builder is currently inside a repeating `<thead>` group.
     in_table_head: bool,
     /// Whether something was dropped.
@@ -476,6 +634,82 @@ impl Builder<'_> {
         }
     }
 
+    fn build_footnotes(
+        &mut self,
+        base_style: &Arc<Style>,
+        cited_footnotes: Vec<(NodeId, Vec<NodeId>)>,
+    ) -> Result<(), Cancelled> {
+        for (def_node, citations) in cited_footnotes {
+            self.check()?;
+            let mut ancestors = Vec::new();
+            let mut cur = self.dom.parent_element(def_node);
+            while let Some(parent) = cur {
+                ancestors.push(parent);
+                cur = self.dom.parent_element(parent);
+            }
+            ancestors.reverse();
+            let mut parent_style = Arc::clone(base_style);
+            for ancestor in ancestors {
+                parent_style = self.styler.style(ancestor, &parent_style);
+            }
+            let cascaded = self.styler.style(def_node, &parent_style);
+            let mut own = Style::clone(&cascaded);
+            own.display = Display::Block;
+            own.float = Float::None;
+            own.position = Position::Static;
+            own.inset = Sides::default();
+            own.margin.top = Some(Length::ZERO);
+            own.margin.bottom = Some(Length::ZERO);
+            own.break_before = Break::Auto;
+            own.break_after = Break::Auto;
+            let has_default_fn_rule =
+                has_token(self.dom.attribute(def_node, "class"), "rupdf-footnote-body")
+                    || has_token_ci(self.dom.attribute(def_node, "role"), "doc-footnote");
+            if !has_default_fn_rule && (own.font_size - parent_style.font_size).abs() < 0.01 {
+                own.font_size = (parent_style.font_size * 0.85).max(6.0);
+            }
+
+            let was_skipped = self.skip_nodes.remove(&def_node);
+            let box_id = self.element_box(def_node, &Arc::new(own), 0)?;
+            if was_skipped {
+                self.skip_nodes.insert(def_node);
+            }
+            self.trim_footnote_margins(box_id);
+            let end_node = self.dom.following_outside(def_node, self.dom.root());
+            self.tree.footnotes.push(FootnoteBox {
+                def_node,
+                end_node,
+                citations,
+                box_id,
+            });
+        }
+        Ok(())
+    }
+
+    fn trim_footnote_margins(&mut self, id: BoxId) {
+        let children = match &self.tree.get(id).kind {
+            BoxKind::Blocks(children) if !children.is_empty() => {
+                Some((children[0], *children.last().expect("non-empty")))
+            }
+            _ => None,
+        };
+        let Some((first, last)) = children else {
+            return;
+        };
+        let first_box = &mut self.tree.boxes[first.0 as usize];
+        if first_box.style.border_width.top == 0.0 {
+            let mut s = Style::clone(&first_box.style);
+            s.margin.top = Some(Length::ZERO);
+            first_box.style = Arc::new(s);
+        }
+        let last_box = &mut self.tree.boxes[last.0 as usize];
+        if last_box.style.border_width.bottom == 0.0 {
+            let mut s = Style::clone(&last_box.style);
+            s.margin.bottom = Some(Length::ZERO);
+            last_box.style = Arc::new(s);
+        }
+    }
+
     fn element_content(
         &mut self,
         node: NodeId,
@@ -575,6 +809,10 @@ impl Builder<'_> {
         let mut next = nodes.first;
         while let Some(node) = next.filter(|&node| Some(node) != nodes.end) {
             self.check()?;
+            if self.skip_nodes.contains(&node) {
+                next = self.dom.following_outside(node, nodes.parent);
+                continue;
+            }
             while let Some(last) = open
                 .last()
                 .filter(|last| self.dom.parent(node) != Some(last.node))
@@ -1035,6 +1273,9 @@ impl Builder<'_> {
         while let Some(node) = next.filter(|&node| Some(node) != children.end) {
             self.check()?;
             next = self.dom.next_sibling(node);
+            if self.skip_nodes.contains(&node) {
+                continue;
+            }
             if self
                 .dom
                 .own_text(node)
@@ -1152,6 +1393,9 @@ impl Builder<'_> {
         while let Some(node) = next.filter(|&node| Some(node) != children.end) {
             self.check()?;
             next = self.dom.next_sibling(node);
+            if self.skip_nodes.contains(&node) {
+                continue;
+            }
             if self
                 .dom
                 .own_text(node)
@@ -1217,6 +1461,9 @@ impl Builder<'_> {
         while let Some(node) = next.filter(|&node| Some(node) != children.end) {
             self.check()?;
             next = self.dom.next_sibling(node);
+            if self.skip_nodes.contains(&node) {
+                continue;
+            }
             if self
                 .dom
                 .own_text(node)

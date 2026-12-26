@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use rupdf_core::{CancelToken, Diagnostics, DocumentFormat, Limits, Rect};
 use rupdf_display::{
     Destination, DisplayList, Layout, Link, MetadataKey, OutlineItem, PageError, PageOptions,
@@ -17,7 +18,7 @@ use rupdf_pdf::syntax::{
     Available, File as PdfFile, OpenOptions as PdfOpenOptions, Permissions, SyntaxError,
 };
 use rupdf_render::SvgGlyphs;
-use rupdf_stext::{SearchHit, SearchOptions, Searcher, StextOptions};
+use rupdf_stext::{SearchHit, SearchIndex, SearchOptions, Searcher, StextOptions, TextPage};
 
 use crate::error::Error;
 use crate::open::{OpenOptions, build_pdf_document, open_bytes, open_bytes_as, open_path};
@@ -471,6 +472,68 @@ impl Document {
         searcher.search_all(0..total, cancel, |index| {
             self.page(index)?.text_with(text_options, cancel)
         })
+    }
+
+    /// Builds a trigram [`SearchIndex`] across every page of this document in parallel.
+    ///
+    /// Pass the resulting index to [`Self::search_all_with_index`] to skip extracting pages that
+    /// cannot match a plain-text needle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PasswordRequired`] if locked, [`Error::Cancelled`] if cancelled, or
+    /// another [`Error`] if text extraction fails on any page.
+    pub fn build_search_index(&self) -> Result<SearchIndex, Error> {
+        let total = self.try_page_count(&self.cancel)?;
+        let text_options = StextOptions::default();
+        let pages: Vec<TextPage> = (0..total)
+            .into_par_iter()
+            .map(|index| {
+                self.cancel.check()?;
+                self.page(index)?.text_with(&text_options, &self.cancel)
+            })
+            .collect::<Result<_, Error>>()?;
+        let mut search_index = SearchIndex::new();
+        for (number, page) in pages.iter().enumerate() {
+            search_index.insert(number, page);
+        }
+        Ok(search_index)
+    }
+
+    /// Searches every page in parallel for `needle`, using [`SearchIndex::may_match`] when `index`
+    /// is provided to skip pages that cannot match, and returns `(page_index, hits)` for pages
+    /// with at least one match.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Search`] if `needle` is empty or an invalid regular expression,
+    /// [`Error::PasswordRequired`] if locked, or [`Error::Cancelled`] if cancelled.
+    pub fn search_all_with_index(
+        &self,
+        needle: &str,
+        options: &SearchOptions,
+        index: Option<&SearchIndex>,
+    ) -> Result<Vec<(usize, Vec<SearchHit>)>, Error> {
+        let searcher = Searcher::new([needle], options)?;
+        let total = self.try_page_count(&self.cancel)?;
+        let text_options = StextOptions::default();
+        let candidates: Vec<usize> = (0..total)
+            .filter(|&page_idx| index.is_none_or(|idx| idx.may_match(page_idx, &searcher)))
+            .collect();
+        let per_page: Vec<Option<(usize, Vec<SearchHit>)>> = candidates
+            .into_par_iter()
+            .map(
+                |page_idx| -> Result<Option<(usize, Vec<SearchHit>)>, Error> {
+                    self.cancel.check()?;
+                    let text = self
+                        .page(page_idx)?
+                        .text_with(&text_options, &self.cancel)?;
+                    let hits = searcher.search_page(&text, page_idx);
+                    Ok((!hits.is_empty()).then_some((page_idx, hits)))
+                },
+            )
+            .collect::<Result<_, Error>>()?;
+        Ok(per_page.into_iter().flatten().collect())
     }
 
     /// Returns the shared [`Diagnostics`] warning collector for this document.

@@ -1,9 +1,13 @@
 //! JPEG 2000 decoder.
 //!
-//! `hayro-jpeg2000` decodes the codestream into one plane per component. This file reads the
-//! JP2 boxes around it, which say how the components become colors: palettes, the order of the
-//! channels, the color space and the resolution. Keeping the boxes here gives access to
-//! premultiplied alpha and to any number of spot colors.
+//! [`codestream`] and [`tier1`] decode the J2K codestream at full sample precision (`1..=31` bits)
+//! with exact T.800 Annex B subsampling (`XRsiz` / `YRsiz` >= 1), reference-grid offsets
+//! (`XOsiz` / `YOsiz`), upsampling before `RCT`/`ICT`, and signed/unsigned DC level shifting.
+//! This file reads the JP2 boxes around the codestream (palettes, channel ordering, color space,
+//! and resolution) and outputs 8-bit or 16-bit [`ImageData`].
+
+mod codestream;
+mod tier1;
 
 use hayro_jpeg2000::{DecodeSettings, Image};
 
@@ -27,18 +31,13 @@ pub(super) fn info(data: &[u8]) -> Result<ImageInfo, CodecError> {
         width: file.size.width,
         height: file.size.height,
         frames: 1,
-        bits_per_component: 8,
+        bits_per_component: file.output_bits(&colors),
         model: colors.model,
         dpi: file.dpi,
     })
 }
 
 pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
-    // Boxes the decoder needs around a codestream. The header box is empty, so the decoder
-    // hands out every component as it is.
-    const WRAPPER: &[u8] = b"\0\0\0\x0cjP  \r\n\x87\n\0\0\0\x14ftypjp2 \0\0\0\0jp2 \
-        \0\0\0\x08jp2h\0\0\0\0jp2c";
-
     only_frame(options)?;
     let file = File::read(data)?;
     let colors = file.colors()?;
@@ -50,6 +49,103 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
         .iter()
         .all(|channel| channel.palette.is_none());
     let reduce = options.reduce.min(31);
+    let max_reduce = if mixes { reduce } else { 0 };
+    let out_bits = file.output_bits(&colors);
+
+    match codestream::decode_codestream(file.stream, max_reduce, options.limit) {
+        Ok(decoded) => assemble_decoded(&file, &colors, &decoded, out_bits, reduce, options.limit),
+        Err(CodecError::Unsupported(_)) if out_bits == 8 && !file.size.needs_direct_decoder() => {
+            decode_fallback_8bit(&file, &colors, mixes, reduce, options.limit)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn assemble_decoded(
+    file: &File<'_>,
+    colors: &Colors<'_>,
+    decoded: &codestream::DecodedCodestream,
+    out_bits: u8,
+    reduce: u8,
+    limit: usize,
+) -> Outcome {
+    let components = decoded.components.len();
+    if components != file.size.precisions.len() {
+        return Err(DAMAGED);
+    }
+    let pixel_count = (decoded.width as usize)
+        .checked_mul(decoded.height as usize)
+        .ok_or(CodecError::LimitExceeded)?;
+    if decoded
+        .components
+        .iter()
+        .any(|c| c.samples.len() != pixel_count)
+    {
+        return Err(DAMAGED);
+    }
+
+    let mut image = ImageData::new(
+        decoded.width,
+        decoded.height,
+        out_bits,
+        colors.model.clone(),
+        colors.alpha,
+        limit,
+    )?;
+    let samples_per_pixel = image.samples_per_pixel();
+    let mut raw_pixel = vec![0_u32; components];
+
+    if out_bits == 16 {
+        let chroma_bits = [
+            colors.order.get(1).map_or(16, |&ch| file.channels[ch].bits),
+            colors.order.get(2).map_or(16, |&ch| file.channels[ch].bits),
+        ];
+        let mut pixel_16 = vec![0_u16; samples_per_pixel];
+        for (idx, dst_bytes) in image
+            .data
+            .chunks_exact_mut(samples_per_pixel * 2)
+            .enumerate()
+        {
+            for (c, comp) in decoded.components.iter().enumerate() {
+                raw_pixel[c] = comp.samples[idx];
+            }
+            for (dst, &ch_idx) in pixel_16.iter_mut().zip(&colors.order) {
+                *dst = file.channels[ch_idx].value_16(&raw_pixel);
+            }
+            colors.conversion.apply_16(&mut pixel_16, chroma_bits);
+            for (pair, &val) in dst_bytes.as_chunks_mut::<2>().0.iter_mut().zip(&pixel_16) {
+                pair.copy_from_slice(&val.to_be_bytes());
+            }
+        }
+    } else {
+        for (idx, dst) in image.data.chunks_exact_mut(samples_per_pixel).enumerate() {
+            for (c, comp) in decoded.components.iter().enumerate() {
+                raw_pixel[c] = comp.samples[idx];
+            }
+            for (to, &ch_idx) in dst.iter_mut().zip(&colors.order) {
+                *to = file.channels[ch_idx].value_8(&raw_pixel);
+            }
+            colors.conversion.apply_8(dst);
+        }
+    }
+
+    image.icc = colors.icc.map(<[u8]>::to_vec);
+    let done = decoded.skipped_levels;
+    let scale = |n: f32| n / (1_u32 << done) as f32;
+    image.dpi = file.dpi.map(|(x, y)| (scale(x), scale(y)));
+    Ok(shrink(image, reduce.saturating_sub(done))?.into())
+}
+
+fn decode_fallback_8bit(
+    file: &File<'_>,
+    colors: &Colors<'_>,
+    mixes: bool,
+    reduce: u8,
+    limit: usize,
+) -> Outcome {
+    const WRAPPER: &[u8] = b"\0\0\0\x0cjP  \r\n\x87\n\0\0\0\x14ftypjp2 \0\0\0\0jp2 \
+        \0\0\0\x08jp2h\0\0\0\0jp2c";
+
     let target = |side: u32| (side >> reduce).max(1);
     let settings = DecodeSettings {
         resolve_palette_indices: false,
@@ -61,7 +157,6 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     let reader =
         Image::new(&wrapped, &settings).map_err(|_| CodecError::Corrupt("JPEG 2000 codestream"))?;
     let (width, height) = (reader.width(), reader.height());
-    // The file may hold fewer resolutions than were asked for.
     let done = (0..=reduce)
         .rev()
         .find(|&shift| {
@@ -73,21 +168,13 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     if reader.has_alpha() || usize::from(reader.color_space().num_channels()) != components {
         return Err(DAMAGED);
     }
-
     let bytes = (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(components));
-    if bytes.is_none_or(|bytes| bytes > options.limit) {
+    if bytes.is_none_or(|bytes| bytes > limit) {
         return Err(CodecError::LimitExceeded);
     }
-    let mut image = ImageData::new(
-        width,
-        height,
-        8,
-        colors.model.clone(),
-        colors.alpha,
-        options.limit,
-    )?;
+    let mut image = ImageData::new(width, height, 8, colors.model.clone(), colors.alpha, limit)?;
     let planes = reader
         .decode()
         .map_err(|_| CodecError::Corrupt("JPEG 2000 codestream"))?;
@@ -98,10 +185,9 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
         .zip(planes.chunks_exact(components))
     {
         for (to, &channel) in to.iter_mut().zip(&colors.order) {
-            // `File::colors` checked the numbers in `order`, and `File::read` the components.
-            *to = file.channels[channel].value(from);
+            *to = file.channels[channel].value_from_scaled_u8(from);
         }
-        colors.conversion.apply(to);
+        colors.conversion.apply_8(to);
     }
     image.icc = colors.icc.map(<[u8]>::to_vec);
     let scale = |n: f32| n / (1_u32 << done) as f32;
@@ -138,22 +224,61 @@ enum Color<'a> {
 #[derive(Debug)]
 struct Channel {
     component: usize,
-    /// Bits of a palette number, and the palette.
-    palette: Option<(u32, Vec<u8>)>,
+    /// Native sample precision of this channel (`1..=31`).
+    bits: u8,
+    /// Index bit-depth and 16-bit-scaled palette column entries.
+    palette: Option<(u32, Vec<u16>)>,
 }
 
 impl Channel {
-    /// Picks this channel out of the components of a pixel.
-    fn value(&self, components: &[u8]) -> u8 {
+    /// Picks this channel out of unscaled decoded component samples as an 8-bit sample.
+    fn value_8(&self, components: &[u32]) -> u8 {
+        let sample = components[self.component];
+        match &self.palette {
+            None => {
+                if self.bits == 8 {
+                    return sample as u8;
+                }
+                let max = (1_u64 << self.bits) - 1;
+                ((u64::from(sample).min(max) * 255 + max / 2) / max) as u8
+            }
+            Some((_, palette)) => {
+                let last = palette.last().copied().unwrap_or(0);
+                let val_16 = palette.get(sample as usize).copied().unwrap_or(last);
+                ((u32::from(val_16) * 255 + 32_767) / 65_535) as u8
+            }
+        }
+    }
+
+    /// Picks this channel out of unscaled decoded component samples as a 16-bit sample.
+    fn value_16(&self, components: &[u32]) -> u16 {
+        let sample = components[self.component];
+        match &self.palette {
+            None => {
+                if self.bits == 16 {
+                    return sample as u16;
+                }
+                let max = (1_u64 << self.bits) - 1;
+                ((u64::from(sample).min(max) * 65_535 + max / 2) / max) as u16
+            }
+            Some((_, palette)) => {
+                let last = palette.last().copied().unwrap_or(0);
+                palette.get(sample as usize).copied().unwrap_or(last)
+            }
+        }
+    }
+
+    /// Picks this channel out of 8-bit-scaled component samples (fallback path and 8-bit tests).
+    fn value_from_scaled_u8(&self, components: &[u8]) -> u8 {
         let sample = components[self.component];
         match &self.palette {
             None => sample,
-            Some((bits, palette)) => {
-                // Undoes the scaling to 8 bits, which is exact for up to 8 bits.
-                let max = (1_u32 << bits) - 1;
+            Some((index_bits, palette)) => {
+                let max = (1_u32 << index_bits) - 1;
                 let index = (u32::from(sample) * max + 127) / 255;
                 let last = palette.last().copied().unwrap_or(0);
-                palette.get(index as usize).copied().unwrap_or(last)
+                let val_16 = palette.get(index as usize).copied().unwrap_or(last);
+                ((u32::from(val_16) * 255 + 32_767) / 65_535) as u8
             }
         }
     }
@@ -182,7 +307,7 @@ enum Conversion {
 }
 
 impl Conversion {
-    fn apply(self, pixel: &mut [u8]) {
+    fn apply_8(self, pixel: &mut [u8]) {
         match self {
             Self::None => {}
             Self::Invert => {
@@ -201,7 +326,6 @@ impl Conversion {
                         y - 0.344_136 * cb - 0.714_136 * cr,
                         y + 1.772 * cb,
                     ];
-                    // Float to integer conversion clamps.
                     *first = rgb.map(|value| (value + 0.5) as u8);
                     if self == Self::YCck {
                         *first = first.map(|value| !value);
@@ -220,15 +344,62 @@ impl Conversion {
             }
         }
     }
+
+    fn apply_16(self, pixel: &mut [u16], chroma_bits: [u8; 2]) {
+        match self {
+            Self::None => {}
+            Self::Invert => {
+                if let Some(first) = pixel.first_chunk_mut::<3>() {
+                    *first = first.map(|value| !value);
+                } else if let Some(gray) = pixel.first_mut() {
+                    *gray = !*gray;
+                }
+            }
+            Self::YCbCr | Self::YCck => {
+                if let Some(first) = pixel.first_chunk_mut::<3>() {
+                    let neutral = |bits: u8| -> f32 {
+                        let b = bits.clamp(1, 31);
+                        let max = (1_u64 << b) - 1;
+                        let mid = 1_u64 << (b - 1);
+                        ((mid * 65_535 + max / 2) / max) as f32
+                    };
+                    let [y, cb, cr] = first.map(f32::from);
+                    let cb = cb - neutral(chroma_bits[0]);
+                    let cr = cr - neutral(chroma_bits[1]);
+                    let rgb = [
+                        y + 1.402 * cr,
+                        y - 0.344_136 * cb - 0.714_136 * cr,
+                        y + 1.772 * cb,
+                    ];
+                    *first = rgb.map(|value| (value + 0.5).clamp(0.0, 65_535.0) as u16);
+                    if self == Self::YCck {
+                        *first = first.map(|value| !value);
+                    }
+                }
+            }
+            Self::Lab(ranges) => {
+                if let Some(first) = pixel.first_chunk_mut::<3>() {
+                    let mut lab = [0.0; 3];
+                    for ((to, &from), (range, offset)) in lab.iter_mut().zip(&*first).zip(ranges) {
+                        *to = (f32::from(from) / 65_535.0 - offset) * range;
+                    }
+                    let [l, a, b] = lab;
+                    *first = [l * 655.35, (a + 128.0) * 257.0, (b + 128.0) * 257.0]
+                        .map(|value| (value + 0.5).clamp(0.0, 65_535.0) as u16);
+                }
+            }
+        }
+    }
 }
 
 impl<'a> File<'a> {
     fn read(data: &'a [u8]) -> Result<Self, CodecError> {
         if data.starts_with(b"\xff\x4f") {
             let size = Size::read(data).ok_or(DAMAGED)?;
+            let channels = direct(&size.precisions);
             return Ok(Self {
                 stream: data,
-                channels: direct(size.precisions.len()),
+                channels,
                 size,
                 color: Color::Unknown,
                 definitions: Vec::new(),
@@ -256,8 +427,6 @@ impl<'a> File<'a> {
         let mut mapping = None;
         for (kind, body) in boxes(header.unwrap_or_default()) {
             match kind {
-                // Several of these say the same in different ways. The first one that can be
-                // understood is used.
                 b"colr" if matches!(color, Color::Unknown) => {
                     color = match (body.first(), body.get(3..)) {
                         (Some(1), Some(rest)) => match BE.u32(rest, 0) {
@@ -280,7 +449,7 @@ impl<'a> File<'a> {
         }
         let channels = match palette {
             Some(palette) => mapped(palette, mapping, &size.precisions)?,
-            None => direct(size.precisions.len()),
+            None => direct(&size.precisions),
         };
         Ok(Self {
             stream,
@@ -290,6 +459,17 @@ impl<'a> File<'a> {
             definitions,
             dpi,
         })
+    }
+
+    fn output_bits(&self, colors: &Colors<'_>) -> u8 {
+        let max_bits = colors
+            .order
+            .iter()
+            .filter_map(|&ch| self.channels.get(ch))
+            .map(|ch| ch.bits)
+            .max()
+            .unwrap_or(8);
+        if max_bits > 8 { 16 } else { 8 }
     }
 
     /// Works out what the channels mean.
@@ -321,7 +501,10 @@ impl<'a> File<'a> {
                 .collect();
         }
 
-        let known = self.color.known(self.size.precisions[0]);
+        let first_bits = self
+            .order_first_bits(&order)
+            .unwrap_or(self.size.precisions[0]);
+        let known = self.color.known(first_bits);
         let expected = known.as_ref().map_or(1, |(_, model, _)| model.components());
         // Writers often leave the definition of an alpha channel out.
         if self.definitions.is_empty() && order.len() == expected + 1 {
@@ -354,6 +537,11 @@ impl<'a> File<'a> {
             conversion,
             icc,
         })
+    }
+
+    fn order_first_bits(&self, order: &[usize]) -> Option<u8> {
+        let &first = order.first()?;
+        self.channels.get(first).map(|ch| ch.bits)
     }
 }
 
@@ -393,7 +581,6 @@ impl<'a> Color<'a> {
 
 /// Reads the range and offset of L, a and b, or takes the usual ones.
 fn lab_ranges(settings: &[u8], precision: u8) -> [(f32, f32); 3] {
-    // `Size::read` checked that there are 1 to 31 bits.
     let values = (1_u32 << precision) as f32;
     let mut ranges = [
         (100.0, 0.0),
@@ -425,10 +612,13 @@ fn boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8; 4], &[u8])> {
     })
 }
 
-fn direct(components: usize) -> Vec<Channel> {
-    (0..components)
-        .map(|component| Channel {
+fn direct(precisions: &[u8]) -> Vec<Channel> {
+    precisions
+        .iter()
+        .enumerate()
+        .map(|(component, &bits)| Channel {
             component,
+            bits,
             palette: None,
         })
         .collect()
@@ -450,22 +640,30 @@ fn mapped(
         .map(|&depth| bits(depth).div_ceil(8) as usize)
         .collect();
     let row: usize = widths.iter().sum();
-    if entries == 0 || row == 0 {
+    if entries == 0 || row == 0 || depths.iter().any(|&d| bits(d) > 31) {
         return Err(DAMAGED);
     }
     let rows = &palette[3 + columns..];
-    let column = |wanted: usize| -> Option<Vec<u8>> {
+    let column = |wanted: usize| -> Option<(u8, Vec<u16>)> {
         let start: usize = widths.get(..wanted)?.iter().sum();
-        let (width, bits) = (*widths.get(wanted)?, bits(*depths.get(wanted)?));
+        let depth_raw = *depths.get(wanted)?;
+        let col_bits = bits(depth_raw);
+        let is_signed = (depth_raw & 0x80) != 0;
+        let width = *widths.get(wanted)?;
+        let mask = u64::MAX >> (64 - col_bits.min(64));
+        let sign_bit = 1_u64 << (col_bits - 1);
         let values = rows.chunks_exact(row).take(entries).map(|row| {
-            let value = row[start..start + width]
+            let mut value = row[start..start + width]
                 .iter()
-                .fold(0_u64, |value, &byte| value << 8 | u64::from(byte));
-            // `bits` is at least 1, and the widest number read here has 64 useful bits.
-            let max = u64::MAX >> (64 - bits.min(64));
-            (u128::from(value.min(max)) * 255 / u128::from(max)) as u8
+                .fold(0_u64, |value, &byte| (value << 8) | u64::from(byte))
+                & mask;
+            if is_signed {
+                value ^= sign_bit;
+            }
+            ((u128::from(value.min(mask)) * 65_535 + u128::from(mask / 2)) / u128::from(mask))
+                as u16
         });
-        Some(values.collect())
+        Some((col_bits as u8, values.collect()))
     };
     // Without a mapping, every column makes a channel out of the first component.
     let usual: Vec<u8>;
@@ -485,19 +683,26 @@ fn mapped(
         .iter()
         .map(|entry| {
             let component = usize::from(u16::from_be_bytes([entry[0], entry[1]]));
-            let precision = u32::from(*precisions.get(component).ok_or(DAMAGED)?);
-            let palette = if entry[2] == 1 {
-                if precision > 8 {
+            let precision = *precisions.get(component).ok_or(DAMAGED)?;
+            if entry[2] == 1 {
+                if precision > 16 {
                     return Err(CodecError::Unsupported(
-                        "JPEG 2000 palette of over 256 colors",
+                        "JPEG 2000 palette of over 65536 colors",
                     ));
                 }
-                let column = column(usize::from(entry[3])).ok_or(DAMAGED)?;
-                Some((precision, column))
+                let (col_bits, col_values) = column(usize::from(entry[3])).ok_or(DAMAGED)?;
+                Ok(Channel {
+                    component,
+                    bits: col_bits,
+                    palette: Some((u32::from(precision), col_values)),
+                })
             } else {
-                None
-            };
-            Ok(Channel { component, palette })
+                Ok(Channel {
+                    component,
+                    bits: precision,
+                    palette: None,
+                })
+            }
         })
         .collect()
 }
@@ -540,10 +745,12 @@ struct Size {
     height: u32,
     /// Bits of each component.
     precisions: Vec<u8>,
+    has_subsampling: bool,
+    has_signed: bool,
 }
 
 impl Size {
-    /// Reads the size, unless it would upset the decoder.
+    /// Reads the size on the full reference grid `[XOsiz, Xsiz) x [YOsiz, Ysiz)`.
     fn read(stream: &[u8]) -> Option<Self> {
         if !stream.starts_with(b"\xff\x4f\xff\x51") {
             return None;
@@ -562,25 +769,25 @@ impl Size {
         let count = usize::from(BE.u16(stream, 40)?);
         let components = stream.get(42..42 + count * 3)?;
         let (parts, _) = components.as_chunks::<3>();
-        let (&[_, x, y], rest) = parts.split_first()?;
-        // Components that are all smaller by the same factor are not enlarged.
-        let (x, y) = if rest.iter().all(|&[_, rx, ry]| rx == x && ry == y) {
-            (u32::from(x), u32::from(y))
-        } else {
-            (1, 1)
-        };
+        if parts.is_empty() || parts.iter().any(|&[_, rx, ry]| rx == 0 || ry == 0) {
+            return None;
+        }
         let precisions: Vec<u8> = parts.iter().map(|part| (part[0] & 0x7f) + 1).collect();
-        let sound = across > 0
-            && down > 0
-            && x > 0
-            && y > 0
-            && count <= 255
-            && precisions.iter().all(|&bits| bits <= 31);
+        let has_subsampling = parts.iter().any(|&[_, rx, ry]| rx != 1 || ry != 1);
+        let has_signed = parts.iter().any(|&[ssiz, _, _]| (ssiz & 0x80) != 0);
+        let sound =
+            across > 0 && down > 0 && count <= 255 && precisions.iter().all(|&bits| bits <= 31);
         sound.then(|| Self {
-            width: across.div_ceil(x),
-            height: down.div_ceil(y),
+            width: across,
+            height: down,
             precisions,
+            has_subsampling,
+            has_signed,
         })
+    }
+
+    const fn needs_direct_decoder(&self) -> bool {
+        self.has_subsampling || self.has_signed
     }
 
     /// Checks that code-blocks and precincts are not so small that keeping track of them would
@@ -602,7 +809,6 @@ impl Size {
             let body = stream
                 .get(at + 4..at + 2 + usize::from(length))
                 .unwrap_or_default();
-            // Where the number of wavelet levels is, after which both markers are the same.
             let levels = match marker {
                 COD => 5,
                 COC if self.precisions.len() < 257 => 2,
@@ -627,6 +833,7 @@ impl Size {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::encode::jpeg2000::{Block, Packet, SubBandKind};
     use crate::image::encode::{self, Jpeg2000Quality};
 
     fn wrap(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -660,6 +867,67 @@ mod tests {
         .concat()
     }
 
+    /// Builds a valid 0-level reversible J2K codestream with arbitrary `(Ssiz, XRsiz, YRsiz)`,
+    /// reference-grid origin `(xosiz, yosiz)`, `mct` flag, and level-shifted integer component planes.
+    fn build_custom_j2k(
+        (xosiz, yosiz, xsiz, ysiz): (u32, u32, u32, u32),
+        comps: &[((u8, u8, u8), &[i32])],
+        mct: bool,
+    ) -> Vec<u8> {
+        let guard_bits = 2_u32;
+        let max_bits = comps
+            .iter()
+            .map(|&((ssiz, _, _), _)| u32::from(ssiz & 0x7f) + 1)
+            .max()
+            .unwrap_or(8);
+        let exponent = max_bits + u32::from(mct);
+        let bit_planes = guard_bits + exponent - 1;
+
+        let mut out = b"\xff\x4f\xff\x51".to_vec();
+        out.extend((38 + 3 * comps.len() as u16).to_be_bytes());
+        out.extend([0, 0]);
+        for n in [xsiz, ysiz, xosiz, yosiz, xsiz, ysiz, 0, 0] {
+            out.extend(n.to_be_bytes());
+        }
+        out.extend((comps.len() as u16).to_be_bytes());
+        for &((ssiz, dx, dy), _) in comps {
+            out.extend([ssiz, dx, dy]);
+        }
+
+        // COD: LRCP, 1 layer, optional MCT, 0 decomposition levels, 64x64 code-blocks, 5/3 reversible.
+        out.extend(b"\xff\x52\0\x0c\0\0\0\x01");
+        out.push(u8::from(mct));
+        out.extend([0, 4, 4, 0, 1]);
+
+        // QCD: NoQuantization, guard_bits = 2, 1 LL subband step.
+        out.extend([
+            0xff,
+            0x5c,
+            0,
+            4,
+            (guard_bits << 5) as u8,
+            (exponent << 3) as u8,
+        ]);
+
+        let mut tile_data = Vec::new();
+        for &((_, dx, dy), samples) in comps {
+            let cw = (xsiz.div_ceil(u32::from(dx)) - xosiz.div_ceil(u32::from(dx))) as usize;
+            let block = Block::code(samples, cw, SubBandKind::LowLow);
+            let mut packet = Packet::default();
+            packet.add(&[block], 1, bit_planes);
+            packet.write(&mut tile_data);
+            let _ = dy;
+        }
+
+        let psot = (tile_data.len() + 14) as u32;
+        out.extend(b"\xff\x90\0\x0a\0\0");
+        out.extend(psot.to_be_bytes());
+        out.extend(b"\0\x01\xff\x93");
+        out.extend(tile_data);
+        out.extend(b"\xff\xd9");
+        out
+    }
+
     #[test]
     fn headers_say_what_channels_mean() {
         let color = wrap(b"colr", b"\x01\0\0\0\0\0\x10");
@@ -690,11 +958,11 @@ mod tests {
         let color = |sample| -> Vec<u8> {
             channels
                 .iter()
-                .map(|channel| channel.value(&[sample]))
+                .map(|channel| channel.value_8(&[sample]))
                 .collect()
         };
         assert_eq!(color(0), [10, 20, 30]);
-        assert_eq!(color(255), [40, 50, 60]);
+        assert_eq!(color(1), [40, 50, 60]);
         assert!(mapped(&palette[..4], None, &[1]).is_err());
         assert!(mapped(&palette, Some(&[0, 9, 1, 0]), &[1]).is_err());
     }
@@ -702,10 +970,10 @@ mod tests {
     #[test]
     fn colors_are_converted() {
         let mut gray = [128, 128, 128];
-        Conversion::YCbCr.apply(&mut gray);
+        Conversion::YCbCr.apply_8(&mut gray);
         assert_eq!(gray, [128, 128, 128]);
         let mut white = [255, 128, 96];
-        Conversion::Lab(lab_ranges(&[], 8)).apply(&mut white);
+        Conversion::Lab(lab_ranges(&[], 8)).apply_8(&mut white);
         assert_eq!(white, [255, 128, 128]);
     }
 
@@ -744,5 +1012,149 @@ mod tests {
         let small = decode(&data, &options).unwrap().image;
         assert_eq!((small.width, small.height), (9, 5));
         assert!(small.data.iter().all(|&gray| gray == 77));
+    }
+
+    #[test]
+    fn subsampled_420_jpx_upsamples_chroma_and_handles_grid_offsets() {
+        // 4x4 Y plane (level-shifted by -128): top-left 100, top-right 180, bottom-left 60, bottom-right 220.
+        let y_plane: [i32; 16] = [
+            100 - 128,
+            100 - 128,
+            180 - 128,
+            180 - 128,
+            100 - 128,
+            100 - 128,
+            180 - 128,
+            180 - 128,
+            60 - 128,
+            60 - 128,
+            220 - 128,
+            220 - 128,
+            60 - 128,
+            60 - 128,
+            220 - 128,
+            220 - 128,
+        ];
+        // 2x2 Cb and Cr planes (`XRsiz=2, YRsiz=2`), level-shifted by -128:
+        // Quadrant (0,0): neutral (0, 0) -> gray 100
+        // Quadrant (1,0): red-ish (Cb=-30, Cr=+60)
+        // Quadrant (0,1): blue-ish (Cb=+50, Cr=-20)
+        // Quadrant (1,1): green-ish (Cb=-40, Cr=-40)
+        let cb_plane: [i32; 4] = [0, -30, 50, -40];
+        let cr_plane: [i32; 4] = [0, 60, -20, -40];
+
+        // Wrap in JP2 with enumerated sYCC (`colr` space 18) for both `(0, 0)..(4, 4)` and offset `(1, 1)..(5, 5)`.
+        let sycc_colr = wrap(b"colr", &[1, 0, 0, 0, 0, 0, 18]);
+        for (xosiz, yosiz, xsiz, ysiz) in [(0, 0, 4, 4), (1, 1, 5, 5)] {
+            let j2k = build_custom_j2k(
+                (xosiz, yosiz, xsiz, ysiz),
+                &[
+                    ((7, 1, 1), &y_plane),
+                    ((7, 2, 2), &cb_plane),
+                    ((7, 2, 2), &cr_plane),
+                ],
+                false,
+            );
+            let jp2 = [
+                wrap(b"jP  ", b"\r\n\x87\n"),
+                wrap(b"ftyp", b"jp2 \0\0\0\0jp2 "),
+                wrap(b"jp2h", &sycc_colr),
+                wrap(b"jp2c", &j2k),
+            ]
+            .concat();
+
+            let img = decode(&jp2, &DecodeOptions::default())
+                .expect("4:2:0 sYCC JP2")
+                .image;
+            assert_eq!((img.width, img.height), (4, 4));
+            assert_eq!(img.bits_per_component, 8);
+            assert_eq!(img.model, SampleModel::Rgb);
+
+            let expect_rgb = |y: f32, cb_diff: f32, cr_diff: f32| -> [u8; 3] {
+                [
+                    (y + 1.402 * cr_diff + 0.5).clamp(0.0, 255.0) as u8,
+                    (y - 0.344_136 * cb_diff - 0.714_136 * cr_diff + 0.5).clamp(0.0, 255.0) as u8,
+                    (y + 1.772 * cb_diff + 0.5).clamp(0.0, 255.0) as u8,
+                ]
+            };
+            let quadrants = [
+                ((0, 0), expect_rgb(100.0, 0.0, 0.0)),
+                ((1, 0), expect_rgb(180.0, -30.0, 60.0)),
+                ((0, 1), expect_rgb(60.0, 50.0, -20.0)),
+                ((1, 1), expect_rgb(220.0, -40.0, -40.0)),
+            ];
+            for ((qx, qy), want) in quadrants {
+                for dy in 0..2_usize {
+                    for dx in 0..2_usize {
+                        let px = qx * 2 + dx;
+                        let py = qy * 2 + dy;
+                        let at = (py * 4 + px) * 3;
+                        assert_eq!(
+                            &img.data[at..at + 3],
+                            &want,
+                            "offset=({xosiz},{yosiz}) pixel=({px},{py})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Single-component subsampled codestream (`XRsiz=2, YRsiz=2`) keeps full 4x4 reference-grid dimensions.
+        let single_sub = build_custom_j2k(
+            (0, 0, 4, 4),
+            &[((7, 2, 2), &[10 - 128, 20 - 128, 30 - 128, 40 - 128])],
+            false,
+        );
+        let gray_img = decode(&single_sub, &DecodeOptions::default())
+            .expect("1-comp subsampled")
+            .image;
+        assert_eq!((gray_img.width, gray_img.height), (4, 4));
+        assert_eq!(gray_img.data[0], 10);
+        assert_eq!(gray_img.data[1], 10);
+        assert_eq!(gray_img.data[2], 20);
+        assert_eq!(gray_img.data[15], 40);
+
+        // Subsampled 4:2:0 with `mct = true` (RCT) upsamples chroma before inverse RCT.
+        let rct_j2k = build_custom_j2k(
+            (0, 0, 4, 4),
+            &[
+                ((7, 1, 1), &[0_i32; 16]),
+                ((7, 2, 2), &[20, -20, 40, -40]),
+                ((7, 2, 2), &[40, -40, -20, 20]),
+            ],
+            true,
+        );
+        let rct_img = decode(&rct_j2k, &DecodeOptions::default())
+            .expect("4:2:0 RCT")
+            .image;
+        assert_eq!((rct_img.width, rct_img.height), (4, 4));
+        // At (0, 0): Y=0, Cb=20, Cr=40 -> G = 0 - ((20+40)>>2) = -15 -> 113, R = 40 - 15 = 25 -> 153, B = 20 - 15 = 5 -> 133.
+        assert_eq!(&rct_img.data[0..3], &[153, 113, 133]);
+    }
+
+    #[test]
+    fn twelve_bit_jpx_outputs_sixteen_bit_samples() {
+        // 2x2 12-bit (`Ssiz = 11`, unsigned level shift 2048) grayscale codestream: [0, 1024, 2048, 4095].
+        let samples = [0 - 2048, 1024 - 2048, 2048 - 2048, 4095 - 2048];
+        let j2k = build_custom_j2k((0, 0, 2, 2), &[((11, 1, 1), &samples)], false);
+        let meta = info(&j2k).expect("12-bit JPX info");
+        assert_eq!(meta.bits_per_component, 16);
+
+        let img = decode(&j2k, &DecodeOptions::default())
+            .expect("12-bit JPX decode")
+            .image;
+        assert_eq!(img.bits_per_component, 16);
+        let got: Vec<u16> = img
+            .data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .collect();
+        assert_eq!(got[0], 0);
+        assert_eq!(got[1], ((1024_u32 * 65_535 + 2047) / 4095) as u16);
+        assert_eq!(got[2], ((2048_u32 * 65_535 + 2047) / 4095) as u16);
+        assert_eq!(got[3], 65_535);
     }
 }

@@ -1,9 +1,10 @@
-//! ZIP, TAR, CFB, RAR, 7z, folder, in-memory, and combined archives behind one interface.
+//! ZIP, TAR, CFB, CAB, RAR, 7z, folder, in-memory, and combined archives behind one interface.
 //!
 //! Names use `/` between folders and never lead outside the archive; see [`normalize_name`].
 //! A name is looked up as written first, then without regard to case. Every read has a size
 //! limit, and memory use follows what is really decoded, not what the archive claims.
 
+mod cab;
 mod cfb;
 mod folder;
 mod memory;
@@ -27,6 +28,7 @@ use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 use crate::text::{Encoding, decode};
 
 pub use self::tar::TarArchive;
+pub use cab::CabArchive;
 pub use cfb::CfbArchive;
 pub use folder::FolderArchive;
 pub use memory::MemoryArchive;
@@ -173,6 +175,9 @@ pub fn open(bytes: Arc<[u8]>) -> Result<Box<dyn Archive>, ArchiveError> {
     }
     if bytes.starts_with(cfb::SIGNATURE) {
         return Ok(Box::new(CfbArchive::new(bytes)?));
+    }
+    if bytes.starts_with(b"MSCF") {
+        return Ok(Box::new(CabArchive::new(bytes)?));
     }
     if bytes.starts_with(b"Rar!\x1A\x07") {
         return Ok(Box::new(RarArchive::new(bytes)?));
@@ -416,6 +421,7 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ZipArchive>();
     assert_send_sync::<TarArchive>();
+    assert_send_sync::<CabArchive>();
     assert_send_sync::<CfbArchive>();
     assert_send_sync::<RarArchive>();
     assert_send_sync::<FolderArchive>();

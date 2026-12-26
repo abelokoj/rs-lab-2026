@@ -62,6 +62,21 @@ impl StructuredText {
         self.inner.copy_area(Rect::new(x0, y0, x1, y1))
     }
 
+    /// Snaps a selection between `(ax, ay)` and `(bx, by)` using `mode`
+    /// (`0`=char, `1`=word, `2`=line, `3`=block) and returns JSON `{start, end, quads, text}`.
+    #[wasm_bindgen(js_name = snapSelectionJson)]
+    pub fn snap_selection_json(
+        &self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        mode: i32,
+    ) -> Result<String, JsError> {
+        self.snap_selection_json_inner(ax, ay, bx, by, mode)
+            .map_err(to_js_error)
+    }
+
     /// Exports structured text as plain reading-order text.
     #[wasm_bindgen(js_name = asText)]
     pub fn as_text(&self) -> Result<String, JsError> {
@@ -183,6 +198,53 @@ impl StructuredText {
     pub fn walk_json_inner(&self) -> WasmResult<String> {
         let blocks = serialize_blocks(&self.inner, self.inner.blocks());
         Ok(serde_json::to_string(&blocks)?)
+    }
+
+    /// Pure-Rust snapped selection JSON serializer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::WasmError`] on serialization failure.
+    pub fn snap_selection_json_inner(
+        &self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        mode: i32,
+    ) -> WasmResult<String> {
+        #[derive(Serialize)]
+        struct SnapSelectionDto {
+            start: [f32; 2],
+            end: [f32; 2],
+            quads: Vec<[f32; 8]>,
+            text: String,
+        }
+        let sel_mode = match mode {
+            1 => SelectionMode::Word,
+            2 => SelectionMode::Line,
+            3 => SelectionMode::Block,
+            _ => SelectionMode::Character,
+        };
+        let sel = self
+            .inner
+            .select(Point::new(ax, ay), Point::new(bx, by), sel_mode);
+        let text = self.inner.copy(sel.chars.clone());
+        let quads: Vec<[f32; 8]> = if sel.chars.is_empty() {
+            Vec::new()
+        } else {
+            self.inner
+                .highlight(sel.start, sel.end)
+                .into_iter()
+                .map(quad_to_array)
+                .collect()
+        };
+        Ok(serde_json::to_string(&SnapSelectionDto {
+            start: [sel.start.x, sel.start.y],
+            end: [sel.end.x, sel.end.y],
+            quads,
+            text,
+        })?)
     }
 }
 

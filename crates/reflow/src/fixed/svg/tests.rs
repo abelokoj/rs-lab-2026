@@ -666,3 +666,69 @@ fn fe_image_turbulence_convolve_and_hsl_blend_work_end_to_end() {
         "expected red pixel from data-URI feImage"
     );
 }
+
+#[test]
+fn fe_displacement_diffuse_specular_lighting_and_css_clip_path_shapes_work_end_to_end() {
+    let options = OpenOptions {
+        rasterizer: Some(Arc::new(Boxes)),
+        ..OpenOptions::default()
+    };
+    let (svg_events, warnings) = drawn(
+        "<defs>
+          <filter id='flight' color-interpolation-filters='sRGB' filterUnits='userSpaceOnUse' x='0' y='0' width='20' height='20'>
+            <feTurbulence type='fractalNoise' baseFrequency='0.1' numOctaves='1' seed='3' result='bump'/>
+            <feDiffuseLighting in='bump' surfaceScale='2' diffuseConstant='1' lighting-color='#80c0ff' result='diff'>
+              <fePointLight x='10' y='10' z='20'/>
+            </feDiffuseLighting>
+            <feSpecularLighting in='bump' surfaceScale='2' specularConstant='0.8' specularExponent='12' lighting-color='#ffffff' result='spec'>
+              <feDistantLight azimuth='45' elevation='60'/>
+            </feSpecularLighting>
+            <feDisplacementMap in='diff' in2='spec' scale='4' xChannelSelector='R' yChannelSelector='A'/>
+          </filter>
+        </defs>
+        <rect x='0' y='0' width='20' height='20' filter='url(#flight)'/>
+        <rect x='30' y='0' width='20' height='20' style='clip-path: inset(2px 4px round 2px)'/>
+        <rect x='60' y='0' width='20' height='20' style='clip-path: circle(8px at 50% 50%)'/>
+        <rect x='90' y='0' width='20' height='20' style='clip-path: ellipse(40% 25% at center)'/>
+        <rect x='120' y='0' width='20' height='20' style='clip-path: polygon(evenodd, 0% 0%, 100% 0%, 50% 100%)'/>",
+        &options,
+    );
+    assert!(
+        warnings.is_empty(),
+        "expected zero warnings, got {warnings:?}"
+    );
+
+    let clip_count = svg_events
+        .iter()
+        .filter(|e| matches!(e, Event::ClipPath { .. }))
+        .count();
+    assert_eq!(clip_count, 4, "expected 4 CSS basic-shape ClipPath events");
+
+    let image = svg_events
+        .iter()
+        .find_map(|e| match e {
+            Event::FillImage { image, .. } => Some(image),
+            _ => None,
+        })
+        .expect("expected lighting + displacement FillImage");
+    let raster = image
+        .decode(
+            rupdf_display::ImageRequest {
+                reduce: 0,
+                limit: usize::MAX,
+            },
+            &CancelToken::new(),
+        )
+        .expect("lighting raster decodes");
+    let rupdf_display::RasterSamples::Eight(bytes) = &raster.samples else {
+        panic!("expected 8-bit samples");
+    };
+    assert!(
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[2] > px[0] && px[3] == 255),
+        "expected bluish lit opaque pixels"
+    );
+}

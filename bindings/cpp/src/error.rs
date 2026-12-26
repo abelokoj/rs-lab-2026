@@ -14,6 +14,7 @@ use rupdf_output::OutputError;
 use rupdf_pdf::interactive::InteractiveError;
 use rupdf_pdf::protect::ProtectError;
 use rupdf_pdf::syntax::SyntaxError;
+use rupdf_pdf::writer::WritePdfError;
 use rupdf_reflow::html::StoryError;
 use rupdf_render::PixmapError;
 
@@ -177,6 +178,12 @@ impl From<ArchiveError> for FfiError {
 impl From<OutputError> for FfiError {
     fn from(err: OutputError) -> Self {
         rupdf::Error::from(err).into()
+    }
+}
+
+impl From<WritePdfError> for FfiError {
+    fn from(err: WritePdfError) -> Self {
+        Self::new(RupdfErrorCode::Output, err.to_string())
     }
 }
 

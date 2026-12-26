@@ -1,17 +1,19 @@
 //! Graphics, typography, raster, shading, display-list, and device JS host classes:
 //! `Path`, `StrokeState`, `Font`, `Text`, `Pixmap`, `Image`, `Shade`, `DisplayList`, `Device`,
-//! and `DrawDevice`.
+//! `DrawDevice`, and `DisplayListDevice`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rupdf_codec::image::encode::{jpeg, pam, png, pnm};
+use rupdf_codec::image::encode::{
+    Jpeg2000Quality, jpeg, jpeg2000, pam, pbm, pkm, png, pnm, psd, tiff,
+};
 use rupdf_codec::image::{
     AlphaMode, DecodeOptions as ImgDecodeOptions, ImageData, SampleModel,
     decode_image as decode_raster_image,
 };
-use rupdf_color::{ColorParams, ColorSpace};
+use rupdf_color::{ColorParams, ColorSpace, DefaultColorSpaces};
 use rupdf_core::{
     CancelToken, ColorRgba8, IntRect, Limits, Matrix, Path, PathSegment, Point, Rect,
 };
@@ -24,17 +26,18 @@ use rupdf_display::{
 use rupdf_font::{FallbackQuery, Font, GlyphId, WritingMode};
 use rupdf_js::{Class, Object, Runtime, Scope, ScriptError, Value};
 use rupdf_render::{
-    AlphaChannel, Background, PixelFormat, Pixmap, RasterDevice, RenderOptions, Renderer, Samples,
+    AlphaChannel, Background, Depth, PixelFormat, Pixmap, RasterDevice, RenderOptions, Renderer,
+    Samples, autowarp, deskew, detect_document, detect_skew, warp,
 };
 use rupdf_stext::{SearchOptions, Searcher, StextOptions, TextDevice, TextPage};
 
 use crate::output_fmt::{hex_lower, pixmap_to_image_data};
-use crate::script::geometry::{JsBuffer, JsColorSpace, colorspace_name};
+use crate::script::geometry::{JsBuffer, JsColorSpace, JsDefaultColorSpaces, colorspace_name};
 use crate::script::state::{
     SharedScriptState, arg, matrix_to_js_array, parse_line_cap, parse_line_join, quad_to_js_array,
-    rect_to_js_array, set_fn, val_to_blend_mode, val_to_bool, val_to_color_vec, val_to_colorspace,
-    val_to_f32, val_to_i32, val_to_matrix, val_to_paint, val_to_rect, val_to_string,
-    val_to_stroke_style, val_to_usize,
+    rect_to_js_array, set_fn, val_to_blend_mode, val_to_bool, val_to_bytes, val_to_color_vec,
+    val_to_colorspace, val_to_f32, val_to_i32, val_to_matrix, val_to_paint, val_to_quad,
+    val_to_rect, val_to_string, val_to_stroke_style, val_to_usize,
 };
 use crate::script::stext::{JsStructuredText, WriterCell};
 
@@ -50,11 +53,15 @@ impl JsPath {
 
 /// Stroke style exposed as `StrokeState`.
 #[derive(Debug, Clone)]
-pub(crate) struct JsStrokeState(pub(crate) StrokeStyle);
+pub(crate) struct JsStrokeState(pub(crate) RefCell<StrokeStyle>);
 
 impl JsStrokeState {
-    pub(crate) const fn style(&self) -> &StrokeStyle {
-        &self.0
+    pub(crate) fn new(style: StrokeStyle) -> Self {
+        Self(RefCell::new(style))
+    }
+
+    pub(crate) fn style(&self) -> Ref<'_, StrokeStyle> {
+        self.0.borrow()
     }
 }
 
@@ -172,6 +179,7 @@ impl ImageSource for OwnedRasterSource {
 pub(crate) struct JsImage {
     pub(crate) image: Image,
     pub(crate) dpi: (f32, f32),
+    pub(crate) interpolate: Cell<bool>,
 }
 
 impl JsImage {
@@ -223,6 +231,7 @@ impl JsImage {
         Ok(Self {
             image,
             dpi: data.dpi.unwrap_or((72.0, 72.0)),
+            interpolate: Cell::new(true),
         })
     }
 
@@ -457,7 +466,23 @@ impl JsDrawDevice {
     }
 }
 
-/// Replays a [`DisplayList`] into a JS `DrawDevice`, `Device`, or plain callback object.
+/// Display-list recording device exposed as `DisplayListDevice`.
+#[derive(Debug, Clone)]
+pub(crate) struct JsDisplayListDevice {
+    pub(crate) list: Rc<RefCell<DisplayListCell>>,
+}
+
+impl JsDisplayListDevice {
+    pub(crate) fn send_event(&self, event: Event) {
+        self.list.borrow_mut().push_event(event);
+    }
+
+    pub(crate) fn close_device(&self) {
+        let _ = self.list.borrow_mut().finalize();
+    }
+}
+
+/// Replays a [`DisplayList`] into a JS `DrawDevice`, `DisplayListDevice`, `Device`, or plain callback object.
 pub(crate) fn replay_list_to_js_device(
     scope: &mut Scope<'_>,
     list: &DisplayList,
@@ -465,7 +490,9 @@ pub(crate) fn replay_list_to_js_device(
     ctm: Matrix,
 ) -> Result<(), ScriptError> {
     let Value::Object(obj) = device_val else {
-        return Err(ScriptError::type_error("expected a Device or DrawDevice"));
+        return Err(ScriptError::type_error(
+            "expected a Device, DrawDevice, or DisplayListDevice",
+        ));
     };
 
     if let Some(draw_dev) = scope.host_value::<JsDrawDevice>(obj) {
@@ -478,6 +505,21 @@ pub(crate) fn replay_list_to_js_device(
         };
         list.replay(dev, &replay)
             .map_err(|err| ScriptError::error(err.to_string()))?;
+        return Ok(());
+    }
+
+    if let Some(dl_dev) = scope.host_value::<JsDisplayListDevice>(obj) {
+        let mut moved_builder = DisplayList::builder(ctm.transform_rect(list.bounds()));
+        let replay = ReplayOptions {
+            transform: ctm,
+            ..ReplayOptions::default()
+        };
+        list.replay(&mut moved_builder, &replay)
+            .map_err(|err| ScriptError::error(err.to_string()))?;
+        let transformed = moved_builder.finish();
+        for event in transformed.events() {
+            dl_dev.send_event(event.clone());
+        }
         return Ok(());
     }
 
@@ -564,7 +606,7 @@ fn dispatch_js_callback(
             paint,
         } => {
             let p = Value::Object(scope.create(JsPath::new((**path).clone()))?);
-            let st = Value::Object(scope.create(JsStrokeState((**style).clone()))?);
+            let st = Value::Object(scope.create(JsStrokeState::new((**style).clone()))?);
             let cs = Value::Object(scope.create(JsColorSpace::new(paint.space.clone()))?);
             let col = Value::Array(
                 paint
@@ -608,7 +650,7 @@ fn dispatch_js_callback(
             transform,
         } => {
             let p = Value::Object(scope.create(JsPath::new((**path).clone()))?);
-            let st = Value::Object(scope.create(JsStrokeState((**style).clone()))?);
+            let st = Value::Object(scope.create(JsStrokeState::new((**style).clone()))?);
             call_if(
                 scope,
                 "clipStrokePath",
@@ -648,7 +690,7 @@ fn dispatch_js_callback(
             paint,
         } => {
             let t = Value::Object(scope.create(JsText::new((**text).clone()))?);
-            let st = Value::Object(scope.create(JsStrokeState((**style).clone()))?);
+            let st = Value::Object(scope.create(JsStrokeState::new((**style).clone()))?);
             let cs = Value::Object(scope.create(JsColorSpace::new(paint.space.clone()))?);
             let col = Value::Array(
                 paint
@@ -680,7 +722,7 @@ fn dispatch_js_callback(
             transform,
         } => {
             let t = Value::Object(scope.create(JsText::new((**text).clone()))?);
-            let st = Value::Object(scope.create(JsStrokeState((**style).clone()))?);
+            let st = Value::Object(scope.create(JsStrokeState::new((**style).clone()))?);
             call_if(
                 scope,
                 "clipStrokeText",
@@ -717,6 +759,7 @@ fn dispatch_js_callback(
             let img = Value::Object(scope.create(JsImage {
                 image: image.clone(),
                 dpi: (72.0, 72.0),
+                interpolate: Cell::new(true),
             })?);
             call_if(
                 scope,
@@ -736,6 +779,7 @@ fn dispatch_js_callback(
             let img = Value::Object(scope.create(JsImage {
                 image: image.clone(),
                 dpi: (72.0, 72.0),
+                interpolate: Cell::new(true),
             })?);
             let cs = Value::Object(scope.create(JsColorSpace::new(paint.space.clone()))?);
             let col = Value::Array(
@@ -761,6 +805,7 @@ fn dispatch_js_callback(
             let img = Value::Object(scope.create(JsImage {
                 image: image.clone(),
                 dpi: (72.0, 72.0),
+                interpolate: Cell::new(true),
             })?);
             call_if(
                 scope,
@@ -815,6 +860,10 @@ fn dispatch_js_callback(
             ],
         ),
         Event::EndStructure => call_if(scope, "endStructure", Vec::new()),
+        Event::SetDefaultColorSpaces(defaults) => {
+            let dcs = Value::Object(scope.create(JsDefaultColorSpaces::new((**defaults).clone()))?);
+            call_if(scope, "setDefaultColorSpaces", vec![dcs])
+        }
         _ => Ok(()),
     }
 }
@@ -828,9 +877,10 @@ pub(crate) fn register(runtime: &mut Runtime, state: SharedScriptState) -> Resul
     register_pixmap(runtime, Rc::clone(&state))?;
     register_image(runtime, Rc::clone(&state))?;
     register_shade(runtime)?;
-    register_display_list(runtime)?;
+    register_display_list(runtime, Rc::clone(&state))?;
     register_device(runtime)?;
     register_draw_device(runtime)?;
+    register_display_list_device(runtime)?;
     Ok(())
 }
 
@@ -1026,6 +1076,11 @@ fn register_path(runtime: &mut Runtime) -> Result<(), ScriptError> {
         .method("isEmpty", 0, |this, _, _| {
             Ok(Value::Bool(this.0.borrow().is_empty()))
         })
+        .method("clone", 0, |this, scope, _| {
+            Ok(Value::Object(
+                scope.create(JsText::new(this.0.borrow().clone()))?,
+            ))
+        })
         .method("toString", 0, |this, _, _| {
             Ok(Value::String(format!(
                 "[object Path({} segments)]",
@@ -1055,7 +1110,7 @@ fn register_stroke_state(runtime: &mut Runtime) -> Result<(), ScriptError> {
     let class = Class::<JsStrokeState>::new("StrokeState")
         .constructor(8, |scope, args| {
             if args.len() == 1 && matches!(args[0], Value::Object(_)) {
-                return Ok(JsStrokeState(val_to_stroke_style(scope, &args[0])?));
+                return Ok(JsStrokeState::new(val_to_stroke_style(scope, &args[0])?));
             }
             let mut style = StrokeStyle::default();
             if !arg(args, 0).is_nullish() {
@@ -1088,42 +1143,91 @@ fn register_stroke_state(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 }
                 style.dashes = dashes.into();
             }
-            Ok(JsStrokeState(style))
+            Ok(JsStrokeState::new(style))
         })
         .method("getLineWidth", 0, |this, _, _| {
-            Ok(Value::Number(f64::from(this.0.width)))
+            Ok(Value::Number(f64::from(this.0.borrow().width)))
+        })
+        .method("setLineWidth", 1, |this, scope, args| {
+            let w = val_to_f32(scope, arg(args, 0), 1.0)?.max(0.0);
+            this.0.borrow_mut().width = w;
+            Ok(Value::Undefined)
+        })
+        .method("getCap", 0, |this, _, _| {
+            Ok(Value::String(format!("{:?}", this.0.borrow().start_cap)))
         })
         .method("getStartCap", 0, |this, _, _| {
-            Ok(Value::String(format!("{:?}", this.0.start_cap)))
+            Ok(Value::String(format!("{:?}", this.0.borrow().start_cap)))
         })
         .method("getDashCap", 0, |this, _, _| {
-            Ok(Value::String(format!("{:?}", this.0.dash_cap)))
+            Ok(Value::String(format!("{:?}", this.0.borrow().dash_cap)))
         })
         .method("getEndCap", 0, |this, _, _| {
-            Ok(Value::String(format!("{:?}", this.0.end_cap)))
+            Ok(Value::String(format!("{:?}", this.0.borrow().end_cap)))
+        })
+        .method("setLineCap", 1, |this, scope, args| {
+            let cap = parse_line_cap(scope, arg(args, 0))?;
+            let mut st = this.0.borrow_mut();
+            st.start_cap = cap;
+            st.dash_cap = cap;
+            st.end_cap = cap;
+            Ok(Value::Undefined)
         })
         .method("getLineJoin", 0, |this, _, _| {
-            Ok(Value::String(format!("{:?}", this.0.join)))
+            Ok(Value::String(format!("{:?}", this.0.borrow().join)))
+        })
+        .method("setLineJoin", 1, |this, scope, args| {
+            let join = parse_line_join(scope, arg(args, 0))?;
+            this.0.borrow_mut().join = join;
+            Ok(Value::Undefined)
         })
         .method("getMiterLimit", 0, |this, _, _| {
-            Ok(Value::Number(f64::from(this.0.miter_limit)))
+            Ok(Value::Number(f64::from(this.0.borrow().miter_limit)))
+        })
+        .method("setMiterLimit", 1, |this, scope, args| {
+            let m = val_to_f32(scope, arg(args, 0), 10.0)?.max(1.0);
+            this.0.borrow_mut().miter_limit = m;
+            Ok(Value::Undefined)
         })
         .method("getDashPhase", 0, |this, _, _| {
-            Ok(Value::Number(f64::from(this.0.dash_phase)))
+            Ok(Value::Number(f64::from(this.0.borrow().dash_phase)))
+        })
+        .method("setDashPhase", 1, |this, scope, args| {
+            let p = val_to_f32(scope, arg(args, 0), 0.0)?;
+            this.0.borrow_mut().dash_phase = p;
+            Ok(Value::Undefined)
         })
         .method("getDashes", 0, |this, _, _| {
             Ok(Value::Array(
                 this.0
+                    .borrow()
                     .dashes
                     .iter()
                     .map(|&d| Value::Number(f64::from(d)))
                     .collect(),
             ))
         })
+        .method("setDashes", 1, |this, scope, args| {
+            let Value::Array(items) = arg(args, 0) else {
+                this.0.borrow_mut().dashes = Arc::default();
+                return Ok(Value::Undefined);
+            };
+            let mut dashes = Vec::with_capacity(items.len());
+            for item in items {
+                dashes.push(val_to_f32(scope, item, 0.0)?);
+            }
+            this.0.borrow_mut().dashes = dashes.into();
+            Ok(Value::Undefined)
+        })
+        .method("clone", 0, |this, scope, _| {
+            Ok(Value::Object(
+                scope.create(JsStrokeState::new(this.0.borrow().clone()))?,
+            ))
+        })
         .method("toString", 0, |this, _, _| {
             Ok(Value::String(format!(
                 "[object StrokeState(width={})]",
-                this.0.width
+                this.0.borrow().width
             )))
         });
 
@@ -1148,13 +1252,47 @@ fn register_font(runtime: &mut Runtime, state: SharedScriptState) -> Result<(), 
             } else {
                 spec
             };
-            // First try standard/system font by name, then treat as a font file path.
-            let lib = Arc::clone(&state.borrow().font_library);
+            // First try standard/system font by name, then custom load-font callback, then file path.
+            let (lib, custom_cb) = {
+                let st = state.borrow();
+                (Arc::clone(&st.font_library), st.load_font_callback.clone())
+            };
             if let Some(font) = lib
                 .standard14(&spec_or_default)
                 .or_else(|| lib.find(&spec_or_default, &FallbackQuery::default()))
             {
                 return Ok(JsFont(font));
+            }
+            if let Some(cb) = custom_cb {
+                let ret = scope.call(
+                    &cb,
+                    &Value::Undefined,
+                    &[Value::String(spec_or_default.clone())],
+                )?;
+                if !ret.is_nullish() {
+                    if let Value::Object(ret_obj) = &ret {
+                        if let Some(existing_font) = scope.host_value::<JsFont>(ret_obj) {
+                            return Ok(existing_font.clone());
+                        }
+                        if let Some(buf) = scope.host_value::<JsBuffer>(ret_obj) {
+                            let font =
+                                Font::from_bytes(buf.bytes().into(), idx).map_err(|err| {
+                                    ScriptError::error(format!(
+                                        "invalid font returned by loadFont callback: {err}"
+                                    ))
+                                })?;
+                            return Ok(JsFont(font));
+                        }
+                    }
+                    let cb_path = val_to_string(scope, &ret)?;
+                    if !cb_path.is_empty() {
+                        let bytes = state.borrow().read_file(&cb_path)?;
+                        let font = Font::from_bytes(bytes.into(), idx).map_err(|err| {
+                            ScriptError::error(format!("cannot load font {cb_path:?}: {err}"))
+                        })?;
+                        return Ok(JsFont(font));
+                    }
+                }
             }
             let bytes = state.borrow().read_file(&spec_or_default)?;
             let font = Font::from_bytes(bytes.into(), idx).map_err(|err| {
@@ -1199,6 +1337,17 @@ fn register_font(runtime: &mut Runtime, state: SharedScriptState) -> Result<(), 
             };
             let gid = ch.and_then(|c| this.0.glyph_for_char(c)).map_or(0, |g| g.0);
             Ok(Value::Number(f64::from(gid)))
+        })
+        .method("encodeString", 1, |this, scope, args| {
+            let s = val_to_string(scope, arg(args, 0))?;
+            let gids: Vec<Value> = s
+                .chars()
+                .map(|c| {
+                    let gid = this.0.glyph_for_char(c).map_or(0, |g| g.0);
+                    Value::Number(f64::from(gid))
+                })
+                .collect();
+            Ok(Value::Array(gids))
         })
         .method("advanceGlyph", 2, |this, scope, args| {
             let gid = GlyphId(val_to_usize(scope, arg(args, 0), 0)? as u32);
@@ -1339,6 +1488,11 @@ fn register_text(runtime: &mut Runtime) -> Result<(), ScriptError> {
         .method("isEmpty", 0, |this, _, _| {
             Ok(Value::Bool(this.0.borrow().is_empty()))
         })
+        .method("clone", 0, |this, scope, _| {
+            Ok(Value::Object(
+                scope.create(JsText::new(this.0.borrow().clone()))?,
+            ))
+        })
         .method("toString", 0, |this, _, _| {
             let text: String = this.0.borrow().spans.iter().map(TextSpan::text).collect();
             Ok(Value::String(text))
@@ -1352,6 +1506,11 @@ fn register_pixmap(runtime: &mut Runtime, state: SharedScriptState) -> Result<()
     let save_jpg_state = Rc::clone(&state);
     let save_pnm_state = Rc::clone(&state);
     let save_pam_state = Rc::clone(&state);
+    let save_psd_state = Rc::clone(&state);
+    let save_tiff_state = Rc::clone(&state);
+    let save_jp2_state = Rc::clone(&state);
+    let save_pbm_state = Rc::clone(&state);
+    let save_pkm_state = Rc::clone(&state);
     let ctor_state = Rc::clone(&state);
 
     let class = Class::<JsPixmap>::new("Pixmap")
@@ -1395,6 +1554,153 @@ fn register_pixmap(runtime: &mut Runtime, state: SharedScriptState) -> Result<()
         .method("fill", 1, |this, scope, args| {
             let comps = val_to_color_vec(scope, arg(args, 0))?;
             this.0.borrow_mut().as_pixmap_mut()?.fill(&comps);
+            Ok(Value::Undefined)
+        })
+        .method("clearWithValue", 1, |this, scope, args| {
+            let val = (val_to_f32(scope, arg(args, 0), 255.0)? / 255.0).clamp(0.0, 1.0);
+            let mut cell = this.0.borrow_mut();
+            let pm = cell.as_pixmap_mut()?;
+            let mut pixel = vec![val; pm.channels()];
+            if pm.has_alpha()
+                && let Some(last) = pixel.last_mut()
+            {
+                *last = 1.0;
+            }
+            pm.fill(&pixel);
+            Ok(Value::Undefined)
+        })
+        .method("copyPixmap", 1, |this, scope, args| {
+            let Value::Object(src_obj) = arg(args, 0) else {
+                return Err(ScriptError::type_error(
+                    "copyPixmap requires a source Pixmap",
+                ));
+            };
+            let src_pm = scope
+                .host_value::<JsPixmap>(src_obj)
+                .ok_or_else(|| ScriptError::type_error("copyPixmap requires a source Pixmap"))?
+                .snapshot()?;
+            this.0
+                .borrow_mut()
+                .as_pixmap_mut()?
+                .copy_from(&src_pm)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            Ok(Value::Undefined)
+        })
+        .method("moveTo", 2, |this, scope, args| {
+            let x = val_to_i32(scope, arg(args, 0), 0)?;
+            let y = val_to_i32(scope, arg(args, 1), 0)?;
+            this.0
+                .borrow_mut()
+                .as_pixmap_mut()?
+                .move_to(x, y)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            Ok(Value::Undefined)
+        })
+        .method("unmultiply", 0, |this, scope, _| {
+            let opaque = this
+                .0
+                .borrow_mut()
+                .as_pixmap()?
+                .to_opaque()
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            Ok(Value::Object(scope.create(JsPixmap::new(opaque))?))
+        })
+        .method("toOpaque", 0, |this, scope, _| {
+            let opaque = this
+                .0
+                .borrow_mut()
+                .as_pixmap()?
+                .to_opaque()
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            Ok(Value::Object(scope.create(JsPixmap::new(opaque))?))
+        })
+        .method("getDepth", 0, |this, _, _| {
+            let bits = match this.0.borrow_mut().as_pixmap()?.samples() {
+                Samples::Eight(_) => 8.0,
+                Samples::Sixteen(_) => 16.0,
+            };
+            Ok(Value::Number(bits))
+        })
+        .method("toDepth", 1, |this, scope, args| {
+            let bits = val_to_usize(scope, arg(args, 0), 8)?;
+            let depth = match bits {
+                16 => Depth::Sixteen,
+                _ => Depth::Eight,
+            };
+            let converted = this
+                .0
+                .borrow_mut()
+                .as_pixmap()?
+                .to_depth(depth)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            Ok(Value::Object(scope.create(JsPixmap::new(converted))?))
+        })
+        .method("getResolution", 0, |this, _, _| {
+            let (rx, ry) = this.0.borrow_mut().as_pixmap()?.resolution();
+            Ok(Value::Array(vec![
+                Value::Number(f64::from(rx)),
+                Value::Number(f64::from(ry)),
+            ]))
+        })
+        .method("setSample", 4, |this, scope, args| {
+            let x = val_to_i32(scope, arg(args, 0), 0)?;
+            let y = val_to_i32(scope, arg(args, 1), 0)?;
+            let k = val_to_usize(scope, arg(args, 2), 0)?;
+            let v = val_to_f32(scope, arg(args, 3), 0.0)?.clamp(0.0, 255.0);
+            mutate_pixmap_samples(this, |area, channels, stride, samples| {
+                if x < 0
+                    || y < 0
+                    || x >= area.width() as i32
+                    || y >= area.height() as i32
+                    || k >= channels
+                {
+                    return;
+                }
+                let offset = (y as usize) * stride + (x as usize) * channels + k;
+                match samples {
+                    Samples::Eight(buf) => {
+                        if let Some(slot) = buf.get_mut(offset) {
+                            *slot = v.round() as u8;
+                        }
+                    }
+                    Samples::Sixteen(buf) => {
+                        if let Some(slot) = buf.get_mut(offset) {
+                            *slot = ((v / 255.0) * 65535.0).round() as u16;
+                        }
+                    }
+                }
+            })?;
+            Ok(Value::Undefined)
+        })
+        .method("setPixel", 3, |this, scope, args| {
+            let x = val_to_i32(scope, arg(args, 0), 0)?;
+            let y = val_to_i32(scope, arg(args, 1), 0)?;
+            let comps = val_to_color_vec(scope, arg(args, 2))?;
+            mutate_pixmap_samples(this, |area, channels, stride, samples| {
+                if x < 0 || y < 0 || x >= area.width() as i32 || y >= area.height() as i32 {
+                    return;
+                }
+                let base = (y as usize) * stride + (x as usize) * channels;
+                for (k, &raw) in comps.iter().take(channels).enumerate() {
+                    let norm = if raw > 1.0 {
+                        (raw / 255.0).clamp(0.0, 1.0)
+                    } else {
+                        raw.clamp(0.0, 1.0)
+                    };
+                    match samples {
+                        Samples::Eight(buf) => {
+                            if let Some(slot) = buf.get_mut(base + k) {
+                                *slot = (norm * 255.0).round() as u8;
+                            }
+                        }
+                        Samples::Sixteen(buf) => {
+                            if let Some(slot) = buf.get_mut(base + k) {
+                                *slot = (norm * 65535.0).round() as u16;
+                            }
+                        }
+                    }
+                }
+            })?;
             Ok(Value::Undefined)
         })
         .method("getWidth", 0, |this, _, _| {
@@ -1583,6 +1889,55 @@ fn register_pixmap(runtime: &mut Runtime, state: SharedScriptState) -> Result<()
                 .map_err(|err| ScriptError::error(err.to_string()))?;
             Ok(Value::Object(scope.create(JsPixmap::new(shrunk))?))
         })
+        .method("shrink", 1, |this, scope, args| {
+            let shift = val_to_usize(scope, arg(args, 0), 1)?.min(8) as u8;
+            let shrunk = this
+                .0
+                .borrow_mut()
+                .as_pixmap()?
+                .subsample(shift)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            *this.0.borrow_mut() = PixmapCell::Ready(shrunk);
+            Ok(Value::Undefined)
+        })
+        .method("warp", 3, |this, scope, args| {
+            let quad = val_to_quad(scope, arg(args, 0))?;
+            let w = val_to_usize(scope, arg(args, 1), 0)? as u32;
+            let h = val_to_usize(scope, arg(args, 2), 0)? as u32;
+            let pm = this.snapshot()?;
+            let target_w = if w == 0 { pm.width() } else { w };
+            let target_h = if h == 0 { pm.height() } else { h };
+            let warped = warp(&pm, &quad, target_w, target_h)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            Ok(Value::Object(scope.create(JsPixmap::new(warped))?))
+        })
+        .method("autowarp", 0, |this, scope, _| {
+            let pm = this.snapshot()?;
+            let out = autowarp(&pm)
+                .map_err(|err| ScriptError::error(err.to_string()))?
+                .unwrap_or(pm);
+            Ok(Value::Object(scope.create(JsPixmap::new(out))?))
+        })
+        .method("deskew", 0, |this, scope, _| {
+            let pm = this.snapshot()?;
+            let out = deskew(&pm).map_err(|err| ScriptError::error(err.to_string()))?;
+            Ok(Value::Object(scope.create(JsPixmap::new(out))?))
+        })
+        .method("detectSkew", 0, |this, _, _| {
+            let pm = this.snapshot()?;
+            let deg = detect_skew(&pm).map_err(|err| ScriptError::error(err.to_string()))?;
+            Ok(Value::Number(f64::from(deg)))
+        })
+        .method("detectDocument", 0, |this, _, _| {
+            let pm = this.snapshot()?;
+            let quad_opt =
+                detect_document(&pm).map_err(|err| ScriptError::error(err.to_string()))?;
+            Ok(quad_opt.map_or(Value::Null, quad_to_js_array))
+        })
+        .method("clone", 0, |this, scope, _| {
+            let pm = this.snapshot()?;
+            Ok(Value::Object(scope.create(JsPixmap::new(pm))?))
+        })
         .method("digest", 0, |this, _, _| {
             let hash = this.0.borrow_mut().as_pixmap()?.digest();
             Ok(Value::String(hex_lower(&hash)))
@@ -1649,6 +2004,97 @@ fn register_pixmap(runtime: &mut Runtime, state: SharedScriptState) -> Result<()
             save_pam_state.borrow().write_file(&path, &bytes)?;
             Ok(Value::Undefined)
         })
+        .method("asPSD", 0, |this, scope, _| {
+            let pm = this.snapshot()?;
+            let img =
+                pixmap_to_image_data(&pm).map_err(|err| ScriptError::error(err.to_string()))?;
+            let bytes = psd(&img).map_err(|err| ScriptError::error(err.to_string()))?;
+            scope.charge(bytes.len())?;
+            Ok(Value::Object(scope.create(JsBuffer::new(bytes))?))
+        })
+        .method("saveAsPSD", 1, move |this, scope, args| {
+            let path = val_to_string(scope, arg(args, 0))?;
+            let pm = this.snapshot()?;
+            let img =
+                pixmap_to_image_data(&pm).map_err(|err| ScriptError::error(err.to_string()))?;
+            let bytes = psd(&img).map_err(|err| ScriptError::error(err.to_string()))?;
+            save_psd_state.borrow().write_file(&path, &bytes)?;
+            Ok(Value::Undefined)
+        })
+        .method("asTIFF", 0, |this, scope, _| {
+            let pm = this.snapshot()?;
+            let img =
+                pixmap_to_image_data(&pm).map_err(|err| ScriptError::error(err.to_string()))?;
+            let bytes = tiff(&img).map_err(|err| ScriptError::error(err.to_string()))?;
+            scope.charge(bytes.len())?;
+            Ok(Value::Object(scope.create(JsBuffer::new(bytes))?))
+        })
+        .method("saveAsTIFF", 1, move |this, scope, args| {
+            let path = val_to_string(scope, arg(args, 0))?;
+            let pm = this.snapshot()?;
+            let img =
+                pixmap_to_image_data(&pm).map_err(|err| ScriptError::error(err.to_string()))?;
+            let bytes = tiff(&img).map_err(|err| ScriptError::error(err.to_string()))?;
+            save_tiff_state.borrow().write_file(&path, &bytes)?;
+            Ok(Value::Undefined)
+        })
+        .method("asJP2", 1, |this, scope, args| {
+            let quality = if args.is_empty() || args[0].is_nullish() {
+                Jpeg2000Quality::Lossless
+            } else {
+                let q = val_to_usize(scope, &args[0], 90)?.clamp(1, 100) as u8;
+                Jpeg2000Quality::Lossy(q)
+            };
+            let pm = this.snapshot()?;
+            let img =
+                pixmap_to_image_data(&pm).map_err(|err| ScriptError::error(err.to_string()))?;
+            let bytes =
+                jpeg2000(&img, quality).map_err(|err| ScriptError::error(err.to_string()))?;
+            scope.charge(bytes.len())?;
+            Ok(Value::Object(scope.create(JsBuffer::new(bytes))?))
+        })
+        .method("saveAsJP2", 2, move |this, scope, args| {
+            let path = val_to_string(scope, arg(args, 0))?;
+            let quality = if args.len() < 2 || args[1].is_nullish() {
+                Jpeg2000Quality::Lossless
+            } else {
+                let q = val_to_usize(scope, &args[1], 90)?.clamp(1, 100) as u8;
+                Jpeg2000Quality::Lossy(q)
+            };
+            let pm = this.snapshot()?;
+            let img =
+                pixmap_to_image_data(&pm).map_err(|err| ScriptError::error(err.to_string()))?;
+            let bytes =
+                jpeg2000(&img, quality).map_err(|err| ScriptError::error(err.to_string()))?;
+            save_jp2_state.borrow().write_file(&path, &bytes)?;
+            Ok(Value::Undefined)
+        })
+        .method("asPBM", 0, |this, scope, _| {
+            let pm = this.snapshot()?;
+            let bytes = encode_pixmap_as_pbm(&pm)?;
+            scope.charge(bytes.len())?;
+            Ok(Value::Object(scope.create(JsBuffer::new(bytes))?))
+        })
+        .method("saveAsPBM", 1, move |this, scope, args| {
+            let path = val_to_string(scope, arg(args, 0))?;
+            let pm = this.snapshot()?;
+            let bytes = encode_pixmap_as_pbm(&pm)?;
+            save_pbm_state.borrow().write_file(&path, &bytes)?;
+            Ok(Value::Undefined)
+        })
+        .method("asPKM", 0, |this, scope, _| {
+            let pm = this.snapshot()?;
+            let bytes = encode_pixmap_as_pkm(&pm)?;
+            scope.charge(bytes.len())?;
+            Ok(Value::Object(scope.create(JsBuffer::new(bytes))?))
+        })
+        .method("saveAsPKM", 1, move |this, scope, args| {
+            let path = val_to_string(scope, arg(args, 0))?;
+            let pm = this.snapshot()?;
+            let bytes = encode_pixmap_as_pkm(&pm)?;
+            save_pkm_state.borrow().write_file(&path, &bytes)?;
+            Ok(Value::Undefined)
+        })
         .method("toString", 0, |this, _, _| {
             let cell = &mut *this.0.borrow_mut();
             let pm = cell.as_pixmap()?;
@@ -1677,6 +2123,58 @@ fn encode_pixmap_as_jpeg(pm: &Pixmap, quality: u8) -> Result<Vec<u8>, ScriptErro
     };
     let img = pixmap_to_image_data(&opaque).map_err(|err| ScriptError::error(err.to_string()))?;
     jpeg(&img, quality).map_err(|err| ScriptError::error(err.to_string()))
+}
+
+fn encode_pixmap_as_pbm(pm: &Pixmap) -> Result<Vec<u8>, ScriptError> {
+    let gray = pm
+        .convert(&ColorSpace::device_gray(), ColorParams::default())
+        .map_err(|err| ScriptError::error(err.to_string()))?;
+    let opaque = if gray.has_alpha() {
+        gray.to_opaque()
+            .map_err(|err| ScriptError::error(err.to_string()))?
+    } else {
+        gray
+    };
+    let img = pixmap_to_image_data(&opaque).map_err(|err| ScriptError::error(err.to_string()))?;
+    pbm(&img).map_err(|err| ScriptError::error(err.to_string()))
+}
+
+fn encode_pixmap_as_pkm(pm: &Pixmap) -> Result<Vec<u8>, ScriptError> {
+    let cmyk = pm
+        .convert(&ColorSpace::device_cmyk(), ColorParams::default())
+        .map_err(|err| ScriptError::error(err.to_string()))?;
+    let opaque = if cmyk.has_alpha() {
+        cmyk.to_opaque()
+            .map_err(|err| ScriptError::error(err.to_string()))?
+    } else {
+        cmyk
+    };
+    let img = pixmap_to_image_data(&opaque).map_err(|err| ScriptError::error(err.to_string()))?;
+    pkm(&img).map_err(|err| ScriptError::error(err.to_string()))
+}
+
+fn mutate_pixmap_samples(
+    js_pm: &JsPixmap,
+    edit: impl FnOnce(IntRect, usize, usize, &mut Samples),
+) -> Result<(), ScriptError> {
+    let mut cell = js_pm.0.borrow_mut();
+    cell.finish_drawing()?;
+    let state = std::mem::replace(&mut *cell, PixmapCell::Empty);
+    let PixmapCell::Ready(pm) = state else {
+        return Err(ScriptError::error("pixmap is unavailable"));
+    };
+    let area = pm.area();
+    let fmt = pm.format().clone();
+    let channels = pm.channels();
+    let stride = pm.stride();
+    let res = pm.resolution();
+    let mut samples = pm.into_samples();
+    edit(area, channels, stride, &mut samples);
+    let mut rebuilt = Pixmap::from_samples(area, fmt, stride, samples)
+        .map_err(|err| ScriptError::error(err.to_string()))?;
+    rebuilt.set_resolution(res);
+    *cell = PixmapCell::Ready(rebuilt);
+    Ok(())
 }
 
 fn register_image(runtime: &mut Runtime, state: SharedScriptState) -> Result<(), ScriptError> {
@@ -1721,9 +2219,60 @@ fn register_image(runtime: &mut Runtime, state: SharedScriptState) -> Result<(),
         .method("getYResolution", 0, |this, _, _| {
             Ok(Value::Number(f64::from(this.dpi.1)))
         })
+        .method("getResolution", 0, |this, _, _| {
+            Ok(Value::Array(vec![
+                Value::Number(f64::from(this.dpi.0)),
+                Value::Number(f64::from(this.dpi.1)),
+            ]))
+        })
+        .method("getNumberOfComponents", 0, |this, _, _| {
+            let n = this.image.color_space().map_or(1, ColorSpace::components);
+            Ok(Value::Number(n as f64))
+        })
+        .method("isMask", 0, |this, _, _| {
+            Ok(Value::Bool(matches!(this.image.kind(), ImageKind::Stencil)))
+        })
+        .method("getMask", 0, |_, _, _| Ok(Value::Null))
+        .method("hasAlpha", 0, |this, _, _| {
+            let pm = this.to_pixmap()?;
+            Ok(Value::Bool(pm.has_alpha()))
+        })
+        .method("getInterpolate", 0, |this, _, _| {
+            Ok(Value::Bool(this.interpolate.get()))
+        })
+        .method("setInterpolate", 1, |this, _, args| {
+            this.interpolate.set(val_to_bool(arg(args, 0), true));
+            Ok(Value::Undefined)
+        })
         .method("toPixmap", 0, |this, scope, _| {
             let pm = this.to_pixmap()?;
             Ok(Value::Object(scope.create(JsPixmap::new(pm))?))
+        })
+        .method("asPNG", 0, |this, scope, _| {
+            let pm = this.to_pixmap()?;
+            let bytes = encode_pixmap_as_png(&pm)?;
+            scope.charge(bytes.len())?;
+            Ok(Value::Object(scope.create(JsBuffer::new(bytes))?))
+        })
+        .method("toDataURL", 0, |this, scope, _| {
+            let pm = this.to_pixmap()?;
+            let bytes = encode_pixmap_as_png(&pm)?;
+            let buf_obj = scope.create(JsBuffer::new(bytes))?;
+            let global = scope.global();
+            let buf_proto = if let Value::Object(ctor) = scope.get(&global, "Buffer")? {
+                scope.get(&ctor, "prototype")?
+            } else {
+                Value::Undefined
+            };
+            let b64 = if let Value::Object(proto) = buf_proto
+                && let Value::Object(as_b64) = scope.get(&proto, "asBase64")?
+                && scope.is_function(&as_b64)
+            {
+                val_to_string(scope, &scope.call(&as_b64, &Value::Object(buf_obj), &[])?)?
+            } else {
+                String::new()
+            };
+            Ok(Value::String(format!("data:image/png;base64,{b64}")))
         })
         .method("toString", 0, |this, _, _| {
             Ok(Value::String(format!(
@@ -1805,7 +2354,11 @@ fn register_shade(runtime: &mut Runtime) -> Result<(), ScriptError> {
     })
 }
 
-fn register_display_list(runtime: &mut Runtime) -> Result<(), ScriptError> {
+fn register_display_list(
+    runtime: &mut Runtime,
+    state: SharedScriptState,
+) -> Result<(), ScriptError> {
+    let pix_state = Rc::clone(&state);
     let class = Class::<JsDisplayList>::new("DisplayList")
         .constructor(1, |scope, args| {
             let rect = val_to_rect(scope, arg(args, 0))?;
@@ -1829,14 +2382,20 @@ fn register_display_list(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 DeviceBackend::DisplayList(Rc::clone(&this.0)),
             ))?))
         })
-        .method("toPixmap", 3, |this, scope, args| {
+        .method("toPixmap", 3, move |this, scope, args| {
             let ctm = val_to_matrix(scope, arg(args, 0))?;
             let cs = val_to_colorspace(scope, arg(args, 1))?;
             let alpha = val_to_bool(arg(args, 2), false);
             let list = this.snapshot();
+            let (gaa, taa) = {
+                let st = pix_state.borrow();
+                (st.graphics_aa, st.text_aa)
+            };
             let mut opts = RenderOptions::default();
             opts.transform = ctm;
             opts.space = cs;
+            opts.anti_aliasing = gaa;
+            opts.text_anti_aliasing = taa;
             opts.alpha = if alpha {
                 AlphaChannel::Premultiplied
             } else {
@@ -2033,6 +2592,14 @@ fn register_device(runtime: &mut Runtime) -> Result<(), ScriptError> {
             this.send_event(scope, &Event::EndStructure)?;
             Ok(Value::Undefined)
         })
+        .method("beginMetatext", 2, |_, _, _| Ok(Value::Undefined))
+        .method("endMetatext", 0, |_, _, _| Ok(Value::Undefined))
+        .method("renderFlags", 2, |_, _, _| Ok(Value::Undefined))
+        .method("setDefaultColorSpaces", 1, |this, scope, args| {
+            let event = build_set_default_colorspaces(scope, args)?;
+            this.send_event(scope, &event)?;
+            Ok(Value::Undefined)
+        })
         .method("close", 0, |this, _, _| {
             this.close_device()?;
             Ok(Value::Undefined)
@@ -2177,6 +2744,27 @@ fn register_draw_device(runtime: &mut Runtime) -> Result<(), ScriptError> {
             this.send_event(&Event::EndLayer)?;
             Ok(Value::Undefined)
         })
+        .method("beginStructure", 2, |this, scope, args| {
+            let name = val_to_string(scope, arg(args, 0))?;
+            let index = val_to_usize(scope, arg(args, 1), 0)? as u32;
+            this.send_event(&Event::BeginStructure {
+                role: None,
+                name: Arc::from(name),
+                index,
+            })?;
+            Ok(Value::Undefined)
+        })
+        .method("endStructure", 0, |this, _, _| {
+            this.send_event(&Event::EndStructure)?;
+            Ok(Value::Undefined)
+        })
+        .method("beginMetatext", 2, |_, _, _| Ok(Value::Undefined))
+        .method("endMetatext", 0, |_, _, _| Ok(Value::Undefined))
+        .method("renderFlags", 2, |_, _, _| Ok(Value::Undefined))
+        .method("setDefaultColorSpaces", 1, |this, scope, args| {
+            this.send_event(&build_set_default_colorspaces(scope, args)?)?;
+            Ok(Value::Undefined)
+        })
         .method("close", 0, |this, _, _| {
             this.close_device()?;
             Ok(Value::Undefined)
@@ -2191,6 +2779,166 @@ fn register_draw_device(runtime: &mut Runtime) -> Result<(), ScriptError> {
         });
 
     runtime.register(&class)
+}
+
+fn register_display_list_device(runtime: &mut Runtime) -> Result<(), ScriptError> {
+    let class = Class::<JsDisplayListDevice>::new("DisplayListDevice")
+        .constructor(1, |scope, args| {
+            let first = arg(args, 0);
+            if let Value::Object(obj) = first
+                && let Some(dl) = scope.host_value::<JsDisplayList>(obj)
+            {
+                return Ok(JsDisplayListDevice {
+                    list: Rc::clone(&dl.0),
+                });
+            }
+            let rect = val_to_rect(scope, first)?;
+            let bounds = if rect.is_empty() {
+                Rect::new(0.0, 0.0, 612.0, 792.0)
+            } else {
+                rect
+            };
+            Ok(JsDisplayListDevice {
+                list: Rc::new(RefCell::new(DisplayListCell::Recording(
+                    DisplayList::builder(bounds),
+                ))),
+            })
+        })
+        .method("fillPath", 6, |this, scope, args| {
+            this.send_event(build_fill_path(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("strokePath", 6, |this, scope, args| {
+            this.send_event(build_stroke_path(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("clipPath", 3, |this, scope, args| {
+            this.send_event(build_clip_path(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("clipStrokePath", 3, |this, scope, args| {
+            this.send_event(build_clip_stroke_path(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("fillText", 5, |this, scope, args| {
+            this.send_event(build_fill_text(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("strokeText", 6, |this, scope, args| {
+            this.send_event(build_stroke_text(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("clipText", 2, |this, scope, args| {
+            this.send_event(build_clip_text(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("clipStrokeText", 3, |this, scope, args| {
+            this.send_event(build_clip_stroke_text(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("ignoreText", 2, |this, scope, args| {
+            this.send_event(build_ignore_text(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("fillShade", 3, |this, scope, args| {
+            this.send_event(build_fill_shade(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("fillImage", 3, |this, scope, args| {
+            this.send_event(build_fill_image(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("fillImageMask", 5, |this, scope, args| {
+            this.send_event(build_fill_stencil(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("clipImageMask", 2, |this, scope, args| {
+            this.send_event(build_clip_stencil(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("popClip", 0, |this, _, _| {
+            this.send_event(Event::PopClip);
+            Ok(Value::Undefined)
+        })
+        .method("beginMask", 2, |this, scope, args| {
+            this.send_event(build_begin_mask(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("endMask", 0, |this, _, _| {
+            this.send_event(Event::EndMask);
+            Ok(Value::Undefined)
+        })
+        .method("beginGroup", 5, |this, scope, args| {
+            this.send_event(build_begin_group(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("endGroup", 0, |this, _, _| {
+            this.send_event(Event::EndGroup);
+            Ok(Value::Undefined)
+        })
+        .method("beginTile", 5, |this, scope, args| {
+            this.send_event(build_begin_tile(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("endTile", 0, |this, _, _| {
+            this.send_event(Event::EndTile);
+            Ok(Value::Undefined)
+        })
+        .method("beginLayer", 1, |this, scope, args| {
+            let name = val_to_string(scope, arg(args, 0))?;
+            this.send_event(Event::BeginLayer(Arc::from(name)));
+            Ok(Value::Undefined)
+        })
+        .method("endLayer", 0, |this, _, _| {
+            this.send_event(Event::EndLayer);
+            Ok(Value::Undefined)
+        })
+        .method("beginStructure", 2, |this, scope, args| {
+            let name = val_to_string(scope, arg(args, 0))?;
+            let index = val_to_usize(scope, arg(args, 1), 0)? as u32;
+            this.send_event(Event::BeginStructure {
+                role: None,
+                name: Arc::from(name),
+                index,
+            });
+            Ok(Value::Undefined)
+        })
+        .method("endStructure", 0, |this, _, _| {
+            this.send_event(Event::EndStructure);
+            Ok(Value::Undefined)
+        })
+        .method("beginMetatext", 2, |_, _, _| Ok(Value::Undefined))
+        .method("endMetatext", 0, |_, _, _| Ok(Value::Undefined))
+        .method("renderFlags", 2, |_, _, _| Ok(Value::Undefined))
+        .method("setDefaultColorSpaces", 1, |this, scope, args| {
+            this.send_event(build_set_default_colorspaces(scope, args)?);
+            Ok(Value::Undefined)
+        })
+        .method("close", 0, |this, _, _| {
+            this.close_device();
+            Ok(Value::Undefined)
+        })
+        .method("getDisplayList", 0, |this, scope, _| {
+            Ok(Value::Object(
+                scope.create(JsDisplayList(Rc::clone(&this.list)))?,
+            ))
+        })
+        .method("toString", 0, |_, _, _| {
+            Ok(Value::String("[object DisplayListDevice]".to_owned()))
+        });
+
+    runtime.register(&class)
+}
+
+fn build_set_default_colorspaces(scope: &Scope<'_>, args: &[Value]) -> Result<Event, ScriptError> {
+    if let Value::Object(obj) = arg(args, 0)
+        && let Some(dcs) = scope.host_value::<JsDefaultColorSpaces>(obj)
+    {
+        return Ok(Event::SetDefaultColorSpaces(Arc::new(dcs.snapshot())));
+    }
+    Ok(Event::SetDefaultColorSpaces(Arc::new(
+        DefaultColorSpaces::default(),
+    )))
 }
 
 fn extract_path(scope: &Scope<'_>, v: &Value) -> Result<Arc<Path>, ScriptError> {

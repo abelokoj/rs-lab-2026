@@ -46,9 +46,10 @@ pub(crate) fn build(
         ReadingOrder::Tags => true,
         ReadingOrder::Stream | ReadingOrder::Layout => false,
     };
+    let has_tagged_tables = tags.has_tables();
     let rules = LineRules {
         options,
-        tags: (tags_decide || options.structured).then_some(&tags),
+        tags: (tags_decide || options.structured || has_tagged_tables).then_some(&tags),
     };
     let mut lines = lines::build(&chars, rules, cancel)?;
     // The lines hold copies of everything that is still needed.
@@ -57,7 +58,7 @@ pub(crate) fn build(
         decorate::decorate(&mut lines, &shapes, tuning);
     }
     if options.table_hunt {
-        let found = table::find(lines, &shapes.rules, options, cancel)?;
+        let found = table::find(lines, &shapes.rules, Some(&tags), options, cancel)?;
         blocks.extend(found.tables);
         lines = found.rest;
     }
@@ -209,7 +210,11 @@ impl Builder<'_> {
         let mut cells = Vec::with_capacity(raw.cells.len());
         for cell in raw.cells {
             let mut content = blocks::build(cell.lines, &self.options.tuning);
-            content.sort_by(|a, b| a.bbox.y0.total_cmp(&b.bbox.y0));
+            let reading_pos = |block: &RawBlock| match &block.content {
+                RawContent::Text(text) => text.lines.first().map_or(block.bbox.y0, |line| line.v),
+                _ => block.bbox.y0,
+            };
+            content.sort_by(|a, b| reading_pos(a).total_cmp(&reading_pos(b)));
             cells.push(Cell {
                 row: number(cell.row),
                 column: number(cell.column),

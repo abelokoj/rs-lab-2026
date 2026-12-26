@@ -992,3 +992,92 @@ fn place_offsets(offsets: &[usize], is_present: &[bool]) -> Vec<usize> {
     placed.push(offsets[scanned]);
     placed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TestFont;
+
+    fn pack_woff1(sfnt: &[u8]) -> Vec<u8> {
+        let num_tables = usize::from(u16_at(sfnt, 4).expect("sfnt numTables"));
+        let mut entries = Vec::with_capacity(num_tables);
+        let mut total_sfnt_size = 12 + num_tables * 16;
+
+        for idx in 0..num_tables {
+            let rec = 12 + idx * 16;
+            let tag: [u8; 4] = sfnt[rec..rec + 4].try_into().expect("4-byte tag");
+            let orig_checksum = u32_at(sfnt, rec + 4).expect("table checksum");
+            let offset = u32_at(sfnt, rec + 8).expect("table offset") as usize;
+            let orig_len = u32_at(sfnt, rec + 12).expect("table length") as usize;
+            let raw = &sfnt[offset..offset + orig_len];
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(raw, 6);
+            let payload = if compressed.len() < raw.len() {
+                compressed
+            } else {
+                raw.to_vec()
+            };
+            total_sfnt_size += orig_len.next_multiple_of(4);
+            entries.push((tag, orig_checksum, orig_len, payload));
+        }
+
+        let dir_end = 44 + num_tables * 20;
+        let mut body = Vec::new();
+        let mut dir = Vec::with_capacity(num_tables * 20);
+        for (tag, orig_checksum, orig_len, payload) in entries {
+            let woff_offset = dir_end + body.len();
+            let comp_len = payload.len();
+            body.extend_from_slice(&payload);
+            body.resize(body.len().next_multiple_of(4), 0);
+
+            dir.extend_from_slice(&tag);
+            dir.extend_from_slice(&(woff_offset as u32).to_be_bytes());
+            dir.extend_from_slice(&(comp_len as u32).to_be_bytes());
+            dir.extend_from_slice(&(orig_len as u32).to_be_bytes());
+            dir.extend_from_slice(&orig_checksum.to_be_bytes());
+        }
+
+        let total_woff_len = dir_end + body.len();
+        let mut woff = Vec::with_capacity(total_woff_len);
+        woff.extend_from_slice(b"wOFF");
+        woff.extend_from_slice(&sfnt[..4]);
+        woff.extend_from_slice(&(total_woff_len as u32).to_be_bytes());
+        woff.extend_from_slice(&(num_tables as u16).to_be_bytes());
+        woff.extend_from_slice(&0_u16.to_be_bytes());
+        woff.extend_from_slice(&(total_sfnt_size as u32).to_be_bytes());
+        woff.extend_from_slice(&1_u16.to_be_bytes());
+        woff.extend_from_slice(&0_u16.to_be_bytes());
+        woff.extend_from_slice(&[0_u8; 20]);
+        assert_eq!(woff.len(), 44);
+        woff.extend_from_slice(&dir);
+        woff.extend_from_slice(&body);
+        woff
+    }
+
+    #[test]
+    fn woff1_unpacks_compressed_and_stored_tables_and_enforces_size_limit() {
+        let orig = TestFont::squares("WoffOne", "AB").build();
+        assert_eq!(unpack_woff(&orig).expect("non-WOFF returns None"), None);
+
+        let woff = pack_woff1(&orig);
+        let unpacked = unpack_woff(&woff)
+            .expect("valid WOFF1 unpacks")
+            .expect("WOFF1 header recognized");
+        let font = crate::Font::from_bytes(woff.clone().into(), 0).expect("Font loads WOFF1");
+        let from_unpacked =
+            crate::Font::from_bytes(unpacked.into(), 0).expect("unpacked sfnt loads");
+        assert_eq!(font.name(), "WoffOne");
+        assert_eq!(font.glyph_count(), 3);
+        assert_eq!(
+            font.outline(crate::GlyphId(2)),
+            from_unpacked.outline(crate::GlyphId(2))
+        );
+
+        let mut oversized = woff;
+        let huge = u32::try_from(MAX_UNPACKED + 4).expect("fits u32");
+        oversized[16..20].copy_from_slice(&huge.to_be_bytes());
+        assert!(matches!(
+            unpack_woff(&oversized),
+            Err(FontError::LimitExceeded)
+        ));
+    }
+}

@@ -564,13 +564,18 @@ impl CodeWriter {
         self.put(codes[length as usize % 64]);
     }
 
-    fn finish(mut self) -> Vec<u8> {
-        if self.count > 0 {
+    fn align_byte(&mut self) {
+        let rem = self.count % 8;
+        if rem > 0 {
             self.put(Code {
                 bits: 0,
-                length: 8 - self.count,
+                length: 8 - rem,
             });
         }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.align_byte();
         self.out
     }
 }
@@ -591,6 +596,83 @@ fn find_changes(row: &[u8], width: u32, changes: &mut Vec<u32>) {
             }
         }
     }
+}
+
+/// Encodes a bitmap in Group 3 one-dimensional Modified Huffman coding (`CCITTFaxDecode` `K = 0`).
+///
+/// `bitmap` holds one bit per pixel (`1` for black, `0` for white, matching [`encode_ccitt_g4`]),
+/// packed MSB-first with each scanline padded to `width.div_ceil(8)` bytes. When `eol` is `true`,
+/// each scanline is preceded by the 12-bit end-of-line code (`000000000001`). When `byte_align` is
+/// `true`, zero fill bits are inserted before each scanline (ahead of `EOL` when `eol` is `true`)
+/// so that the encoded run-length data of every scanline begins on a byte boundary. Six consecutive
+/// `EOL` codes (`RTC`) close the stream.
+#[must_use]
+pub fn encode_ccitt_g3_1d(
+    bitmap: &[u8],
+    width: usize,
+    height: usize,
+    eol: bool,
+    byte_align: bool,
+) -> Vec<u8> {
+    let Ok(width_u32) = u32::try_from(width) else {
+        return Vec::new();
+    };
+    if width_u32 == 0 || height == 0 {
+        return Vec::new();
+    }
+    let row_bytes = width.div_ceil(8);
+    let mut writer = CodeWriter::default();
+    let mut current = Vec::new();
+    let blank_row = vec![0_u8; row_bytes];
+
+    for row_idx in 0..height {
+        if eol {
+            if byte_align {
+                let rem = (writer.count + END_OF_LINE.length) % 8;
+                if rem > 0 {
+                    writer.put(Code {
+                        bits: 0,
+                        length: 8 - rem,
+                    });
+                }
+            }
+            writer.put(END_OF_LINE);
+        } else if byte_align {
+            writer.align_byte();
+        }
+
+        let start = row_idx.saturating_mul(row_bytes);
+        let row = bitmap
+            .get(start..start.saturating_add(row_bytes))
+            .unwrap_or(&blank_row);
+        find_changes(row, width_u32, &mut current);
+        let mut pos = 0_u32;
+        let mut color = 0_usize;
+        for &change in &current {
+            writer.run(change - pos, color);
+            pos = change;
+            color = 1 - color;
+        }
+        writer.run(width_u32 - pos, color);
+    }
+
+    if byte_align {
+        if eol {
+            let rem = (writer.count + END_OF_LINE.length) % 8;
+            if rem > 0 {
+                writer.put(Code {
+                    bits: 0,
+                    length: 8 - rem,
+                });
+            }
+        } else {
+            writer.align_byte();
+        }
+    }
+    for _ in 0..6 {
+        writer.put(END_OF_LINE);
+    }
+    writer.finish()
 }
 
 /// Encodes a bitmap in Group 4 coding, for `CCITTFaxDecode` with `K` below 0.
@@ -812,5 +894,48 @@ mod tests {
         assert!(encode_ccitt_g4(&[0; 3], 16, 2).is_err());
         assert!(encode_ccitt_g4(&[], 0, 1).is_err());
         assert!(encode_ccitt_g4(&[], u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn group_3_1d_round_trips_all_framing_modes() {
+        let inverse = TEST_ROWS.map(|byte| !byte);
+        let known = hex("0013505c004d5cd8009ad33001a8004d4170013543a1d0e8743a1d0e87");
+        assert_eq!(encode_ccitt_g3_1d(&inverse, 16, 6, true, false), known);
+
+        for (eol, byte_align) in [(false, false), (true, false), (false, true), (true, true)] {
+            for (width, height) in [(1_usize, 7_usize), (7, 5), (16, 6), (65, 19), (3000, 5)] {
+                let row_bytes = width.div_ceil(8);
+                let mut bits = noise(row_bytes * height);
+                bits[0] = 0xFF;
+                let padding = 0xFF_u8 << (width.next_multiple_of(8) - width);
+                for last in bits.iter_mut().skip(row_bytes - 1).step_by(row_bytes) {
+                    *last &= padding;
+                }
+                let encoded = encode_ccitt_g3_1d(&bits, width, height, eol, byte_align);
+                for rows in [0_u32, height as u32] {
+                    let p = CcittParams {
+                        k: 0,
+                        end_of_line: eol,
+                        encoded_byte_align: byte_align,
+                        columns: width as u32,
+                        rows,
+                        end_of_block: true,
+                        black_is_1: true,
+                        damaged_rows_before_error: 0,
+                    };
+                    let decoded = decode(&encoded, &p, usize::MAX);
+                    assert_eq!(
+                        decoded.error, None,
+                        "mode ({eol}, {byte_align}) size {width}x{height} rows={rows}"
+                    );
+                    assert_eq!(
+                        decoded.data, bits,
+                        "mode ({eol}, {byte_align}) size {width}x{height} rows={rows}"
+                    );
+                }
+            }
+        }
+        assert!(encode_ccitt_g3_1d(&[], 0, 4, true, false).is_empty());
+        assert!(encode_ccitt_g3_1d(&[], 8, 0, true, false).is_empty());
     }
 }

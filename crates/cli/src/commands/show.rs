@@ -8,6 +8,7 @@ use std::sync::Arc;
 use rupdf::{Document, OpenOptions as DocOpenOptions, OutlineItem};
 use rupdf_display::LinkTarget;
 use rupdf_pdf::interactive::{FieldKind, FieldValue, Form};
+use rupdf_pdf::protect::{ExportOptions, export_fdf, export_xfdf};
 use rupdf_pdf::syntax::{File, Object, OpenOptions};
 use serde_json::{Value, json};
 
@@ -20,6 +21,8 @@ const SHOW_SHORT: &str = "p:o:begrL";
 const SHOW_LONG: &[LongFlag] = &[
     LongFlag::value("password"),
     LongFlag::value("output"),
+    LongFlag::switch("fdf"),
+    LongFlag::switch("xfdf"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
 ];
@@ -50,7 +53,11 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let list_lengths_only = parsed.has('L');
     let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
 
-    let selectors: Vec<String> = if parsed.positionals().len() > 1 {
+    let selectors: Vec<String> = if parsed.has_long("fdf") {
+        vec!["fdf".to_owned()]
+    } else if parsed.has_long("xfdf") {
+        vec!["xfdf".to_owned()]
+    } else if parsed.positionals().len() > 1 {
         parsed.positionals()[1..].to_vec()
     } else if list_lengths_only {
         vec!["xref".to_owned()]
@@ -262,6 +269,22 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     "need_appearances": need_appearances,
                     "has_xfa": has_xfa,
                     "fields": fields_json,
+                }));
+            }
+            "fdf" => {
+                let fdf = export_fdf(&file, &ExportOptions::default())?;
+                out_bytes.extend_from_slice(&fdf);
+                json_results.push(json!({
+                    "selector": "fdf",
+                    "length": fdf.len(),
+                }));
+            }
+            "xfdf" => {
+                let xfdf = export_xfdf(&file, &ExportOptions::default())?;
+                out_bytes.extend_from_slice(xfdf.as_bytes());
+                json_results.push(json!({
+                    "selector": "xfdf",
+                    "xml": xfdf,
                 }));
             }
             "js" => {
@@ -508,6 +531,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -e / -r        Show raw compressed/undecoded stream bytes\n\
            -L             List only object numbers, types, and byte lengths\n\
            -g             Print dictionaries in single-line grep-friendly format\n\
+           --fdf / --xfdf Export interactive AcroForm fields and annotations as FDF or XFDF\n\
            --json         Emit JSON object structure",
         io.program
     )?;

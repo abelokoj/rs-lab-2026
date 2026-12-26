@@ -6,6 +6,15 @@ import java.util.Map;
  * Loaded font face (TrueType, OpenType, CFF, Type 1, WOFF, WOFF2, or Standard 14).
  */
 public class Font extends NativeHandle {
+    public static final int LATIN = 0;
+    public static final int GREEK = 1;
+    public static final int CYRILLIC = 2;
+
+    public static final int ADOBE_CNS = 0;
+    public static final int ADOBE_GB = 1;
+    public static final int ADOBE_JAPAN = 2;
+    public static final int ADOBE_KOREA = 3;
+
     public Font(String nameOrPath, int index) {
         super(NativeBridge.fontNew(nameOrPath, index));
     }
@@ -20,6 +29,14 @@ public class Font extends NativeHandle {
 
     public Font(byte[] data) {
         this(data, 0);
+    }
+
+    public Font(Buffer buffer, int index) {
+        this(buffer.getBytes(), index);
+    }
+
+    public Font(Buffer buffer) {
+        this(buffer, 0);
     }
 
     Font(long handle) {
@@ -72,6 +89,37 @@ public class Font extends NativeHandle {
 
     public float advanceGlyph(int glyph, boolean wmode) {
         return NativeBridge.fontAdvanceGlyph(requireHandle(), glyph, wmode ? 1 : 0);
+    }
+
+    public float advanceGlyph(int glyph) {
+        return advanceGlyph(glyph, false);
+    }
+
+    public Rect getGlyphBBox(int glyph) {
+        return Rect.fromArray(NativeBridge.fontGlyphBBox(requireHandle(), glyph));
+    }
+
+    /** Extracts the vector outline {@link Path} of {@code glyph} in em space (1.0 = font size). */
+    public Path getGlyphOutline(int glyph) {
+        return new Path(NativeBridge.fontGlyphOutline(requireHandle(), glyph));
+    }
+
+    /** Shapes {@code text} using this font's OpenType tables and returns positioned glyph IDs. */
+    public int[] shapeGlyphs(String text) {
+        return NativeBridge.fontShapeGlyphs(requireHandle(), text != null ? text : "");
+    }
+
+    /** Measures the horizontal advance width in points of {@code text} at {@code fontSize}. */
+    public float measureString(String text, float fontSize) {
+        if (text == null || text.isEmpty()) {
+            return 0.0f;
+        }
+        int[] glyphs = shapeGlyphs(text);
+        float sum = 0.0f;
+        for (int gid : glyphs) {
+            sum += advanceGlyph(gid, false);
+        }
+        return sum * fontSize;
     }
 
     @Override

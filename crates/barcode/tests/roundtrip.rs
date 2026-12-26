@@ -1,5 +1,5 @@
-//! End-to-end round-trip, gating, rotation, noise/damage recovery, and multi-barcode page tests
-//! for `rupdf-barcode` (14 active ISO formats + 6 gated formats).
+//! End-to-end round-trip, rotation, noise/damage recovery, and multi-barcode page tests
+//! for `rupdf-barcode` across all 21 active ISO/IEC and SMPTE formats.
 
 use rupdf_barcode::{
     AsciiMode, AztecStyle, BarcodeColor, BarcodeError, BarcodeFormat, ChecksumMode,
@@ -96,10 +96,16 @@ fn assert_roundtrip(format: BarcodeFormat, input: &str, expected: &str, enc: &En
 }
 
 #[test]
-fn roundtrip_14_active_iso_formats_and_gate_6_niche_formats() {
+fn roundtrip_all_21_active_iso_and_smpte_formats() {
+    assert_eq!(BarcodeFormat::ALL.len(), 21);
+    assert_eq!(BarcodeFormat::SUPPORTED.len(), 21);
+    for fmt in BarcodeFormat::ALL {
+        assert!(fmt.is_supported(), "{fmt:?} must be supported");
+    }
+
     let default = EncodeOptions::default();
 
-    // 1-9: All 9 active ISO 1D linear symbologies.
+    // 1-13: All 13 active 1D linear symbologies (ISO/IEC + GS1 DataBar + SMPTE 254M DX Film Edge).
     assert_roundtrip(
         BarcodeFormat::Codabar,
         "A12345-67$B",
@@ -139,8 +145,32 @@ fn roundtrip_14_active_iso_formats_and_gate_6_niche_formats() {
         &default,
     );
     assert_roundtrip(BarcodeFormat::UpcE, "01234565", "01234565", &default);
+    assert_roundtrip(
+        BarcodeFormat::DataBar,
+        "00012345678905",
+        "00012345678905",
+        &default,
+    );
+    assert_roundtrip(
+        BarcodeFormat::DataBarLimited,
+        "15012345678907",
+        "15012345678907",
+        &default,
+    );
+    assert_roundtrip(
+        BarcodeFormat::DataBarExpanded,
+        "(01)09501101530003(10)AB123",
+        "(01)09501101530003(10)AB123",
+        &default,
+    );
+    assert_roundtrip(
+        BarcodeFormat::DxFilmEdge,
+        "115-10/11A",
+        "115-10/11A",
+        &default,
+    );
 
-    // 10-14: All 5 active ISO 2D matrix & stacked symbologies.
+    // 14-21: All 8 active 2D matrix & stacked symbologies.
     assert_roundtrip(
         BarcodeFormat::Aztec,
         "Aztec-RuPDF-2026!",
@@ -160,55 +190,36 @@ fn roundtrip_14_active_iso_formats_and_gate_6_niche_formats() {
         &default,
     );
     assert_roundtrip(
+        BarcodeFormat::MicroPdf417,
+        "MicroPDF417-24728-OK",
+        "MicroPDF417-24728-OK",
+        &default,
+    );
+    assert_roundtrip(
         BarcodeFormat::QrCode,
         "https://rupdf.example/doc?id=42",
         "https://rupdf.example/doc?id=42",
         &default,
     );
     assert_roundtrip(BarcodeFormat::MicroQrCode, "MQR1234", "MQR1234", &default);
+    assert_roundtrip(
+        BarcodeFormat::RmQrCode,
+        "RMQR-23941-TEST",
+        "RMQR-23941-TEST",
+        &default,
+    );
+    assert_roundtrip(
+        BarcodeFormat::MaxiCode,
+        "MAXICODE-MODE4-RUPDF",
+        "MAXICODE-MODE4-RUPDF",
+        &default,
+    );
 
-    // 15-20: The 6 gated formats must return Err(BarcodeError::Unsupported(_)) on encode & decode,
-    // while multi-format decode skips them cleanly.
+    // Multi-format decode (empty formats filter) cleanly auto-detects across all 21 active formats.
     let probe_pm = encode(BarcodeFormat::QrCode, "MULTI-FORMAT-OK", &default)
         .expect("probe qr")
         .to_pixmap(4)
         .expect("probe pixmap");
-    let gated = [
-        (BarcodeFormat::DataBar, "01234567890128"),
-        (BarcodeFormat::DataBarLimited, "15012345678907"),
-        (BarcodeFormat::DataBarExpanded, "01988987654321"),
-        (BarcodeFormat::MaxiCode, "MAXICODE-MODE4-RUPDF"),
-        (BarcodeFormat::MicroPdf417, "MicroPDF417-OK"),
-        (BarcodeFormat::RmQrCode, "RMQR-23941-TEST"),
-    ];
-    for (format, sample) in gated {
-        assert!(!format.is_supported(), "{format:?} must report unsupported");
-        assert!(
-            matches!(
-                encode(format, sample, &default),
-                Err(BarcodeError::Unsupported(_))
-            ),
-            "encode({format:?}) must return BarcodeError::Unsupported"
-        );
-        assert!(
-            matches!(
-                encode_bytes(format, sample.as_bytes(), &default),
-                Err(BarcodeError::Unsupported(_))
-            ),
-            "encode_bytes({format:?}) must return BarcodeError::Unsupported"
-        );
-        let mut dec = DecodeOptions::default();
-        dec.formats = vec![format];
-        assert!(
-            matches!(
-                decode_pixmap(&probe_pm, &dec),
-                Err(BarcodeError::Unsupported(_))
-            ),
-            "decode_pixmap({format:?}) must return BarcodeError::Unsupported"
-        );
-    }
-
-    // Multi-format decode (empty formats filter) skips gated formats and finds active ISO ones.
     let multi = decode_pixmap(&probe_pm, &DecodeOptions::default()).expect("multi-format decode");
     assert_eq!(multi.len(), 1);
     assert_eq!(multi[0].format, BarcodeFormat::QrCode);
@@ -291,23 +302,55 @@ fn special_symbology_modes_and_variants() {
         &dm_rect,
     );
 
-    // Gated special variants must still return BarcodeError::Unsupported.
+    // Stacked GS1 DataBar + Stacked DataBar Expanded + MaxiCode Modes 2/3/5 + DX Film Edge 23-mod
     let mut stacked = EncodeOptions::default();
     stacked.stacked = StackedMode::Stacked;
-    assert!(matches!(
-        encode(BarcodeFormat::DataBar, "00012345678905", &stacked),
-        Err(BarcodeError::Unsupported(_))
-    ));
-    assert!(matches!(
-        encode(BarcodeFormat::DataBarExpanded, "10ABC-987654", &stacked),
-        Err(BarcodeError::Unsupported(_))
-    ));
+    assert_roundtrip(
+        BarcodeFormat::DataBar,
+        "00012345678905",
+        "00012345678905",
+        &stacked,
+    );
+    assert_roundtrip(
+        BarcodeFormat::DataBarExpanded,
+        "(01)09501101530003(17)261231(10)LOT42",
+        "(01)09501101530003(17)261231(10)LOT42",
+        &stacked,
+    );
+
+    let mut maxi2 = EncodeOptions::default();
+    maxi2.maxicode_mode = MaxiCodeMode::Mode2;
+    assert_roundtrip(
+        BarcodeFormat::MaxiCode,
+        "[)>\x1E01\x1D96152382802\x1D840\x1D001\x1D1Z00004951\x1DUPSN",
+        "[)>\x1E01\x1D96152382802\x1D840\x1D001\x1D1Z00004951\x1DUPSN",
+        &maxi2,
+    );
+
+    let mut maxi3 = EncodeOptions::default();
+    maxi3.maxicode_mode = MaxiCodeMode::Mode3;
+    assert_roundtrip(
+        BarcodeFormat::MaxiCode,
+        "AB12CD\x1D826\x1D002\x1DINTL-MODE3",
+        "AB12CD\x1D826\x1D002\x1DINTL-MODE3",
+        &maxi3,
+    );
+
     let mut maxi5 = EncodeOptions::default();
     maxi5.maxicode_mode = MaxiCodeMode::Mode5;
-    assert!(matches!(
-        encode(BarcodeFormat::MaxiCode, "SECURE-MODE5", &maxi5),
-        Err(BarcodeError::Unsupported(_))
-    ));
+    assert_roundtrip(
+        BarcodeFormat::MaxiCode,
+        "SECURE-MODE5",
+        "SECURE-MODE5",
+        &maxi5,
+    );
+
+    assert_roundtrip(
+        BarcodeFormat::DxFilmEdge,
+        "64-3",
+        "64-3",
+        &EncodeOptions::default(),
+    );
 }
 
 #[test]

@@ -33,7 +33,7 @@ const ECI_USER_DEFINED: u16 = 925;
 const ECI_GENERAL_PURPOSE: u16 = 926;
 const LATCH_ECI: u16 = 927;
 const BEGIN_MACRO_CONTROL: u16 = 928;
-const PAD_CODEWORD: u16 = 900;
+pub(crate) const PAD_CODEWORD: u16 = 900;
 
 /// Authentic ISO/IEC 15438 Annex A 17-bit bar/space bitmasks for Clusters 0, 3, and 6
 /// (`ISO_CODEWORD_PATTERNS[cluster_idx][codeword]`, 3 x 929 = 2,787 patterns; bit 16 = leftmost module).
@@ -367,16 +367,16 @@ const fn widths_to_bits(widths: [u8; 8]) -> u32 {
 
 /// Precomputed ISO/IEC 15438 Annex A cluster tables for `O(1)` encoding, `O(log 929)` exact
 /// decoding, and closest-edge-ratio fallback decoding under rasterization jitter.
-struct ClusterTables {
+pub(crate) struct ClusterTables {
     /// `patterns[cluster_idx][codeword]` where `cluster_idx` is `0` (K=0), `1` (K=3), `2` (K=6).
-    patterns: [[[u8; 8]; 929]; 3],
+    pub(crate) patterns: [[[u8; 8]; 929]; 3],
     /// Sorted `(17_bit_mask, codeword)` pairs per cluster for binary search.
-    sorted_bits: [[(u32, u16); 929]; 3],
+    pub(crate) sorted_bits: [[(u32, u16); 929]; 3],
     /// Cumulative bar/space edge fractions `cum[0..7]` in `(0.0, 1.0)` per cluster and codeword.
-    cum_ratios: [[[f32; 7]; 929]; 3],
+    pub(crate) cum_ratios: [[[f32; 7]; 929]; 3],
 }
 
-static CLUSTERS: LazyLock<ClusterTables> = LazyLock::new(build_cluster_tables);
+pub(crate) static CLUSTERS: LazyLock<ClusterTables> = LazyLock::new(build_cluster_tables);
 
 fn build_cluster_tables() -> ClusterTables {
     let mut patterns = [[[1_u8; 8]; 929]; 3];
@@ -406,7 +406,7 @@ fn build_cluster_tables() -> ClusterTables {
 }
 
 /// Looks up `(cluster_idx, codeword)` for an exact normalized 8-element 17-module width vector.
-fn lookup_codeword(widths: [u8; 8]) -> Option<(usize, u16)> {
+pub(crate) fn lookup_codeword(widths: [u8; 8]) -> Option<(usize, u16)> {
     let k = (i32::from(widths[0]) - i32::from(widths[2]) + i32::from(widths[4])
         - i32::from(widths[6])
         + 18)
@@ -427,7 +427,10 @@ fn lookup_codeword(widths: [u8; 8]) -> Option<(usize, u16)> {
 
 /// Decodes an 8-run 17-module `PDF417` codeword from `runs`, trying exact normalized widths first
 /// and falling back to closest cumulative bar-edge ratio matching when pixel rounding jitters.
-fn decode_codeword_runs(runs: &[Run], expected_cluster: Option<usize>) -> Option<(usize, u16)> {
+pub(crate) fn decode_codeword_runs(
+    runs: &[Run],
+    expected_cluster: Option<usize>,
+) -> Option<(usize, u16)> {
     if runs.len() < 8 || !runs[0].dark {
         return None;
     }
@@ -678,15 +681,59 @@ fn encode_numeric_chunk(digits: &[u8], out: &mut Vec<u16>) {
     }
 }
 
+/// Compacts `payload` into `MicroPDF417` base-929 data codewords per ISO/IEC 24728 (no Symbol
+/// Length Descriptor; always emits an explicit initial mode latch `900`/`901`/`924`/`902`).
+pub(crate) fn compact_data_micropdf(payload: &[u8], eci: Option<u32>) -> Vec<u16> {
+    let mut out = Vec::new();
+    if let Some(val) = eci {
+        emit_eci_codewords(val, &mut out);
+    }
+    if payload.is_empty() {
+        out.push(LATCH_TEXT);
+        return out;
+    }
+    if payload.len() >= 8 && payload.iter().all(u8::is_ascii_digit) {
+        out.push(LATCH_NUMERIC);
+        encode_numeric_chunk(payload, &mut out);
+        return out;
+    }
+    let all_text = payload.iter().all(|b| {
+        TEXT_ALPHA.contains(b)
+            || TEXT_LOWER.contains(b)
+            || TEXT_MIXED.contains(b)
+            || TEXT_PUNCT.contains(b)
+    });
+    if all_text {
+        out.push(LATCH_TEXT);
+        encode_text_compaction(payload, &mut out);
+        return out;
+    }
+    encode_byte_compaction(payload, &mut out);
+    out
+}
+
 /// Decompacts `PDF417` data codewords (`codewords[1..sld]`) into raw bytes, decoded text, and ECI.
 fn decompact_data(codewords: &[u16]) -> Option<(Vec<u8>, String, Option<u32>)> {
+    decompact_data_with_default(codewords, false)
+}
+
+/// Decompacts `PDF417` or `MicroPDF417` data codewords; `default_byte_mode` selects ISO/IEC 24728
+/// Clause 5.2.1 initial Byte Compaction (`901`) when no initial latch codeword precedes data.
+pub(crate) fn decompact_data_with_default(
+    codewords: &[u16],
+    default_byte_mode: bool,
+) -> Option<(Vec<u8>, String, Option<u32>)> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
         Text,
         Byte { mod6: bool },
         Numeric,
     }
-    let mut mode = Mode::Text;
+    let mut mode = if default_byte_mode {
+        Mode::Byte { mod6: false }
+    } else {
+        Mode::Text
+    };
     let mut text_latch = TextSubMode::Alpha;
     let mut raw_bytes = Vec::new();
     let mut text_out = String::new();

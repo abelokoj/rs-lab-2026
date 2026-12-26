@@ -6,20 +6,30 @@ use std::collections::BTreeSet;
 use rupdf::{Document, MetadataKey, OpenOptions};
 use rupdf_core::CancelToken;
 use rupdf_pdf::content::page_usage;
-use rupdf_pdf::protect::{InvoiceInfo, read_invoice};
+use rupdf_pdf::protect::{InvoiceInfo, read_collection, read_invoice};
+use rupdf_pdf::syntax::write::{WriteOptions, save};
 use rupdf_pdf::syntax::{Dict, File, Object};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
-use crate::error::CliResult;
+use crate::commands::protect_cmds::{
+    apply_embed_invoice, apply_portfolio_layout, collection_view_name,
+};
+use crate::error::{CliError, CliResult};
 use crate::output_fmt::{RunIo, apply_parsed_resource_dirs};
 use crate::pages::parse_page_ranges;
 
-const INFO_SHORT: &str = "p:FIMPXSZ";
+const INFO_SHORT: &str = "p:o:FIMPXSZ";
 const INFO_LONG: &[LongFlag] = &[
     LongFlag::value("password"),
+    LongFlag::value("output"),
     LongFlag::switch("zugferd"),
     LongFlag::switch("invoice"),
+    LongFlag::value("embed-invoice"),
+    LongFlag::value("invoice-standard"),
+    LongFlag::value("invoice-profile"),
+    LongFlag::value("portfolio"),
+    LongFlag::value("collection"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
 ];
@@ -51,10 +61,41 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         open_opts = open_opts.with_password(pw);
     }
     open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
-    let doc = Document::open_with(input_path, &open_opts)?;
+    let mut doc = Document::open_with(input_path, &open_opts)?;
 
-    let explicit_invoice =
-        parsed.has('Z') || parsed.has_long("zugferd") || parsed.has_long("invoice");
+    let embed_invoice_arg = parsed.long_value("embed-invoice");
+    let portfolio_arg = parsed
+        .long_value("portfolio")
+        .or_else(|| parsed.long_value("collection"));
+    let output_opt = parsed.value('o').or_else(|| parsed.long_value("output"));
+
+    if embed_invoice_arg.is_some() || portfolio_arg.is_some() {
+        let Some(pdf) = doc.as_pdf() else {
+            return Err(CliError::usage(
+                "--embed-invoice and --portfolio require a PDF document",
+            ));
+        };
+        let mut updated = pdf.file().clone();
+        if let Some(xml_path) = embed_invoice_arg {
+            updated = apply_embed_invoice(
+                &updated,
+                xml_path,
+                parsed.long_value("invoice-standard"),
+                parsed.long_value("invoice-profile"),
+            )?;
+        }
+        if let Some(layout) = portfolio_arg {
+            updated = apply_portfolio_layout(&updated, layout)?;
+        }
+        let dest = output_opt.unwrap_or("out.pdf");
+        save(&updated, dest, &WriteOptions::default())?;
+        doc = Document::from_pdf_file(updated, &open_opts);
+    }
+
+    let explicit_invoice = parsed.has('Z')
+        || parsed.has_long("zugferd")
+        || parsed.has_long("invoice")
+        || embed_invoice_arg.is_some();
     let any_section = parsed.has('F')
         || parsed.has('I')
         || parsed.has('M')
@@ -110,9 +151,17 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let mut seen_shadings: BTreeSet<String> = BTreeSet::new();
     let mut seen_xobjects: BTreeSet<String> = BTreeSet::new();
     let mut invoice_info: Option<InvoiceInfo> = None;
+    let mut portfolio_json: Option<Value> = None;
 
     if let Some(pdf) = doc.as_pdf() {
         let file = pdf.file();
+        if let Some(col) = read_collection(file) {
+            portfolio_json = Some(json!({
+                "view": collection_view_name(col.view),
+                "initial_document": col.initial_document,
+                "schema_fields": col.schema.len(),
+            }));
+        }
         if show_invoice {
             match read_invoice(file) {
                 Ok(inv) => invoice_info = inv,
@@ -246,6 +295,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "needs_password": doc.needs_password(),
             "metadata": Value::Object(meta_map),
             "invoice": invoice_json,
+            "portfolio": portfolio_json,
             "media_boxes": media_boxes,
             "fonts": fonts_list,
             "images": images_list,
@@ -364,6 +414,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         } else if explicit_invoice {
             writeln!(io.stdout, "Invoice: none")?;
         }
+    }
+
+    if let Some(ref port) = portfolio_json {
+        writeln!(
+            io.stdout,
+            "Portfolio: view={}",
+            port["view"].as_str().unwrap_or("details")
+        )?;
     }
 
     Ok(())
@@ -602,8 +660,19 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -S             List shadings\n\
            -X             List XObjects\n\
            -Z             Inspect embedded ZUGFeRD / Factur-X / XRechnung / Order-X invoice\n\
+           --embed-invoice <xml>  Embed a Factur-X / ZUGFeRD XML invoice and save to -o <out.pdf>\n\
+           --portfolio <layout>   Set PDF portfolio view (details, tile, hidden, custom, none)\n\
+           -o <out.pdf>   Output PDF path when --embed-invoice or --portfolio is used\n\
            --json         Emit structured JSON report",
         io.program
     )?;
+    if let Some(ref port) = portfolio_json {
+        writeln!(
+            io.stdout,
+            "Portfolio: view={}",
+            port["view"].as_str().unwrap_or("details")
+        )?;
+    }
+
     Ok(())
 }

@@ -96,6 +96,13 @@ export class Point {
     this.y = y;
   }
 
+  public static from(input: PointLike): Point {
+    if (input instanceof Point) {
+      return new Point(input.x, input.y);
+    }
+    return new Point(input[0] ?? 0, input[1] ?? 0);
+  }
+
   public transform(m: Matrix): Point {
     return new Point(this.x * m.a + this.y * m.c + m.e, this.x * m.b + this.y * m.d + m.f);
   }
@@ -105,7 +112,9 @@ export class Point {
   }
 }
 
-/** 2D affine matrix `[a, b, c, d, e, f]` compatible with `mupdf.js` 6-element tuples. */
+export type PointLike = Point | readonly [number, number] | number[];
+
+/** 2D affine matrix `[a, b, c, d, e, f]` compatible with 6-element tuples. */
 export class Matrix {
   public a: number;
   public b: number;
@@ -176,7 +185,11 @@ export class Matrix {
   }
 }
 
-export type MatrixLike = Matrix | readonly [number, number, number, number, number, number] | Float32Array;
+export type MatrixLike =
+  | Matrix
+  | readonly [number, number, number, number, number, number]
+  | Float32Array
+  | number[];
 
 /** Axis-aligned rectangle `[x0, y0, x1, y1]`. */
 export class Rect {
@@ -263,6 +276,22 @@ export class Quad {
     this.lr = new Point(lrX, lrY);
   }
 
+  public static from(input: QuadLike): Quad {
+    if (input instanceof Quad) {
+      return new Quad(
+        input.ul.x,
+        input.ul.y,
+        input.ur.x,
+        input.ur.y,
+        input.ll.x,
+        input.ll.y,
+        input.lr.x,
+        input.lr.y,
+      );
+    }
+    return Quad.fromArray(input);
+  }
+
   public static fromArray(arr: readonly number[]): Quad {
     return new Quad(
       arr[0] ?? 0,
@@ -294,6 +323,20 @@ export class Quad {
   }
 }
 
+export type QuadLike = Quad | readonly number[];
+
+export type PageBoxName =
+  | "MediaBox"
+  | "CropBox"
+  | "BleedBox"
+  | "TrimBox"
+  | "ArtBox"
+  | "media"
+  | "crop"
+  | "bleed"
+  | "trim"
+  | "art";
+
 export interface LinkTarget {
   kind: string;
   uri: string | null;
@@ -305,7 +348,7 @@ export interface LinkTarget {
   area: Rect | null;
 }
 
-export interface Link {
+export interface LinkInfo {
   bounds: Rect;
   uri: string;
   target: LinkTarget;
@@ -319,9 +362,26 @@ export interface Outline {
   down: Outline[];
 }
 
+export interface OutlineInput {
+  title: string;
+  page?: number;
+  uri?: string;
+  open?: boolean;
+  bold?: boolean;
+  italic?: boolean;
+  children?: OutlineInput[];
+}
+
 export interface SearchHit {
   page: number;
   quads: Quad[];
+}
+
+export interface SnappedSelection {
+  start: Point;
+  end: Point;
+  quads: Quad[];
+  text: string;
 }
 
 export interface CompareReport {
@@ -340,6 +400,130 @@ export interface ValidationViolation {
 export interface ValidationReport {
   conformant: boolean;
   violations: ValidationViolation[];
+}
+
+export interface AuditCategory {
+  category: string;
+  objectCount: number;
+  totalBytes: number;
+}
+
+export interface AuditReport {
+  fileBytes: number;
+  totalObjects: number;
+  reachableObjects: number;
+  unusedObjects: number;
+  unusedBytes: number;
+  categories: AuditCategory[];
+}
+
+export interface LayerInfo {
+  index: number;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+}
+
+export interface EmbeddedFileInfo {
+  name: string;
+  filename: string;
+  mimeType: string | null;
+  description: string | null;
+  size: number;
+}
+
+export interface InvoiceInfo {
+  standard: string;
+  profile: string;
+  filename: string;
+  invoiceNumber: string | null;
+  issueDate: string | null;
+  sellerName: string | null;
+  buyerName: string | null;
+  currency: string | null;
+  grandTotal: string | null;
+  duePayable: string | null;
+  checksumMatches: boolean | null;
+  xml: string;
+}
+
+export interface OcrWordInput {
+  text: string;
+  rect: RectLike;
+  confidence?: number;
+}
+
+export interface SignatureReport {
+  fieldName: string;
+  subfilter: string;
+  signerName: string | null;
+  reason: string | null;
+  location: string | null;
+  digestMatches: boolean;
+  signatureValid: boolean;
+  isValid: boolean;
+  hasLaterChanges: boolean;
+}
+
+export interface WidgetSignatureCheck {
+  isSigned: boolean;
+  isValid: boolean;
+  digestMatches: boolean;
+  signatureValid: boolean;
+  certificateTrusted: boolean;
+  hasLaterChanges: boolean;
+  signerName: string | null;
+  reason: string | null;
+  location: string | null;
+}
+
+export interface WidgetOption {
+  value: string;
+  label: string;
+}
+
+export interface TextWidgetCharLayout {
+  ch: string;
+  index: number;
+  rect: Rect;
+}
+
+export interface TextWidgetLineLayout {
+  index: number;
+  text: string;
+  rect: Rect;
+  chars: TextWidgetCharLayout[];
+}
+
+export interface TextWidgetLayout {
+  rect: Rect;
+  lines: TextWidgetLineLayout[];
+}
+
+export interface AnnotationBorder {
+  width: number;
+  style: string;
+  dashPattern: number[];
+  effect: string;
+  intensity: number;
+}
+
+export interface DefaultAppearanceInfo {
+  font: string;
+  size: number;
+  color: number[];
+}
+
+export interface AnnotationFilespecInfo {
+  filename: string;
+  mimeType: string | null;
+  description: string | null;
+}
+
+export interface AnnotationReviewInfo {
+  author: string;
+  state: string;
+  modified: string | null;
 }
 
 export interface AnnotationInfo {
@@ -447,6 +631,11 @@ export interface WasmBindingsModule {
   default?: (input?: unknown) => Promise<{ memory: WebAssembly.Memory }>;
   memory?: WebAssembly.Memory;
   version(): string;
+  Cookie: new () => RawCookie;
+  Archive: {
+    new (): RawArchive;
+    fromBytes(bytes: Uint8Array): RawArchive;
+  };
   ColorParams: new (ri: number, bp: boolean, op: number) => RawWasmHandle & {
     renderingIntent(): number;
     blackPoint(): boolean;
@@ -521,6 +710,19 @@ export interface WasmBindingsModule {
   OcrEngine: new () => RawOcrEngine;
 }
 
+export interface RawCookie extends RawWasmHandle {
+  abort(): void;
+  isAborted(): boolean;
+}
+
+export interface RawArchive extends RawWasmHandle {
+  countEntries(): number;
+  listEntriesJson(): string;
+  hasEntry(name: string): boolean;
+  readEntry(name: string): Uint8Array;
+  addEntry(name: string, data: Uint8Array): void;
+}
+
 export interface RawColorSpace extends RawWasmHandle {
   getNumberOfComponents(): number;
   getName(): string;
@@ -528,6 +730,7 @@ export interface RawColorSpace extends RawWasmHandle {
 
 export interface RawPixmap extends RawWasmHandle {
   clear(value: number): void;
+  clearWithValue(value: number): void;
   getX(): number;
   getY(): number;
   getWidth(): number;
@@ -536,6 +739,14 @@ export interface RawPixmap extends RawWasmHandle {
   getAlpha(): boolean;
   getStride(): number;
   getBounds(): Int32Array;
+  getColorSpace(): RawColorSpace;
+  getXResolution(): number;
+  getYResolution(): number;
+  getResolution(): Float32Array;
+  setResolution(xres: number, yres: number): void;
+  getSample(x: number, y: number, channel: number): number;
+  setSample(x: number, y: number, channel: number, value: number): void;
+  getPixel(x: number, y: number): Uint8Array;
   getPixels(): Uint8Array;
   asRgbaBytes(): Uint8Array;
   prepareRgbaView(): number;
@@ -544,9 +755,17 @@ export interface RawPixmap extends RawWasmHandle {
   invert(): void;
   invertLuminance(): void;
   tint(blackRgb: number, whiteRgb: number): void;
-  setResolution(xres: number, yres: number): void;
+  deskew(): RawPixmap;
+  autowarp(): RawPixmap | undefined;
+  scale(dstWidth: number, dstHeight: number): RawPixmap;
+  subsample(shift: number): RawPixmap;
+  crop(x0: number, y0: number, x1: number, y1: number): RawPixmap;
+  toOpaque(): RawPixmap;
+  convertToColorSpace(cs: RawColorSpace, alpha: boolean): RawPixmap;
   asPNG(): Uint8Array;
   asJPEG(quality: number): Uint8Array;
+  asPAM(): Uint8Array;
+  asPNM(): Uint8Array;
 }
 
 export interface RawFont extends RawWasmHandle {
@@ -559,12 +778,16 @@ export interface RawFont extends RawWasmHandle {
   getBBox(): Float32Array;
   encodeCharacter(unicode: number): number;
   advanceGlyph(glyphId: number, vertical: boolean): number;
+  measureText(text: string, fontSize: number): number;
 }
 
 export interface RawImage extends RawWasmHandle {
   getWidth(): number;
   getHeight(): number;
   getBitsPerComponent(): number;
+  getNumberOfComponents(): number;
+  getColorSpace(): RawColorSpace;
+  getMask(): boolean;
   toPixmap(): RawPixmap;
 }
 
@@ -587,6 +810,13 @@ export interface RawPath extends RawWasmHandle {
 
 export interface RawStrokeState extends RawWasmHandle {
   getLineWidth(): number;
+  getStartCap(): number;
+  getDashCap(): number;
+  getEndCap(): number;
+  getLineJoin(): number;
+  getMiterLimit(): number;
+  getDashPhase(): number;
+  getDashes(): Float32Array;
 }
 
 export interface RawText extends RawWasmHandle {
@@ -598,12 +828,28 @@ export interface RawText extends RawWasmHandle {
 export interface RawDevice extends RawWasmHandle {
   fillPath(path: RawPath, evenOdd: boolean, ctm: Float32Array, cs: RawColorSpace, color: Float32Array, alpha: number): void;
   strokePath(path: RawPath, stroke: RawStrokeState, ctm: Float32Array, cs: RawColorSpace, color: Float32Array, alpha: number): void;
+  clipPath(path: RawPath, evenOdd: boolean, ctm: Float32Array): void;
+  clipStrokePath(path: RawPath, stroke: RawStrokeState, ctm: Float32Array): void;
   fillText(text: RawText, ctm: Float32Array, cs: RawColorSpace, color: Float32Array, alpha: number): void;
+  strokeText(text: RawText, stroke: RawStrokeState, ctm: Float32Array, cs: RawColorSpace, color: Float32Array, alpha: number): void;
+  clipText(text: RawText, ctm: Float32Array): void;
+  clipStrokeText(text: RawText, stroke: RawStrokeState, ctm: Float32Array): void;
+  ignoreText(text: RawText, ctm: Float32Array): void;
   fillImage(image: RawImage, ctm: Float32Array, alpha: number, params: RawWasmHandle): void;
+  fillImageMask(image: RawImage, ctm: Float32Array, cs: RawColorSpace, color: Float32Array, alpha: number): void;
+  clipImageMask(image: RawImage, ctm: Float32Array): void;
   fillShade(shade: RawShade, ctm: Float32Array, alpha: number, params: RawWasmHandle): void;
   popClip(): void;
+  beginMask(area: Float32Array, luminosity: boolean, cs: RawColorSpace | undefined, background: Float32Array): void;
+  endMask(): void;
   beginGroup(area: Float32Array, isolated: boolean, knockout: boolean, blendMode: number, alpha: number): void;
   endGroup(): void;
+  beginTile(view: Float32Array, bbox: Float32Array, xstep: number, ystep: number, ctm: Float32Array, id: number): void;
+  endTile(): void;
+  beginLayer(name: string): void;
+  endLayer(): void;
+  beginStructure(standard: string, raw: string, index: number): void;
+  endStructure(): void;
   close(): void;
 }
 
@@ -627,6 +873,10 @@ export interface RawBuffer extends RawWasmHandle {
   isEmpty(): boolean;
   writeBytes(bytes: Uint8Array): void;
   writeLine(line: string): void;
+  writeByte(byte: number): void;
+  readByte(index: number): number;
+  truncate(len: number): void;
+  clear(): void;
   asUint8Array(): Uint8Array;
   asString(): string;
   ptr(): number;
@@ -645,6 +895,7 @@ export interface RawStructuredText extends RawWasmHandle {
   highlightJson(ax: number, ay: number, bx: number, by: number): string;
   copy(ax: number, ay: number, bx: number, by: number, mode: number): string;
   copyArea(x0: number, y0: number, x1: number, y1: number): string;
+  snapSelectionJson(ax: number, ay: number, bx: number, by: number, mode: number): string;
   asText(): string;
   asHTML(): string;
   asXHTML(): string;
@@ -665,35 +916,62 @@ export interface RawOutlineIterator extends RawWasmHandle {
   delete(): void;
 }
 
+export interface RawLink extends RawWasmHandle {
+  getBounds(): Float32Array;
+  getURI(): string;
+  isExternal(): boolean;
+  resolveJson(): string;
+  resolvePage(): number;
+  setBounds(rect: Float32Array): void;
+  setURI(uri: string): void;
+  toObject(): RawPDFObject;
+}
+
 export interface RawPage extends RawWasmHandle {
   getBounds(): Float32Array;
   getIndex(): number;
+  getTransform(): Float32Array;
   toPixmap(matrix: Float32Array, cs: RawColorSpace, alpha: boolean, showExtras: boolean): RawPixmap;
   toDisplayList(showExtras: boolean): RawDisplayList;
   toStructuredText(options?: string): RawStructuredText;
   run(device: RawDevice, matrix: Float32Array, showExtras: boolean): void;
+  runPageContents(device: RawDevice, matrix: Float32Array): void;
+  runPageAnnots(device: RawDevice, matrix: Float32Array): void;
+  runPageWidgets(device: RawDevice, matrix: Float32Array): void;
   getLinksJson(): string;
+  createLink(bounds: Float32Array, uri: string): RawLink;
+  deleteLink(link: RawLink): void;
   searchJson(needle: string): string;
+  snapSelectionJson(ax: number, ay: number, bx: number, by: number, mode: number): string;
   asPDF(): RawPDFPage;
 }
 
 export interface RawDocument extends RawWasmHandle {
   needsPassword(): boolean;
   authenticatePassword(password: string): boolean;
+  isEncrypted(): boolean;
+  isUnencryptedPDF(): boolean;
+  getFormat(): string;
   countPages(): number;
   loadPage(index: number): RawPage;
   isReflowable(): boolean;
   layout(width: number, height: number, em: number): void;
   getMetaData(key: string): string | undefined;
+  setMetaData(key: string, value?: string): void;
   isPDF(): boolean;
   asPDF(): RawPDFDocument;
   hasPermission(permission: string): boolean;
   loadOutlineJson(): string;
   outlineIterator(): RawOutlineIterator;
   getPageLabel(pageIndex: number): string | undefined;
+  resolveLink(uri: string): number;
+  makeBookmark(pageIndex: number): number;
+  findBookmark(bookmark: number): number;
   searchAllJson(needle: string, ignoreCase: boolean, wholeWords: boolean): string;
   takeWarningsJson(): string;
   compareJson(other: RawDocument, dpi: number): string;
+  convertToBuffer(format: string, options?: string): Uint8Array;
+  bake(): void;
 }
 
 export interface RawProgressiveDocument extends RawWasmHandle {
@@ -712,81 +990,237 @@ export interface RawDocumentWriter extends RawWasmHandle {
 
 export interface RawPDFObject extends RawWasmHandle {
   getKind(): number;
+  isIndirect(): boolean;
+  asIndirect(): number;
+  asGeneration(): number;
+  asBoolean(): boolean;
+  asInteger(): number;
   asNumber(): number;
   asString(): string;
+  asByteString(): Uint8Array;
+  resolve(): RawPDFObject;
   size(): number;
+  hasKey(key: string): boolean;
+  getKeysJson(): string;
   get(key: string): RawPDFObject;
   getIndex(index: number): RawPDFObject;
   put(key: string, value: RawPDFObject): void;
+  putIndex(index: number, value: RawPDFObject): void;
   push(value: RawPDFObject): void;
+  insertIndex(index: number, value: RawPDFObject): void;
+  deleteKey(key: string): void;
+  deleteIndex(index: number): void;
   readStream(raw: boolean): Uint8Array;
+  writeStream(data: Uint8Array, raw: boolean): void;
+  print(tight: boolean): string;
 }
 
 export interface RawPDFGraftMap extends RawWasmHandle {
   graftPage(dst: RawPDFDocument, dstAt: number, srcPage: number): void;
+  graftObject(dst: RawPDFDocument, obj: RawPDFObject): RawPDFObject;
 }
 
 export interface RawPDFAnnotation extends RawWasmHandle {
   infoJson(): string;
+  detailJson(): string;
+  getObject(): RawPDFObject;
   isWidget(): boolean;
   asWidget(): RawPDFWidget;
   setContents(contents: string): void;
+  setRichContents(xhtml: string): void;
   setRect(rect: Float32Array): void;
   setFlags(flags: number): void;
   setOpacity(opacity: number): void;
+  setBlendMode(mode?: string): void;
   setColor(color: Float32Array): void;
+  clearColor(): void;
+  setInteriorColor(color: Float32Array): void;
+  clearInteriorColor(): void;
   setBorderWidth(width: number): void;
+  setBorderFull(width: number, style: string, dashes: Float32Array, cloudyIntensity: number): void;
+  setAuthor(author: string): void;
+  setSubject(subject: string): void;
+  setName(name: string): void;
+  setIntent(intent?: string): void;
+  setLanguage(lang: string): void;
+  setModificationDate(dateStr: string): void;
+  setCreationDate(dateStr: string): void;
+  setLine(x0: number, y0: number, x1: number, y1: number): void;
+  setLineEndings(start: string, end: string): void;
+  setLineDetails(
+    leader: number,
+    leaderExtension: number,
+    leaderOffset: number,
+    captionPos: string | undefined,
+    captionDx: number,
+    captionDy: number,
+  ): void;
+  setCallout(flatPoints: Float32Array): void;
+  setVertices(flatPoints: Float32Array): void;
+  setQuadPoints(flatQuads: Float32Array): void;
+  setInkListJson(strokesJson: string): void;
+  setIcon(icon: string): void;
+  setOpen(isOpen: boolean): void;
+  setPopup(rect: Float32Array, isOpen: boolean): RawPDFAnnotation;
+  getPopup(): RawPDFAnnotation | undefined;
+  setQuadding(quadding: number): void;
+  setDefaultAppearance(font: string, size: number, color: Float32Array): void;
+  setDefaultStyle(css: string): void;
+  setLinkURI(uri: string): void;
+  setLinkPage(page: number, x: number, y: number, zoom: number): void;
+  getLink(): RawLink | undefined;
+  setFilespec(filename: string, data: Uint8Array, mimeType?: string, description?: string): void;
+  extractFilespec(): Uint8Array;
+  setOverlay(text: string | undefined, repeat: boolean): void;
+  setStampImage(imageBytes: Uint8Array): void;
+  setRotation(degrees: number): void;
+  setAppearanceState(stateName?: string): void;
+  getAppearance(kind: string, stateName?: string): RawPDFObject;
+  setAppearance(formXObject: RawPDFObject): void;
+  clearAppearance(): void;
+  transform(matrix: Float32Array): void;
+  getEventScript(eventKey: string): string | undefined;
+  setEventScript(eventKey: string, script?: string): void;
+  applyRedaction(blackBoxes: boolean): void;
+  update(): boolean;
+  toDisplayList(): RawDisplayList;
+  toPixmap(matrix: Float32Array, cs: RawColorSpace, alpha: boolean): RawPixmap;
+  run(device: RawDevice, matrix: Float32Array): void;
+  addReply(contents: string, author?: string): RawPDFAnnotation;
+  getReplyIndicesJson(): string;
+  addReview(author: string, stateName: string): void;
+  getReviewsJson(model: string): string;
 }
 
 export interface RawPDFWidget extends RawWasmHandle {
   infoJson(): string;
+  widgetDetailJson(): string;
+  asAnnotation(): RawPDFAnnotation;
+  getObject(): RawPDFObject;
   setValue(value: string): void;
+  setTextValue(value: string): void;
+  setChoiceValueJson(valuesJson: string): void;
   toggle(): boolean;
+  setFieldFlags(flags: number): void;
+  setReadOnly(readOnly: boolean): void;
+  setLabel(label: string): void;
+  setMaxLen(maxLen: number): void;
+  setOptionsJson(optionsJson: string): void;
+  signPkcs12(pkcs12: Uint8Array, password: string, reason?: string, location?: string): void;
+  clearSignature(): void;
+  verifyJson(): string;
+  layoutTextWidgetJson(): string;
+  update(): boolean;
 }
 
 export interface RawPDFPage extends RawWasmHandle {
   asPage(): RawPage;
   getBounds(): Float32Array;
+  getPageBox(boxName: string): Float32Array;
+  setPageBox(boxName: string, rect: Float32Array): void;
+  getRotation(): number;
+  setRotation(degrees: number): void;
+  getTransform(): Float32Array;
+  getObject(): RawPDFObject;
   toPixmap(matrix: Float32Array, cs: RawColorSpace, alpha: boolean, showExtras: boolean): RawPixmap;
+  toDisplayList(showExtras: boolean): RawDisplayList;
   toStructuredText(options?: string): RawStructuredText;
+  run(device: RawDevice, matrix: Float32Array, showExtras: boolean): void;
   countAnnotations(): number;
   getAnnotation(index: number): RawPDFAnnotation;
   createAnnotation(subtype: string, rect: Float32Array): RawPDFAnnotation;
   deleteAnnotation(annot: RawPDFAnnotation): void;
+  createWidget(name: string, fieldType: string, rect: Float32Array): RawPDFWidget;
+  countLinks(): number;
+  getLink(index: number): RawLink;
+  createLink(bounds: Float32Array, uri: string): RawLink;
+  deleteLink(link: RawLink): void;
+  applyRedactions(blackBoxes: boolean): void;
+  redactRects(flatRects: Float32Array, overlayText?: string): void;
+  addOcrLayerJson(wordsJson: string): void;
+  update(): boolean;
 }
 
 export interface RawPDFDocument extends RawWasmHandle {
   asDocument(): RawDocument;
+  isPDF(): boolean;
   countPages(): number;
   loadPage(index: number): RawPDFPage;
+  findPage(objNum: number): number;
   countObjects(): number;
+  createObject(): RawPDFObject;
+  deleteObject(objNum: number): void;
+  getObject(objNum: number, generation: number): RawPDFObject;
   getTrailer(): RawPDFObject;
   getRoot(): RawPDFObject;
+  getInfo(): RawPDFObject;
+  getVersion(): string;
+  setVersion(version: string): void;
   insertPage(at: number, width: number, height: number, rotate: number): RawPDFObject;
+  addPage(mediabox: Float32Array, rotate: number, resources?: RawPDFObject, contents?: Uint8Array): RawPDFObject;
   deletePage(at: number): void;
+  movePage(fromIndex: number, toIndex: number): void;
   rearrangePages(order: Uint32Array): void;
   saveToBuffer(options?: string): Uint8Array;
+  save(options?: string): Uint8Array;
   newNull(): RawPDFObject;
   newBoolean(v: boolean): RawPDFObject;
   newInteger(v: number): RawPDFObject;
   newReal(v: number): RawPDFObject;
   newString(v: string): RawPDFObject;
+  newByteString(bytes: Uint8Array): RawPDFObject;
   newName(v: string): RawPDFObject;
   newArray(): RawPDFObject;
   newDictionary(): RawPDFObject;
+  newIndirect(objNum: number, generation: number): RawPDFObject;
   addObject(obj: RawPDFObject): RawPDFObject;
   addStream(data: Uint8Array, dict: RawPDFObject): RawPDFObject;
+  addRawStream(rawData: Uint8Array, dict: RawPDFObject): RawPDFObject;
+  addImage(image: RawImage): RawPDFObject;
+  addSimpleFont(font: RawFont, encoding?: string): RawPDFObject;
+  addFont(font: RawFont): RawPDFObject;
+  addCJKFont(font: RawFont, ordering: string, wmode: number): RawPDFObject;
   newGraftMap(): RawPDFGraftMap;
+  graftObject(obj: RawPDFObject): RawPDFObject;
+  graftPage(dstAt: number, src: RawPDFDocument, srcPage: number): void;
+  mergePages(src: RawPDFDocument, pages: Uint32Array, dstAt: number): void;
+  hasPermission(permission: string): boolean;
+  needsPassword(): boolean;
+  authenticatePassword(password: string): boolean;
+  isEncrypted(): boolean;
+  wasRepaired(): boolean;
+  canBeSavedIncrementally(): boolean;
+  enableJournal(): void;
+  beginOperation(name: string): void;
+  endOperation(): void;
   canUndo(): boolean;
   canRedo(): boolean;
+  undoName(): string | undefined;
+  redoName(): string | undefined;
   undo(): boolean;
   redo(): boolean;
   hasUnsavedChanges(): boolean;
+  hasAcroForm(): boolean;
+  hasXFA(): boolean;
+  createWidget(pageIndex: number, name: string, fieldType: string, rect: Float32Array): RawPDFWidget;
+  findWidget(name: string): RawPDFWidget | undefined;
+  calculate(): void;
   bake(bakeAnnots: boolean, bakeWidgets: boolean): void;
+  bakeWithCookie(bakeAnnots: boolean, bakeWidgets: boolean, cookie: RawCookie): void;
   applyRedactions(blackBoxes: boolean): void;
+  redactRects(pageIndex: number, flatRects: Float32Array, overlayText?: string): void;
   processContents(mode: number): void;
+  rewriteImages(targetDpi: number, jpegQuality: number): void;
+  subsetFonts(): void;
+  deduplicate(): void;
+  recolorAll(target: string): void;
+  trim(boxName?: string): void;
+  poster(cols: number, rows: number): void;
+  auditJson(topN: number): string;
   exportXfdf(): string;
   importXfdf(xml: string): void;
+  exportFdf(): Uint8Array;
+  importFdf(data: Uint8Array): void;
   attachFile(
     filename: string,
     description: string | undefined,
@@ -794,6 +1228,28 @@ export interface RawPDFDocument extends RawWasmHandle {
     relationship: string | undefined,
     data: Uint8Array,
   ): void;
+  countEmbeddedFiles(): number;
+  getEmbeddedFilesJson(): string;
+  extractEmbeddedFile(name: string): Uint8Array;
+  deleteEmbeddedFile(name: string): boolean;
+  setCollection(viewMode?: string, initialDoc?: string): void;
+  extractInvoiceJson(): string | undefined;
+  embedInvoice(xml: Uint8Array, standard?: string, profile?: string): void;
+  addOcrLayerJson(pageIndex: number, wordsJson: string): void;
+  setOutlineJson(outlineJson: string): void;
+  countLayers(): number;
+  getLayersJson(): string;
+  isLayerVisible(index: number): boolean;
+  setLayerVisible(index: number, visible: boolean): void;
+  signPkcs12(
+    pkcs12: Uint8Array,
+    password: string,
+    fieldName?: string,
+    reason?: string,
+    location?: string,
+  ): void;
+  verifySignaturesJson(): string;
+  clearSignatures(fieldName?: string): void;
   validateJson(pdfa?: string, pdfua?: string): string;
 }
 
@@ -802,6 +1258,7 @@ export interface RawStory extends RawWasmHandle {
   placeFitted(where: Float32Array, fitMode: number, least: number, most: number): Float32Array;
   draw(device: RawDevice, matrix: Float32Array): void;
   advance(): boolean;
+  isFinished(): boolean;
   reset(): void;
   appendBodyElement(tag: string, text?: string, styleProp?: string, styleVal?: string): void;
 }

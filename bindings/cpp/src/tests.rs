@@ -483,3 +483,455 @@ fn standard14_helvetica_renders_visible_glyphs_and_layout() {
         rupdf_context_free(ctx);
     }
 }
+
+const LAYER_PDF: &[u8] = b"%PDF-1.7\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R 7 0 R] /D << /BaseState /ON /ON [6 0 R] /OFF [7 0 R] >> >> >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n\
+4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+5 0 obj << /Length 42 >> stream\n\
+BT /F1 14 Tf 10 50 Td (Secret Secret) Tj ET\n\
+endstream endobj\n\
+6 0 obj << /Type /OCG /Name (LayerAlpha) >> endobj\n\
+7 0 obj << /Type /OCG /Name (LayerBeta) >> endobj\n\
+startxref\n0\n%%EOF\n";
+
+const PHOTO_SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"160\">\
+<rect width=\"240\" height=\"160\" fill=\"#101010\"/>\
+<rect x=\"30\" y=\"20\" width=\"180\" height=\"120\" fill=\"#ffffff\"/>\
+<rect x=\"50\" y=\"50\" width=\"120\" height=\"10\" fill=\"#111111\"/>\
+</svg>";
+
+const SAMPLE_INVOICE_XML: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<rsm:CrossIndustryInvoice xmlns:rsm=\"urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100\" \
+xmlns:ram=\"urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100\">\
+<rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter>\
+<ram:ID>urn:cen.eu:en16931:2017</ram:ID>\
+</ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>\
+<rsm:ExchangedDocument><ram:ID>INV-2026-001</ram:ID></rsm:ExchangedDocument>\
+<rsm:SupplyChainTradeTransaction>\
+<ram:ApplicableHeaderTradeAgreement>\
+<ram:SellerTradeParty><ram:Name>RuPDF Labs</ram:Name></ram:SellerTradeParty>\
+<ram:BuyerTradeParty><ram:Name>Acme Corp</ram:Name></ram:BuyerTradeParty>\
+</ram:ApplicableHeaderTradeAgreement>\
+<ram:ApplicableHeaderTradeSettlement>\
+<ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>\
+<ram:SpecifiedTradeSettlementHeaderMonetarySummation>\
+<ram:GrandTotalAmount>199.00</ram:GrandTotalAmount>\
+<ram:DuePayableAmount>199.00</ram:DuePayableAmount>\
+</ram:SpecifiedTradeSettlementHeaderMonetarySummation>\
+</ram:ApplicableHeaderTradeSettlement>\
+</rsm:SupplyChainTradeTransaction>\
+</rsm:CrossIndustryInvoice>";
+
+#[test]
+fn pdf_read_write_annotations_fdf_xfdf_bake_redact_layers_attachments_and_photo() {
+    let mut err: *mut RupdfError = ptr::null_mut();
+    // SAFETY: valid handles, arrays, and C strings throughout this test.
+    unsafe {
+        // 1. Annotation read-write mutations, FDF/XFDF round-trip, and bake with InteractiveAppearances.
+        let pdf = rupdf_pdf_new();
+        assert!(!pdf.is_null());
+        assert_eq!(
+            rupdf_pdf_insert_blank_page(pdf, 0, 300.0, 200.0, &mut err),
+            RupdfErrorCode::Ok
+        );
+
+        let kind_sq = CString::new("Square").expect("cstr");
+        let note = CString::new("Box note").expect("cstr");
+        let author = CString::new("Reviewer").expect("cstr");
+        let annot = rupdf_pdf_annot_create(
+            pdf,
+            0,
+            kind_sq.as_ptr(),
+            RupdfRect {
+                x0: 10.0,
+                y0: 10.0,
+                x1: 90.0,
+                y1: 60.0,
+            },
+            note.as_ptr(),
+            author.as_ptr(),
+            &mut err,
+        );
+        assert!(!annot.is_null());
+
+        let new_author = CString::new("Lead Reviewer").expect("cstr");
+        assert_eq!(
+            rupdf_pdf_annot_set_author(pdf, annot, new_author.as_ptr(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(
+            take_c_string(rupdf_annot_author(annot, &mut err)),
+            "Lead Reviewer"
+        );
+
+        let rgb = [1.0_f32, 0.25, 0.0];
+        assert_eq!(
+            rupdf_pdf_annot_set_color(pdf, annot, rgb.as_ptr(), rgb.len(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        let fill = [0.9_f32, 0.95, 1.0];
+        assert_eq!(
+            rupdf_pdf_annot_set_interior_color(pdf, annot, fill.as_ptr(), fill.len(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        let mut got_color = [0.0_f32; 4];
+        assert_eq!(rupdf_annot_color(annot, got_color.as_mut_ptr()), 3);
+        assert!((got_color[0] - 1.0).abs() < 1e-4);
+
+        assert_eq!(
+            rupdf_pdf_annot_set_opacity(pdf, annot, 0.75, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert!((rupdf_annot_opacity(annot) - 0.75).abs() < 1e-3);
+
+        assert_eq!(
+            rupdf_pdf_annot_set_border_width(pdf, annot, 2.5, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert!((rupdf_annot_border_width(annot) - 2.5).abs() < 1e-3);
+
+        assert_eq!(
+            rupdf_pdf_annot_set_flags(pdf, annot, 4, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(rupdf_annot_flags(annot), 4);
+
+        assert_eq!(
+            rupdf_pdf_annot_set_rect(
+                pdf,
+                annot,
+                RupdfRect {
+                    x0: 15.0,
+                    y0: 15.0,
+                    x1: 115.0,
+                    y1: 75.0,
+                },
+                &mut err,
+            ),
+            RupdfErrorCode::Ok
+        );
+        assert!((rupdf_annot_rect(annot).x0 - 15.0).abs() < 1e-3);
+        assert_eq!(
+            rupdf_pdf_annot_update(pdf, annot, &mut err),
+            RupdfErrorCode::Ok
+        );
+
+        let kind_poly = CString::new("Polygon").expect("cstr");
+        let poly = rupdf_pdf_annot_create(
+            pdf,
+            0,
+            kind_poly.as_ptr(),
+            RupdfRect {
+                x0: 10.0,
+                y0: 80.0,
+                x1: 80.0,
+                y1: 140.0,
+            },
+            ptr::null(),
+            ptr::null(),
+            &mut err,
+        );
+        let verts = [
+            RupdfPoint { x: 10.0, y: 80.0 },
+            RupdfPoint { x: 80.0, y: 80.0 },
+            RupdfPoint { x: 45.0, y: 140.0 },
+        ];
+        assert_eq!(
+            rupdf_pdf_annot_set_vertices(pdf, poly, verts.as_ptr(), verts.len(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(rupdf_annot_vertex_count(poly), 3);
+        rupdf_annot_free(poly);
+        rupdf_annot_free(annot);
+
+        // Create a form field and test XFDF & FDF round-trips.
+        let fname = CString::new("order.code").expect("cstr");
+        let fkind = CString::new("text").expect("cstr");
+        let widget = rupdf_pdf_widget_create(
+            pdf,
+            0,
+            fname.as_ptr(),
+            fkind.as_ptr(),
+            RupdfRect {
+                x0: 20.0,
+                y0: 150.0,
+                x1: 220.0,
+                y1: 176.0,
+            },
+            &mut err,
+        );
+        let v1 = CString::new("ORD-100").expect("cstr");
+        let v2 = CString::new("ORD-999").expect("cstr");
+        assert_eq!(
+            rupdf_pdf_widget_set_value(pdf, widget, v1.as_ptr(), &mut err),
+            RupdfErrorCode::Ok
+        );
+
+        let xfdf = rupdf_pdf_export_xfdf(pdf, &mut err);
+        assert!(!xfdf.is_null());
+        let mut fdf_ptr: *mut u8 = ptr::null_mut();
+        let mut fdf_len = 0_usize;
+        assert_eq!(
+            rupdf_pdf_export_fdf(pdf, &mut fdf_ptr, &mut fdf_len, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert!(fdf_len > 16);
+
+        assert_eq!(
+            rupdf_pdf_widget_set_value(pdf, widget, v2.as_ptr(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(
+            rupdf_pdf_import_xfdf(pdf, xfdf, &mut err),
+            RupdfErrorCode::Ok
+        );
+        rupdf_string_free(xfdf);
+        let w_after_xfdf = rupdf_pdf_widget_find(pdf, fname.as_ptr(), &mut err);
+        assert_eq!(
+            take_c_string(rupdf_widget_value(w_after_xfdf, &mut err)),
+            "ORD-100"
+        );
+        rupdf_widget_free(w_after_xfdf);
+
+        assert_eq!(
+            rupdf_pdf_widget_set_value(pdf, widget, v2.as_ptr(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(
+            rupdf_pdf_import_fdf(pdf, fdf_ptr, fdf_len, &mut err),
+            RupdfErrorCode::Ok
+        );
+        rupdf_bytes_free(fdf_ptr, fdf_len);
+        let w_after_fdf = rupdf_pdf_widget_find(pdf, fname.as_ptr(), &mut err);
+        assert_eq!(
+            take_c_string(rupdf_widget_value(w_after_fdf, &mut err)),
+            "ORD-100"
+        );
+        rupdf_widget_free(w_after_fdf);
+        rupdf_widget_free(widget);
+
+        // Bake annotations and forms permanently into page streams.
+        assert_eq!(
+            rupdf_pdf_bake(pdf, true, true, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(rupdf_pdf_annot_count(pdf, 0, &mut err), 0);
+        assert_eq!(rupdf_pdf_widget_count(pdf), 0);
+
+        // Embedded files, portfolio collection, Factur-X invoice, outline, OCR layer, and poster.
+        let att_name = CString::new("readme.txt").expect("cstr");
+        let att_mime = CString::new("text/plain").expect("cstr");
+        let att_bytes = b"attached payload";
+        assert_eq!(
+            rupdf_pdf_embedded_file_add(
+                pdf,
+                att_name.as_ptr(),
+                att_bytes.as_ptr(),
+                att_bytes.len(),
+                att_mime.as_ptr(),
+                ptr::null(),
+                &mut err,
+            ),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(rupdf_pdf_embedded_file_count(pdf), 1);
+        assert_eq!(
+            take_c_string(rupdf_pdf_embedded_file_name(pdf, 0, &mut err)),
+            "readme.txt"
+        );
+        let mut ext_ptr: *mut u8 = ptr::null_mut();
+        let mut ext_len = 0_usize;
+        assert_eq!(
+            rupdf_pdf_embedded_file_extract(
+                pdf,
+                att_name.as_ptr(),
+                &mut ext_ptr,
+                &mut ext_len,
+                &mut err,
+            ),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(std::slice::from_raw_parts(ext_ptr, ext_len), att_bytes);
+        rupdf_bytes_free(ext_ptr, ext_len);
+
+        let tile_view = CString::new("tile").expect("cstr");
+        assert_eq!(
+            rupdf_pdf_set_collection(pdf, tile_view.as_ptr(), att_name.as_ptr(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(
+            rupdf_pdf_embedded_file_delete(pdf, att_name.as_ptr(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(rupdf_pdf_embedded_file_count(pdf), 0);
+
+        assert!(rupdf_pdf_extract_invoice(pdf, &mut err).is_null());
+        assert_eq!(
+            rupdf_pdf_embed_invoice(
+                pdf,
+                SAMPLE_INVOICE_XML.as_ptr(),
+                SAMPLE_INVOICE_XML.len(),
+                ptr::null(),
+                ptr::null(),
+                &mut err,
+            ),
+            RupdfErrorCode::Ok
+        );
+        let inv_json = take_c_string(rupdf_pdf_extract_invoice(pdf, &mut err));
+        assert!(inv_json.contains("INV-2026-001"), "invoice: {inv_json}");
+
+        let outline_json =
+            CString::new("[{\"title\":\"Intro\",\"page\":0,\"open\":true}]").expect("cstr");
+        assert_eq!(
+            rupdf_pdf_set_outline_json(pdf, outline_json.as_ptr(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        let ocr_json =
+            CString::new("[{\"text\":\"SEARCHABLEOCR\",\"rect\":[10,20,140,40]}]").expect("cstr");
+        assert_eq!(
+            rupdf_pdf_add_ocr_layer_json(pdf, 0, ocr_json.as_ptr(), &mut err),
+            RupdfErrorCode::Ok
+        );
+
+        let snap_doc = rupdf_pdf_to_document(pdf, &mut err);
+        let outline = rupdf_document_outline(snap_doc, &mut err);
+        assert_eq!(rupdf_outline_count(outline), 1);
+        assert_eq!(
+            take_c_string(rupdf_outline_title(outline, 0, &mut err)),
+            "Intro"
+        );
+        rupdf_outline_free(outline);
+        let ocr_hits = rupdf_document_search(
+            snap_doc,
+            CString::new("SEARCHABLEOCR").expect("cstr").as_ptr(),
+            ptr::null(),
+            &mut err,
+        );
+        assert!(rupdf_search_hit_count(ocr_hits) >= 1);
+        rupdf_search_hit_free(ocr_hits);
+        rupdf_document_free(snap_doc);
+
+        let sig_json = take_c_string(rupdf_pdf_verify_signatures_json(pdf, &mut err));
+        assert_eq!(sig_json, "[]");
+        assert_eq!(
+            rupdf_pdf_clear_signatures(pdf, ptr::null(), &mut err),
+            RupdfErrorCode::Ok
+        );
+
+        // Move, merge, deduplicate, subset_fonts, recolor, trim, poster, audit.
+        let pdf2 = rupdf_pdf_new();
+        assert_eq!(
+            rupdf_pdf_insert_blank_page(pdf2, 0, 200.0, 200.0, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(
+            rupdf_pdf_merge_from(pdf, pdf2, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(rupdf_pdf_page_count(pdf), 2);
+        assert_eq!(rupdf_pdf_move_page(pdf, 0, 1, &mut err), RupdfErrorCode::Ok);
+        assert_eq!(rupdf_pdf_deduplicate(pdf, &mut err), RupdfErrorCode::Ok);
+        assert_eq!(rupdf_pdf_subset_fonts(pdf, &mut err), RupdfErrorCode::Ok);
+        assert_eq!(
+            rupdf_pdf_rewrite_images(pdf, 150.0, 80, &mut err),
+            RupdfErrorCode::Ok
+        );
+        let gray_cs = CString::new("gray").expect("cstr");
+        assert_eq!(
+            rupdf_pdf_recolor(pdf, gray_cs.as_ptr(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(
+            rupdf_pdf_trim(pdf, ptr::null(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(rupdf_pdf_poster(pdf, 2, 1, &mut err), RupdfErrorCode::Ok);
+        assert_eq!(rupdf_pdf_page_count(pdf), 4);
+        let audit_str = take_c_string(rupdf_pdf_audit_json(pdf, 5, &mut err));
+        assert!(audit_str.contains("\"total_objects\":"));
+
+        rupdf_pdf_free(pdf2);
+        rupdf_pdf_free(pdf);
+
+        // 2. Layers & true redaction on LAYER_PDF.
+        let ldoc = rupdf_document_open_bytes(
+            ptr::null(),
+            LAYER_PDF.as_ptr(),
+            LAYER_PDF.len(),
+            ptr::null(),
+            ptr::null(),
+            &mut err,
+        );
+        assert!(!ldoc.is_null());
+        let lpdf = rupdf_pdf_from_document(ldoc, &mut err);
+        assert!(!lpdf.is_null());
+        assert_eq!(rupdf_pdf_layer_count(lpdf), 2);
+        assert_eq!(
+            take_c_string(rupdf_pdf_layer_name(lpdf, 0, &mut err)),
+            "LayerAlpha"
+        );
+        assert!(rupdf_pdf_layer_is_visible(lpdf, 0));
+        assert!(!rupdf_pdf_layer_is_visible(lpdf, 1));
+        assert_eq!(
+            rupdf_pdf_layer_set_visible(lpdf, 0, false, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert!(!rupdf_pdf_layer_is_visible(lpdf, 0));
+
+        let redact_box = [RupdfRect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 200.0,
+            y1: 100.0,
+        }];
+        let overlay = CString::new("REDACTED").expect("cstr");
+        assert_eq!(
+            rupdf_pdf_redact_rects(
+                lpdf,
+                0,
+                redact_box.as_ptr(),
+                redact_box.len(),
+                overlay.as_ptr(),
+                &mut err,
+            ),
+            RupdfErrorCode::Ok
+        );
+        let rdoc = rupdf_pdf_to_document(lpdf, &mut err);
+        let rpage = rupdf_document_load_page(rdoc, 0, &mut err);
+        let rtp = rupdf_page_text(rpage, ptr::null(), &mut err);
+        let rtxt = take_c_string(rupdf_text_page_to_string(rtp, ptr::null(), &mut err));
+        assert!(!rtxt.contains("Secret"), "redacted text leaked: {rtxt}");
+        rupdf_text_page_free(rtp);
+        rupdf_page_free(rpage);
+        rupdf_document_free(rdoc);
+        rupdf_pdf_free(lpdf);
+        rupdf_document_free(ldoc);
+
+        // 3. Pixmap deskew & autowarp.
+        let pdoc = rupdf_document_open_bytes(
+            ptr::null(),
+            PHOTO_SVG.as_ptr(),
+            PHOTO_SVG.len(),
+            ptr::null(),
+            ptr::null(),
+            &mut err,
+        );
+        let ppage = rupdf_document_load_page(pdoc, 0, &mut err);
+        let cfg = rupdf_render_config_default();
+        let ppix = rupdf_page_render(ppage, &cfg, &mut err);
+        let deskewed = rupdf_pixmap_deskew(ppix, &mut err);
+        assert!(!deskewed.is_null());
+        assert!(err.is_null());
+        let warped = rupdf_pixmap_autowarp(ppix, &mut err);
+        assert!(err.is_null());
+        assert!(!warped.is_null());
+        assert!(rupdf_pixmap_width(warped) > 50);
+        rupdf_pixmap_free(warped);
+        rupdf_pixmap_free(deskewed);
+        rupdf_pixmap_free(ppix);
+        rupdf_page_free(ppage);
+        rupdf_document_free(pdoc);
+    }
+}

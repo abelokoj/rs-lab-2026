@@ -1,22 +1,31 @@
-//! Whole-document PDF protect commands: `audit`, `bake`, `recolor`, and `trim`.
+//! Whole-document PDF protect and interchange commands: `audit`, `bake`, `recolor`, `trim`,
+//! `form` (`xfdf`), and `attach` (`portfolio`).
 
 use std::fs;
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
+use rupdf_core::xml::Document as XmlDocument;
 use rupdf_core::{CancelToken, Rect};
 use rupdf_pdf::content::TargetColors;
 use rupdf_pdf::interactive::InteractiveAppearances;
 use rupdf_pdf::protect::{
-    BakeOptions, PageBox, RecolorOptions, TrimOptions, TrimOutside, audit, bake, recolor, trim,
+    AfRelationship, AssociatedTarget, BakeOptions, CollectionField, CollectionFieldKind,
+    CollectionView, EmbedInvoiceOptions, ExchangeScope, ExportOptions, ImportOptions,
+    InvoiceProfile, InvoiceStandard, PageBox, RecolorOptions, TrimOptions, TrimOutside,
+    add_associated_file, associated_files, attach_file, audit, bake, embed_invoice, export_fdf,
+    export_xfdf, import_fdf, import_xfdf, list_attachments, read_collection, read_invoice, recolor,
+    remove_associated_file, remove_attachment, remove_collection, set_collection, trim,
 };
 use rupdf_pdf::resource::Loader;
 use rupdf_pdf::syntax::write::{WriteOptions, save};
-use rupdf_pdf::syntax::{File, OpenOptions};
+use rupdf_pdf::syntax::{File, FileSpec, OpenOptions};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::{RunIo, build_loader_options};
+use crate::output_fmt::{RunIo, build_loader_options, write_output_bytes};
 use crate::pages::parse_page_ranges;
 
 // =========================================================================
@@ -574,4 +583,571 @@ fn resolve_trim_target_pdf_box(
     } else {
         None
     }
+}
+
+// =========================================================================
+// form / xfdf (FDF & XFDF import/export)
+// =========================================================================
+
+/// Runs the `form` / `xfdf` command -- import or export `AcroForm` fields and annotations in FDF
+/// or XFDF format.
+///
+/// # Errors
+///
+/// Returns [`CliError`] on invalid flags, unreadable input, malformed FDF/XFDF data, or write
+/// failures.
+pub(crate) fn run_form(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
+    let spec = FlagSpec {
+        short: "p:o:i:e",
+        long: &[
+            LongFlag::switch("fdf"),
+            LongFlag::switch("xfdf"),
+            LongFlag::value("import"),
+            LongFlag::switch("export"),
+            LongFlag::value("output"),
+            LongFlag::value("password"),
+            LongFlag::switch("fields-only"),
+            LongFlag::switch("annots-only"),
+            LongFlag::switch("annotations-only"),
+            LongFlag::value("href"),
+            LongFlag::value("font-dir"),
+            LongFlag::value("cmap-dir"),
+        ],
+        stop_at_first_positional: false,
+    };
+    let parsed = ParsedArgs::parse(args, &spec)?;
+    let json_mode = parsed.json || io.global_json;
+
+    if parsed.help || parsed.positionals().is_empty() {
+        writeln!(
+            io.stdout,
+            "Usage: {} form [options] <input.pdf> [output]\n\
+             \n\
+             Export or import AcroForm field values and annotations in XFDF or FDF format.\n\
+             \n\
+             Options:\n\
+               -p / --password <pw>       Password for encrypted PDFs\n\
+               --fdf                      Use binary/text FDF format (export_fdf / import_fdf)\n\
+               --xfdf                     Use XML XFDF format (default unless .fdf extension)\n\
+               -e / --export              Export fields/annotations from <input.pdf> (default)\n\
+               -i / --import <data>       Import FDF or XFDF file into <input.pdf>\n\
+               -o / --output <path>       Output FDF/XFDF file (export) or PDF path (import)\n\
+               --fields-only              Include only AcroForm field values\n\
+               --annots-only              Include only non-widget annotations\n\
+               --href <path>              Optional source PDF reference stored in exported data\n\
+               --json                     Emit JSON import/export report",
+            io.program
+        )?;
+        return Ok(());
+    }
+
+    if parsed.has_long("fdf") && parsed.has_long("xfdf") {
+        return Err(CliError::usage("cannot specify both --fdf and --xfdf"));
+    }
+
+    let input_path = &parsed.positionals()[0];
+    let output_opt = parsed
+        .value('o')
+        .or_else(|| parsed.long_value("output"))
+        .or_else(|| parsed.positionals().get(1).map(String::as_str));
+    let password = parsed
+        .value('p')
+        .or_else(|| parsed.long_value("password"))
+        .map(str::to_owned);
+
+    let scope = match (
+        parsed.has_long("fields-only"),
+        parsed.has_long("annots-only") || parsed.has_long("annotations-only"),
+    ) {
+        (true, true) => {
+            return Err(CliError::usage(
+                "cannot specify both --fields-only and --annots-only",
+            ));
+        }
+        (true, false) => ExchangeScope::FieldsOnly,
+        (false, true) => ExchangeScope::AnnotationsOnly,
+        (false, false) => ExchangeScope::All,
+    };
+
+    let raw: Arc<[u8]> = fs::read(input_path)?.into();
+    let file = File::open(
+        raw,
+        &OpenOptions {
+            password,
+            ..OpenOptions::default()
+        },
+    )?;
+
+    if let Some(import_path) = parsed.value('i').or_else(|| parsed.long_value("import")) {
+        let data = fs::read(import_path)
+            .map_err(|err| CliError::runtime(format!("cannot read {import_path:?}: {err}")))?;
+        let use_fdf = parsed.has_long("fdf")
+            || (!parsed.has_long("xfdf")
+                && (import_path.to_ascii_lowercase().ends_with(".fdf")
+                    || data.starts_with(b"%FDF-")));
+        let import_opts = ImportOptions { scope };
+        let (updated, report) = if use_fdf {
+            import_fdf(&file, &data, &import_opts)?
+        } else {
+            import_xfdf(&file, &data, &import_opts)?
+        };
+        let out_pdf = output_opt.unwrap_or("out.pdf");
+        save(&updated, out_pdf, &WriteOptions::default())?;
+
+        if json_mode {
+            io.write_json(&json!({
+                "command": "form",
+                "mode": "import",
+                "format": if use_fdf { "fdf" } else { "xfdf" },
+                "input": input_path,
+                "import": import_path,
+                "output": out_pdf,
+                "fields_updated": report.fields_updated,
+                "annotations_imported": report.annotations_imported,
+            }))?;
+        }
+        return Ok(());
+    }
+
+    let use_fdf = parsed.has_long("fdf")
+        || (!parsed.has_long("xfdf")
+            && output_opt.is_some_and(|p| p.to_ascii_lowercase().ends_with(".fdf")));
+    let export_opts = ExportOptions {
+        scope,
+        source_href: parsed.long_value("href").map(str::to_owned),
+    };
+    let payload: Vec<u8> = if use_fdf {
+        export_fdf(&file, &export_opts)?
+    } else {
+        export_xfdf(&file, &export_opts)?.into_bytes()
+    };
+
+    if output_opt.is_some() {
+        write_output_bytes(io, output_opt, &payload)?;
+    } else if !json_mode {
+        io.stdout.write_all(&payload)?;
+        io.stdout.flush()?;
+    }
+
+    if json_mode {
+        io.write_json(&json!({
+            "command": "form",
+            "mode": "export",
+            "format": if use_fdf { "fdf" } else { "xfdf" },
+            "input": input_path,
+            "output": output_opt,
+            "bytes": payload.len(),
+        }))?;
+    }
+    Ok(())
+}
+
+// =========================================================================
+// attach / portfolio (Embedded files, ZUGFeRD/Factur-X invoices, collections)
+// =========================================================================
+
+/// Parses a `--portfolio <layout>` argument into `Some(CollectionView)` or `None` (`none`/`off`).
+pub(crate) fn parse_portfolio_view(raw: &str) -> CliResult<Option<CollectionView>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "d" | "details" | "detail" | "list" => Ok(Some(CollectionView::Details)),
+        "t" | "tile" | "tiles" | "icons" => Ok(Some(CollectionView::Tile)),
+        "h" | "hidden" | "hide" => Ok(Some(CollectionView::Hidden)),
+        "c" | "custom" => Ok(Some(CollectionView::Custom)),
+        "none" | "off" | "remove" => Ok(None),
+        other => Err(CliError::usage(format!(
+            "invalid --portfolio layout {other:?}; expected details, tile, hidden, custom, or none"
+        ))),
+    }
+}
+
+/// Applies `--portfolio <layout>` to `file` using `set_collection` or `remove_collection`.
+pub(crate) fn apply_portfolio_layout(file: &File, layout: &str) -> CliResult<File> {
+    let Some(view) = parse_portfolio_view(layout)? else {
+        return Ok(remove_collection(file));
+    };
+    let mut collection = read_collection(file).unwrap_or_default();
+    collection.view = view;
+    if collection.schema.is_empty() {
+        collection.schema = vec![
+            CollectionField::new("FileName", "Name", CollectionFieldKind::FileName),
+            CollectionField::new(
+                "Description",
+                "Description",
+                CollectionFieldKind::Description,
+            ),
+            CollectionField::new("ModDate", "Modified", CollectionFieldKind::ModDate),
+            CollectionField::new("Size", "Size", CollectionFieldKind::Size),
+        ];
+    }
+    if collection.initial_document.is_none()
+        && let Some((first_name, _)) = list_attachments(file).first()
+    {
+        collection.initial_document = Some(first_name.clone());
+    }
+    Ok(set_collection(file, &collection))
+}
+
+/// Embeds an XML invoice file into `file` via [`embed_invoice`], inferring standard and profile
+/// from the XML when not explicitly specified.
+pub(crate) fn apply_embed_invoice(
+    file: &File,
+    xml_path: &str,
+    standard_override: Option<&str>,
+    profile_override: Option<&str>,
+) -> CliResult<File> {
+    let xml = fs::read(xml_path)
+        .map_err(|err| CliError::runtime(format!("cannot read invoice XML {xml_path:?}: {err}")))?;
+    let doc = XmlDocument::parse(&xml)
+        .map_err(|err| CliError::usage(format!("invalid invoice XML {xml_path:?}: {err}")))?;
+    let root = doc
+        .root()
+        .ok_or_else(|| CliError::usage(format!("invoice XML {xml_path:?} has no root element")))?;
+    let guideline = root
+        .find("GuidelineSpecifiedDocumentContextParameter")
+        .and_then(|n| n.find("ID"))
+        .map(|n| n.text().trim().to_owned())
+        .or_else(|| {
+            root.find("CustomizationID")
+                .map(|n| n.text().trim().to_owned())
+        })
+        .unwrap_or_default();
+
+    let standard = match standard_override {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "zugferd1" | "zugferd-1" | "zf1" => InvoiceStandard::Zugferd1,
+            "zugferd2" | "zugferd-2" | "zugferd" | "zf2" => InvoiceStandard::Zugferd2,
+            "facturx" | "factur-x" | "fx" => InvoiceStandard::FacturX,
+            "xrechnung" | "xr" => InvoiceStandard::XRechnung,
+            "orderx" | "order-x" => InvoiceStandard::OrderX,
+            other => {
+                return Err(CliError::usage(format!(
+                    "unknown --invoice-standard {other:?}; expected factur-x, zugferd2, zugferd1, xrechnung, or order-x"
+                )));
+            }
+        },
+        None => {
+            let lower_name = Path::new(xml_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let upper_guide = guideline.to_ascii_uppercase();
+            if lower_name.contains("order-x")
+                || root.local_name() == "SCRDMCCBDACIOMessageStructure"
+            {
+                InvoiceStandard::OrderX
+            } else if lower_name.contains("xrechnung") || upper_guide.contains("XRECHNUNG") {
+                InvoiceStandard::XRechnung
+            } else if root.local_name() == "CrossIndustryDocument"
+                || upper_guide.contains("FERD:CROSSINDUSTRYDOCUMENT:INVOICE:1P0")
+            {
+                InvoiceStandard::Zugferd1
+            } else if lower_name.contains("zugferd") {
+                InvoiceStandard::Zugferd2
+            } else {
+                InvoiceStandard::FacturX
+            }
+        }
+    };
+
+    let profile = match profile_override {
+        Some(raw) => InvoiceProfile::from_guideline(raw),
+        None if !guideline.is_empty() => InvoiceProfile::from_guideline(&guideline),
+        None => InvoiceProfile::En16931,
+    };
+
+    let opts = EmbedInvoiceOptions::new(standard, profile, xml);
+    Ok(embed_invoice(file, &opts)?)
+}
+
+/// Formats a [`CollectionView`] as a lowercase CLI layout name.
+pub(crate) const fn collection_view_name(view: CollectionView) -> &'static str {
+    match view {
+        CollectionView::Details => "details",
+        CollectionView::Tile => "tile",
+        CollectionView::Hidden => "hidden",
+        CollectionView::Custom => "custom",
+    }
+}
+
+/// Runs the `attach` / `portfolio` command -- list, add, remove, or extract PDF attachments,
+/// embed `ZUGFeRD` / `Factur-X` invoices, and configure PDF portfolio collections.
+///
+/// # Errors
+///
+/// Returns [`CliError`] on invalid flags, unreadable input, or save failure.
+pub(crate) fn run_attach(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
+    let spec = FlagSpec {
+        short: "p:o:a:d:x:l",
+        long: &[
+            LongFlag::switch("list"),
+            LongFlag::value("add"),
+            LongFlag::value("remove"),
+            LongFlag::value("extract"),
+            LongFlag::value("name"),
+            LongFlag::value("mime"),
+            LongFlag::value("desc"),
+            LongFlag::value("af"),
+            LongFlag::value("embed-invoice"),
+            LongFlag::value("invoice-standard"),
+            LongFlag::value("invoice-profile"),
+            LongFlag::value("portfolio"),
+            LongFlag::value("collection"),
+            LongFlag::value("output"),
+            LongFlag::value("password"),
+            LongFlag::value("font-dir"),
+            LongFlag::value("cmap-dir"),
+        ],
+        stop_at_first_positional: false,
+    };
+    let parsed = ParsedArgs::parse(args, &spec)?;
+    let json_mode = parsed.json || io.global_json;
+
+    if parsed.help || parsed.positionals().is_empty() {
+        writeln!(
+            io.stdout,
+            "Usage: {} attach [options] <input.pdf> [output.pdf]\n\
+             \n\
+             Manage PDF embedded files, Factur-X / ZUGFeRD invoices, and PDF portfolio layouts.\n\
+             \n\
+             Options:\n\
+               -p / --password <pw>          Password for encrypted PDFs\n\
+               -l / --list                   List embedded attachments, portfolio, and invoice\n\
+               -a / --add <file>             Attach a file to /Names /EmbeddedFiles (repeatable)\n\
+               --name <filename>             Override stored attachment filename for --add\n\
+               --mime <type>                 MIME type for --add (e.g. text/csv, application/xml)\n\
+               --desc <text>                 Attachment description (/Desc) for --add\n\
+               --af <rel>                    Also register in catalog /AF (Source, Data, Alternative, Supplement)\n\
+               -d / --remove <name>          Remove an attachment by filename (repeatable)\n\
+               -x / --extract <dir>          Extract all embedded attachments into <dir>\n\
+               --embed-invoice <xml>         Embed Factur-X / ZUGFeRD / XRechnung / Order-X XML invoice\n\
+               --invoice-standard <std>      factur-x, zugferd2, zugferd1, xrechnung, or order-x\n\
+               --invoice-profile <prof>      minimum, basic-wl, basic, en16931, extended, xrechnung\n\
+               --portfolio <layout>          Configure PDF portfolio (/Collection): details, tile, hidden, custom, none\n\
+               -o / --output <out.pdf>       Output PDF path when modifying the document\n\
+               --json                        Emit JSON report",
+            io.program
+        )?;
+        return Ok(());
+    }
+
+    let input_path = &parsed.positionals()[0];
+    let output_opt = parsed
+        .value('o')
+        .or_else(|| parsed.long_value("output"))
+        .or_else(|| parsed.positionals().get(1).map(String::as_str));
+    let password = parsed
+        .value('p')
+        .or_else(|| parsed.long_value("password"))
+        .map(str::to_owned);
+
+    let raw: Arc<[u8]> = fs::read(input_path)?.into();
+    let mut file = File::open(
+        raw,
+        &OpenOptions {
+            password,
+            ..OpenOptions::default()
+        },
+    )?;
+
+    let add_files: Vec<&str> = parsed
+        .values('a')
+        .iter()
+        .chain(parsed.long_values("add").iter())
+        .map(String::as_str)
+        .collect();
+    let remove_names: Vec<&str> = parsed
+        .values('d')
+        .iter()
+        .chain(parsed.long_values("remove").iter())
+        .map(String::as_str)
+        .collect();
+    let invoice_xml = parsed.long_value("embed-invoice");
+    let portfolio_layout = parsed
+        .long_value("portfolio")
+        .or_else(|| parsed.long_value("collection"));
+    let extract_dir = parsed.value('x').or_else(|| parsed.long_value("extract"));
+
+    let mut modified = false;
+
+    for rem_name in &remove_names {
+        let (next, _) = remove_attachment(&file, rem_name);
+        let (next, _) = remove_associated_file(&next, AssociatedTarget::Catalog, rem_name)?;
+        file = next;
+        modified = true;
+    }
+
+    let custom_name = parsed.long_value("name");
+    if custom_name.is_some() && add_files.len() > 1 {
+        return Err(CliError::usage(
+            "--name can only be used with a single --add <file>",
+        ));
+    }
+    let af_rel = parsed
+        .long_value("af")
+        .map(|r| match r.trim().to_ascii_lowercase().as_str() {
+            "source" => AfRelationship::Source,
+            "data" => AfRelationship::Data,
+            "alternative" | "alt" => AfRelationship::Alternative,
+            "supplement" => AfRelationship::Supplement,
+            "encryptedpayload" => AfRelationship::EncryptedPayload,
+            "formdata" => AfRelationship::FormData,
+            "schema" => AfRelationship::Schema,
+            "unspecified" => AfRelationship::Unspecified,
+            _ => AfRelationship::Custom(r.trim().to_owned()),
+        });
+
+    for path_str in &add_files {
+        let data = fs::read(path_str)
+            .map_err(|err| CliError::runtime(format!("cannot read {path_str:?}: {err}")))?;
+        let filename = custom_name.map(str::to_owned).unwrap_or_else(|| {
+            Path::new(path_str)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "attachment.bin".to_owned())
+        });
+        let mut spec = FileSpec::default();
+        spec.name = filename;
+        spec.mime_type = parsed.long_value("mime").map(str::to_owned);
+        spec.description = parsed.long_value("desc").map(str::to_owned);
+        file = if let Some(ref rel) = af_rel {
+            add_associated_file(&file, AssociatedTarget::Catalog, &spec, rel, &data)?
+        } else {
+            attach_file(&file, &spec, &data, None)
+        };
+        modified = true;
+    }
+
+    if let Some(xml_path) = invoice_xml {
+        file = apply_embed_invoice(
+            &file,
+            xml_path,
+            parsed.long_value("invoice-standard"),
+            parsed.long_value("invoice-profile"),
+        )?;
+        modified = true;
+    }
+
+    if let Some(layout) = portfolio_layout {
+        file = apply_portfolio_layout(&file, layout)?;
+        modified = true;
+    }
+
+    let saved_output = if modified {
+        let dest = output_opt.unwrap_or("out.pdf");
+        save(&file, dest, &WriteOptions::default())?;
+        Some(dest.to_owned())
+    } else {
+        None
+    };
+
+    let attachments = list_attachments(&file);
+    let mut extracted_count = 0_usize;
+    if let Some(dir) = extract_dir {
+        fs::create_dir_all(dir)?;
+        for (key_name, spec) in &attachments {
+            if let Some(decoded) = spec.data(&file) {
+                let raw_name = if spec.name.is_empty() {
+                    key_name.as_str()
+                } else {
+                    spec.name.as_str()
+                };
+                let safe_name = Path::new(raw_name)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "attachment.bin".to_owned());
+                fs::write(Path::new(dir).join(safe_name), &decoded.data)?;
+                extracted_count += 1;
+            }
+        }
+    }
+
+    let af_count = associated_files(&file, AssociatedTarget::Catalog)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let collection = read_collection(&file);
+    let invoice = read_invoice(&file).ok().flatten();
+
+    if json_mode {
+        let items_json: Vec<Value> = attachments
+            .iter()
+            .map(|(key, spec)| {
+                let size = spec.data(&file).map_or(0, |d| d.data.len());
+                json!({
+                    "key": key,
+                    "name": spec.name,
+                    "mime_type": spec.mime_type,
+                    "description": spec.description,
+                    "bytes": size,
+                })
+            })
+            .collect();
+        let portfolio_json = collection.as_ref().map(|col| {
+            json!({
+                "view": collection_view_name(col.view),
+                "initial_document": col.initial_document,
+                "schema_fields": col.schema.len(),
+            })
+        });
+        let invoice_json = invoice.as_ref().map(|inv| {
+            json!({
+                "standard": format!("{:?}", inv.standard),
+                "profile": inv.profile.conformance_level(),
+                "filename": inv.filename,
+                "invoice_number": inv.invoice_number,
+                "grand_total": inv.grand_total,
+                "currency": inv.currency,
+            })
+        });
+        io.write_json(&json!({
+            "command": "attach",
+            "input": input_path,
+            "output": saved_output,
+            "modified": modified,
+            "extracted": extracted_count,
+            "associated_files": af_count,
+            "attachments": items_json,
+            "portfolio": portfolio_json,
+            "invoice": invoice_json,
+        }))?;
+        return Ok(());
+    }
+
+    if !modified || parsed.has('l') || parsed.has_long("list") {
+        writeln!(io.stdout, "Attachments ({}):", attachments.len())?;
+        for (key, spec) in &attachments {
+            let size = spec.data(&file).map_or(0, |d| d.data.len());
+            let name = if spec.name.is_empty() {
+                key.as_str()
+            } else {
+                spec.name.as_str()
+            };
+            writeln!(
+                io.stdout,
+                "  {name} ({size} bytes{})",
+                spec.mime_type
+                    .as_deref()
+                    .map_or_else(String::new, |m| format!(", {m}"))
+            )?;
+        }
+        if let Some(col) = &collection {
+            writeln!(
+                io.stdout,
+                "Portfolio: view={}{}",
+                collection_view_name(col.view),
+                col.initial_document
+                    .as_deref()
+                    .map_or_else(String::new, |d| format!(", initial={d}"))
+            )?;
+        }
+        if let Some(inv) = &invoice {
+            writeln!(
+                io.stdout,
+                "Invoice: {:?} ({}) - {}",
+                inv.standard,
+                inv.profile.conformance_level(),
+                inv.filename
+            )?;
+        }
+    }
+    Ok(())
 }

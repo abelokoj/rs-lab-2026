@@ -7,7 +7,7 @@ use std::ptr;
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel, encode};
 use rupdf_color::{ColorParams, ColorSpace, ColorSpaceKind};
 use rupdf_core::{ColorRgba8, IntRect};
-use rupdf_render::{Background, Depth, Pixmap, Samples};
+use rupdf_render::{Background, Depth, Pixmap, Samples, autowarp, deskew};
 
 use crate::context::RupdfColorSpace;
 use crate::error::{
@@ -414,6 +414,78 @@ pub unsafe extern "C" fn rupdf_pixmap_subsample(
             let shrunk = p.inner.subsample(shift)?;
             Ok(RupdfPixmap { inner: shrunk })
         })
+    }
+}
+
+/// Detects scan skew (up to 15 degrees) and returns a straightened copy of `pixmap`.
+///
+/// # Safety
+///
+/// `pixmap` must be valid; `out_err` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rupdf_pixmap_deskew(
+    pixmap: *const RupdfPixmap,
+    out_err: *mut *mut RupdfError,
+) -> *mut RupdfPixmap {
+    // SAFETY: contracts validated below.
+    unsafe {
+        ffi_try_ptr(out_err, || {
+            let p = require_ref(pixmap, "pixmap")?;
+            let straightened = deskew(&p.inner)?;
+            Ok(RupdfPixmap {
+                inner: straightened,
+            })
+        })
+    }
+}
+
+/// Finds a photographed document quadrilateral inside `pixmap` and perspective-rectifies it into a
+/// new [`RupdfPixmap`]. Returns `NULL` (with `*out_err == NULL`) when no document quadrilateral is
+/// detected in the image.
+///
+/// # Safety
+///
+/// `pixmap` must be valid; `out_err` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rupdf_pixmap_autowarp(
+    pixmap: *const RupdfPixmap,
+    out_err: *mut *mut RupdfError,
+) -> *mut RupdfPixmap {
+    crate::error::clear_last_error();
+    if !out_err.is_null() {
+        // SAFETY: caller guarantees `out_err` is valid when non-null.
+        unsafe {
+            *out_err = ptr::null_mut();
+        }
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<Option<RupdfPixmap>, FfiError> {
+            // SAFETY: caller guarantees `pixmap` is valid when non-null.
+            let p = unsafe { require_ref(pixmap, "pixmap") }?;
+            let warped = autowarp(&p.inner)?;
+            Ok(warped.map(|inner| RupdfPixmap { inner }))
+        },
+    ));
+    match result {
+        Ok(Ok(Some(val))) => Box::into_raw(Box::new(val)),
+        Ok(Ok(None)) => ptr::null_mut(),
+        Ok(Err(err)) => {
+            // SAFETY: `out_err` validated by caller contract.
+            unsafe {
+                let _ = crate::error::record_error(out_err, err);
+            }
+            ptr::null_mut()
+        }
+        Err(_) => {
+            // SAFETY: `out_err` validated by caller contract.
+            unsafe {
+                let _ = crate::error::record_error(
+                    out_err,
+                    FfiError::new(RupdfErrorCode::Panic, "internal panic in autowarp"),
+                );
+            }
+            ptr::null_mut()
+        }
     }
 }
 

@@ -145,6 +145,7 @@ fn from_mime_type(mime: &str) -> Option<DocumentFormat> {
         "application/oxps" | "application/vnd.ms-xpsdocument" => Some(DocumentFormat::Xps),
         "application/vnd.comicbook+zip"
         | "application/vnd.comicbook-rar"
+        | "application/vnd.ms-cab-compressed"
         | "application/x-cbz"
         | "application/x-cbt"
         | "application/x-cbr"
@@ -175,7 +176,7 @@ fn from_extension(extension: &str) -> Option<DocumentFormat> {
         "html" | "htm" => DocumentFormat::Html,
         "xhtml" | "xht" => DocumentFormat::Xhtml,
         "xps" | "oxps" => DocumentFormat::Xps,
-        "cbz" | "cbt" | "cbr" | "cb7" | "zip" | "tar" | "rar" | "7z" => DocumentFormat::Cbz,
+        "cbz" | "cbt" | "cbr" | "cb7" | "zip" | "tar" | "rar" | "7z" | "cab" => DocumentFormat::Cbz,
         "fb2" => DocumentFormat::Fb2,
         "md" | "markdown" | "mkd" | "mdown" => DocumentFormat::Markdown,
         "mobi" | "azw" | "azw3" | "prc" | "pdb" => DocumentFormat::Mobi,
@@ -270,7 +271,11 @@ fn detect_signature(bytes: &[u8]) -> Option<DocumentFormat> {
         return Some(DocumentFormat::Gzip);
     }
     let is_tar = bytes.get(257..262).is_some_and(|tag| tag == b"ustar");
-    if is_tar || bytes.starts_with(b"Rar!\x1A\x07") || bytes.starts_with(b"7z\xBC\xAF\x27\x1C") {
+    if is_tar
+        || bytes.starts_with(b"Rar!\x1A\x07")
+        || bytes.starts_with(b"7z\xBC\xAF\x27\x1C")
+        || bytes.starts_with(b"MSCF\0\0\0\0")
+    {
         return Some(DocumentFormat::Cbz);
     }
     // The type and creator of a Palm database.

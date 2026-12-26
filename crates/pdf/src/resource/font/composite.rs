@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use rupdf_core::Point;
 use rupdf_core::text::{self, Encoding};
 use rupdf_font::cmap::CMap;
-use rupdf_font::{Font, GlyphId, WritingMode};
+use rupdf_font::{Font, FontFormat, GlyphId, WritingMode};
 
 use super::super::ResourceError;
 use super::super::loader::{Scope, number};
@@ -37,6 +37,8 @@ const DEFAULT_VERTICAL: [f32; 2] = [880.0, -1000.0];
 pub(super) struct CompositeFont {
     font: Option<Font>,
     is_embedded: bool,
+    is_truetype: bool,
+    ordering: String,
     codes: Codes,
     /// Glyph numbers by CID, two bytes each.
     cid_to_glyph: Option<Vec<u8>>,
@@ -44,6 +46,7 @@ pub(super) struct CompositeFont {
     collection: Option<Collection>,
     widths: Metrics<1>,
     default_width: f32,
+    has_explicit_dw: bool,
     /// Advance, then the origin, for vertical writing.
     vertical: Option<(Metrics<3>, [f32; 2])>,
     /// Finding the text of a character can be slow, so each is only looked up once.
@@ -60,12 +63,23 @@ impl std::fmt::Debug for CompositeFont {
     }
 }
 
+/// Unicode representation used directly by `Uni*` predefined `CMap` encodings.
+#[derive(Clone, Copy)]
+enum UnicodeCodes {
+    Utf16Be,
+    Utf8,
+}
+
 /// How strings split into codes, and what the codes select.
 enum Codes {
     CMap {
         cmap: Arc<CMap>,
-        /// Whether the codes are UTF-16, as in the `CMap` `UniJIS-UTF16-H`.
-        are_unicode: bool,
+        /// Direct Unicode decoding for `Uni*` `CMap`s (`UTF-16BE` or `UTF-8`).
+        unicode: Option<UnicodeCodes>,
+        /// Legacy CJK byte encoding behind a predefined `CMap`, used as a secondary text fallback.
+        fallback_encoding: Option<(Encoding, u8)>,
+        /// Whether this `CMap` is `Identity-H` or `Identity-V`.
+        is_identity: bool,
     },
     /// The encoding behind a predefined `CMap` whose file is not available. It gives the character
     /// but not the CID.
@@ -73,6 +87,8 @@ enum Codes {
         encoding: Encoding,
         /// Set in every byte before decoding. JIS codes are EUC codes without their high bits.
         high_bit: u8,
+        /// Character collection implied by the missing predefined `CMap` name.
+        ordering: Option<&'static str>,
     },
 }
 
@@ -82,6 +98,7 @@ struct Code {
     len: usize,
     cid: Option<u32>,
     character: Option<char>,
+    fallback_char: Option<char>,
 }
 
 /// Translates the CIDs of a character collection such as `Adobe-Japan1` to text.
@@ -153,15 +170,7 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> Result<(PdfFont, usize), R
     };
 
     let (codes, mode) = read_codes(scope, dict);
-    let ordering = scope.get(inner, "CIDSystemInfo");
-    let ordering = ordering
-        .as_dict()
-        .and_then(|info| match scope.get(info, "Ordering") {
-            Object::String(name) => Some(String::from_utf8_lossy(name.as_bytes()).into_owned()),
-            Object::Name(name) => Some(name.to_text().into_owned()),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let ordering = resolve_ordering(scope, inner, dict, &codes);
     let (language, sample) = typical(&ordering);
 
     let mut name = base_font(scope, inner);
@@ -171,6 +180,10 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> Result<(PdfFont, usize), R
     let descriptor = Descriptor::read(scope, inner);
     let cost = descriptor.cost();
     let is_embedded = descriptor.program.is_some();
+    let is_truetype = descriptor
+        .program
+        .as_ref()
+        .is_some_and(|program| program.font.format() == FontFormat::TrueType);
     let font = match &descriptor.program {
         Some(program) => Some(program.font.clone()),
         None => descriptor.substitute(scope, &name, sample, language),
@@ -183,14 +196,18 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> Result<(PdfFont, usize), R
         let default = scope.array(inner, "DW2").unwrap_or(DEFAULT_VERTICAL);
         (Metrics::read(scope, inner, "W2"), default)
     });
+    let explicit_dw = scope.number(inner, "DW");
     let composite = CompositeFont {
         font,
         is_embedded,
+        is_truetype,
         codes,
         to_unicode: to_unicode(scope, dict),
         collection: Collection::load(scope, &ordering),
+        ordering,
         widths: Metrics::read(scope, inner, "W"),
-        default_width: scope.number(inner, "DW").unwrap_or(DEFAULT_WIDTH),
+        default_width: explicit_dw.unwrap_or(DEFAULT_WIDTH),
+        has_explicit_dw: explicit_dw.is_some(),
         vertical,
         cid_to_glyph,
         remembered: RwLock::default(),
@@ -209,12 +226,39 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> Result<(PdfFont, usize), R
     Ok((font, cost))
 }
 
+/// Resolves the Adobe character collection `/Ordering` from `CIDSystemInfo` or the active `CMap`.
+fn resolve_ordering(scope: &Scope<'_>, inner: &Dict, outer: &Dict, codes: &Codes) -> String {
+    let from_info = |dict: &Dict| -> Option<String> {
+        let raw = scope.get(dict, "CIDSystemInfo");
+        let first_entry = raw
+            .as_array()
+            .and_then(|arr| arr.first())
+            .map(|o| scope.resolve(o));
+        let info = raw
+            .as_dict()
+            .or_else(|| first_entry.as_ref().and_then(Object::as_dict))?;
+        match scope.get(info, "Ordering") {
+            Object::String(name) => Some(String::from_utf8_lossy(name.as_bytes()).into_owned()),
+            Object::Name(name) => Some(name.to_text().into_owned()),
+            _ => None,
+        }
+    };
+    let stated = from_info(inner)
+        .or_else(|| from_info(outer))
+        .unwrap_or_default();
+    if !stated.is_empty() && stated != "Identity" {
+        return stated;
+    }
+    codes.system_ordering().unwrap_or(stated)
+}
+
 /// Reads the encoding of a composite font.
 fn read_codes(scope: &Scope<'_>, dict: &Dict) -> (Codes, WritingMode) {
     let object = dict.get("Encoding").unwrap_or(&Object::Null);
     let resolved = scope.resolve(object);
     let name = resolved.as_name().map(|name| name.to_text().into_owned());
     let name = name.unwrap_or_default();
+    let high_bit = if matches!(&*name, "H" | "V") { 0x80 } else { 0 };
     let error = match load_cmap(scope, object) {
         Ok(cmap) => {
             // The stream dictionary may say what the CMap itself leaves out.
@@ -224,9 +268,35 @@ fn read_codes(scope: &Scope<'_>, dict: &Dict) -> (Codes, WritingMode) {
                 .map_or(cmap.writing_mode() == WritingMode::Vertical, |mode| {
                     mode == 1
                 });
+            let cmap_name = if name.is_empty() {
+                cmap.name().unwrap_or_default()
+            } else {
+                name.as_str()
+            };
+            let unicode = if cmap_name.starts_with("Uni") && is_utf16(cmap_name) {
+                Some(UnicodeCodes::Utf16Be)
+            } else if cmap_name.starts_with("Uni") && cmap_name.contains("UTF8") {
+                Some(UnicodeCodes::Utf8)
+            } else {
+                None
+            };
+            let is_identity = matches!(cmap_name, "Identity-H" | "Identity-V")
+                || cmap
+                    .system_info()
+                    .is_some_and(|info| info.ordering == "Identity");
+            let fallback_encoding = encoding_of(cmap_name).map(|enc| {
+                let hb = if matches!(cmap_name, "H" | "V") {
+                    0x80
+                } else {
+                    0
+                };
+                (enc, hb)
+            });
             let codes = Codes::CMap {
-                are_unicode: name.starts_with("Uni") && is_utf16(&name),
                 cmap,
+                unicode,
+                fallback_encoding,
+                is_identity,
             };
             return (codes, mode_for(is_vertical));
         }
@@ -239,14 +309,17 @@ fn read_codes(scope: &Scope<'_>, dict: &Dict) -> (Codes, WritingMode) {
         ));
         let codes = Codes::Text {
             encoding,
-            high_bit: if matches!(&*name, "H" | "V") { 0x80 } else { 0 },
+            high_bit,
+            ordering: ordering_of_cmap_name(&name),
         };
         return (codes, mode);
     }
     scope.warn(format!("encoding of a composite font: {error}"));
     let codes = Codes::CMap {
         cmap: Arc::new(CMap::identity(mode)),
-        are_unicode: false,
+        unicode: None,
+        fallback_encoding: None,
+        is_identity: true,
     };
     (codes, mode)
 }
@@ -261,6 +334,54 @@ const fn mode_for(is_vertical: bool) -> WritingMode {
 
 fn is_utf16(name: &str) -> bool {
     name.contains("UCS2") || name.contains("UTF16")
+}
+
+/// Infers the Adobe character collection ordering from a predefined `CMap` name.
+fn ordering_of_cmap_name(name: &str) -> Option<&'static str> {
+    let family = name
+        .strip_suffix("-H")
+        .or_else(|| name.strip_suffix("-V"))
+        .unwrap_or(name);
+    if family.starts_with("UniJIS")
+        || matches!(
+            family,
+            "83pv-RKSJ"
+                | "90ms-RKSJ"
+                | "90msp-RKSJ"
+                | "90pv-RKSJ"
+                | "Add-RKSJ"
+                | "Ext-RKSJ"
+                | "EUC"
+                | "H"
+                | "V"
+                | "78-EUC"
+                | "78-H"
+                | "78-RKSJ"
+                | "78ms-RKSJ"
+                | "NWP"
+                | "RKSJ"
+                | "Roman"
+                | "WP-Symbol"
+        )
+    {
+        return Some("Japan1");
+    }
+    if family.starts_with("UniGB") || family.starts_with("GB") {
+        return Some("GB1");
+    }
+    if family.starts_with("UniCNS")
+        || family.starts_with("CNS")
+        || matches!(family, "B5pc" | "HKscs-B5" | "ETen-B5" | "ETenms-B5" | "B5")
+    {
+        return Some("CNS1");
+    }
+    if family.starts_with("UniAKR") {
+        return Some("KR");
+    }
+    if family.starts_with("UniKS") || family.starts_with("KSC") {
+        return Some("Korea1");
+    }
+    None
 }
 
 /// Returns the encoding of the codes of a predefined `CMap` (ISO 32000-2, table 116).
@@ -302,34 +423,85 @@ fn char_len(bytes: &[u8], encoding: Encoding) -> usize {
 }
 
 impl Codes {
+    const fn is_identity(&self) -> bool {
+        matches!(
+            self,
+            Self::CMap {
+                is_identity: true,
+                ..
+            }
+        )
+    }
+
+    fn system_ordering(&self) -> Option<String> {
+        match self {
+            Self::CMap { cmap, .. } => cmap
+                .system_info()
+                .map(|info| info.ordering.as_str())
+                .filter(|ord| !ord.is_empty() && *ord != "Identity")
+                .map(str::to_owned)
+                .or_else(|| {
+                    cmap.name()
+                        .and_then(ordering_of_cmap_name)
+                        .map(str::to_owned)
+                }),
+            Self::Text { ordering, .. } => ordering.map(str::to_owned),
+        }
+    }
+
     fn next(&self, bytes: &[u8]) -> Code {
         match self {
-            Self::CMap { cmap, are_unicode } => {
+            Self::CMap {
+                cmap,
+                unicode,
+                fallback_encoding,
+                ..
+            } => {
                 let (code, len) = cmap.next_code(bytes);
+                let slice = bytes.get(..len).unwrap_or_default();
+                let character = match unicode {
+                    Some(UnicodeCodes::Utf16Be) => utf16_char(code),
+                    Some(UnicodeCodes::Utf8) => std::str::from_utf8(slice)
+                        .ok()
+                        .and_then(|s| s.chars().next()),
+                    None => None,
+                };
+                let fallback_char = fallback_encoding.and_then(|(encoding, high_bit)| {
+                    let raised: Vec<u8> = slice.iter().map(|byte| byte | high_bit).collect();
+                    text::decode(&raised, encoding)
+                        .chars()
+                        .next()
+                        .filter(|c| *c != '\u{fffd}')
+                });
                 Code {
                     code,
                     len,
                     // Codes without a character select CID 0.
                     cid: Some(cmap.cid_with_len(code, len).unwrap_or(0)),
-                    character: are_unicode.then(|| utf16_char(code)).flatten(),
+                    character,
+                    fallback_char,
                 }
             }
-            Self::Text { encoding, high_bit } => {
+            Self::Text {
+                encoding, high_bit, ..
+            } => {
                 // No code is longer than four bytes.
                 let raised: Vec<u8> = bytes.iter().take(4).map(|byte| byte | high_bit).collect();
                 let len = char_len(&raised, *encoding);
                 let bytes = bytes.get(..len).unwrap_or_default();
                 let raised = raised.get(..len).unwrap_or_default();
+                let character = text::decode(raised, *encoding)
+                    .chars()
+                    .next()
+                    .filter(|character| *character != '\u{fffd}');
                 Code {
                     code: bytes
                         .iter()
                         .fold(0, |code, byte| (code << 8) | u32::from(*byte)),
                     len,
                     cid: None,
-                    character: text::decode(raised, *encoding)
-                        .chars()
-                        .next()
-                        .filter(|character| *character != '\u{fffd}'),
+                    character,
+                    fallback_char: character,
                 }
             }
         }
@@ -364,30 +536,56 @@ impl CompositeFont {
             .to_unicode
             .as_ref()
             .and_then(|cmap| cmap.unicode(code.code));
-        let of_font = code
+        // When an embedded TrueType `CIDFontType2` uses a non-Identity predefined CJK `CMap`
+        // (such as `GBK-EUC-H` or `90ms-RKSJ-H`) without a `/CIDToGIDMap` stream, `code.cid` is an
+        // Adobe character-collection CID rather than a TrueType GID; look up the resolved Unicode
+        // character in the TrueType `cmap` first before falling back to treating `cid` as a GID.
+        let prefer_unicode_cmap = self.is_embedded
+            && self.is_truetype
+            && self.cid_to_glyph.is_none()
+            && !self.codes.is_identity();
+        let raw_of_font = code
             .cid
             .filter(|_| self.is_embedded)
             .and_then(|cid| self.embedded_glyph(cid));
+        let non_notdef_font = raw_of_font.filter(|&g| g != GlyphId::NOTDEF);
         let text: CharText = match stated {
             Some(text) if is_readable(&text) => text.as_str().into(),
             stated => best_text([
                 stated,
                 code.character.map(String::from),
                 code.cid.and_then(|cid| self.collection.as_ref()?.text(cid)),
-                of_font
-                    .and_then(|glyph| font?.char_for_glyph(glyph))
-                    .map(String::from),
+                code.fallback_char.map(String::from),
+                (!prefer_unicode_cmap)
+                    .then(|| {
+                        non_notdef_font
+                            .and_then(|glyph| font?.char_for_glyph(glyph))
+                            .map(String::from)
+                    })
+                    .flatten(),
             ]),
         };
         let is_blank = text.as_str().trim().is_empty();
         let by_meaning = || {
-            // A substitute knows nothing of CIDs, but what the text says can be drawn.
-            let character = code.character.or_else(|| text.as_str().chars().next())?;
-            font?.glyph_for_char(character)
+            let character = code
+                .character
+                .or_else(|| text.as_str().chars().next())
+                .or(code.fallback_char)?;
+            font?
+                .glyph_for_char(character)
+                .filter(|&g| g != GlyphId::NOTDEF)
         };
-        let glyph = of_font
-            .or_else(by_meaning)
-            .or((font.is_some() && !is_blank).then_some(GlyphId::NOTDEF));
+        let glyph = if prefer_unicode_cmap {
+            by_meaning()
+                .or(non_notdef_font)
+                .or(raw_of_font)
+                .or((font.is_some() && !is_blank).then_some(GlyphId::NOTDEF))
+        } else {
+            non_notdef_font
+                .or_else(by_meaning)
+                .or(raw_of_font)
+                .or((font.is_some() && !is_blank).then_some(GlyphId::NOTDEF))
+        };
         let width = code
             .cid
             .and_then(|cid| self.widths.get(cid))
@@ -396,6 +594,11 @@ impl CompositeFont {
                 // Without a CID, the substitute knows best which characters are narrow.
                 let glyph = glyph.filter(|_| code.cid.is_none())?;
                 Some(font?.advance(glyph, WritingMode::Horizontal))
+            })
+            .or_else(|| {
+                // Unstated half-width Latin and half-width Katakana CIDs in predefined CJK CMaps
+                // default to 500 units (0.5 em) when `/DW` was not explicitly overridden.
+                (!self.has_explicit_dw && self.is_unstated_halfwidth_cid(code)).then_some(0.5)
             })
             .unwrap_or(self.default_width / 1000.0);
         let vertical = self.vertical.as_ref().map(|(own, [height, advance])| {
@@ -421,6 +624,18 @@ impl CompositeFont {
             text,
             is_space: code.len == 1 && code.code == 32,
         }
+    }
+
+    fn is_unstated_halfwidth_cid(&self, code: &Code) -> bool {
+        if !self.codes.is_identity() && code.len == 1 {
+            return true;
+        }
+        if self.ordering == "Japan1"
+            && let Some(cid) = code.cid
+        {
+            return matches!(cid, 231..=389 | 631..=632);
+        }
+        false
     }
 
     fn embedded_glyph(&self, cid: u32) -> Option<GlyphId> {
@@ -657,5 +872,62 @@ mod tests {
         );
         let _ = loader.font(&id_font).expect("loads Identity-H font");
         assert!(loader.diagnostics().take().is_empty());
+    }
+
+    #[test]
+    fn bundled_cjk_cmaps_resolve_gbk_truetype_glyphs_and_90ms_rksj_ucs2_text() {
+        use rupdf_font::cmap::BundledCMaps;
+
+        // Subset TrueType font with only 4 glyphs whose `cmap` maps U+4E2D ('中') -> GID 2
+        // and U+3042 ('あ') -> GID 3, while Adobe-GB1 / Adobe-Japan1 CIDs are > 800.
+        let program = truetype(4, &[(3, 1, &[(0x0041, 1), (0x4e2d, 2), (0x3042, 3)])]);
+        let font_stream = Object::Stream(stream("<< >>", &program));
+        let mut base = File::empty();
+        let font_id = crate::syntax::ObjRef::new(10, 0);
+        base.change(font_id, Some(font_stream));
+        let loader = Loader::new(
+            base,
+            LoaderOptions {
+                fonts: Arc::new(FontLibrary::new()),
+                cmaps: Arc::new(BundledCMaps),
+            },
+        );
+
+        // 1. `GBK-EUC-H` with `/CIDSystemInfo /Ordering (Identity)` and no `/ToUnicode` or
+        // `/CIDToGIDMap` stream (`xiaobiaosong` pattern): GBK `0xD6D0` -> Adobe-GB1 CID ->
+        // `Adobe-GB1-UCS2` U+4E2D -> TrueType `cmap` GID 2.
+        let gbk_font = object(
+            "<< /Subtype /Type0 /BaseFont /FZXiaoBiaoSong /Encoding /GBK-EUC-H \
+             /DescendantFonts [<< /Subtype /CIDFontType2 /BaseFont /FZXiaoBiaoSong \
+             /CIDToGIDMap /Identity \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+             /FontDescriptor << /Flags 4 /FontFile2 10 0 R >> >>] >>",
+        );
+        let gbk_loaded = loader.font(&gbk_font).expect("GBK-EUC-H font");
+        let gbk_chars: Vec<CharCode> = gbk_loaded.decode(b"A\xd6\xd0").collect();
+        assert_eq!(gbk_chars.len(), 2);
+        assert_eq!(gbk_chars[0].text.as_str(), "A");
+        assert_eq!(gbk_chars[0].glyph, Some(GlyphId(1)));
+        assert!((gbk_chars[0].width - 0.5).abs() < 1e-6);
+        assert_eq!(gbk_chars[1].text.as_str(), "\u{4e2d}");
+        assert_eq!(gbk_chars[1].glyph, Some(GlyphId(2)));
+        assert!((gbk_chars[1].width - 1.0).abs() < 1e-6);
+
+        // 2. `90ms-RKSJ-H` without `/ToUnicode`: Shift-JIS `0x41` ('A', half-width) + `0x82A0` ('あ', full-width)
+        // resolves exact Unicode via `Adobe-Japan1-UCS2` and selects TrueType GIDs 1 and 3.
+        let sjis_font = object(
+            "<< /Subtype /Type0 /BaseFont /MSGothic /Encoding /90ms-RKSJ-H \
+             /DescendantFonts [<< /Subtype /CIDFontType2 /BaseFont /MSGothic \
+             /FontDescriptor << /Flags 4 /FontFile2 10 0 R >> >>] >>",
+        );
+        let sjis_loaded = loader.font(&sjis_font).expect("90ms-RKSJ-H font");
+        let sjis_chars: Vec<CharCode> = sjis_loaded.decode(b"A\x82\xa0").collect();
+        assert_eq!(sjis_chars.len(), 2);
+        assert_eq!(sjis_chars[0].text.as_str(), "A");
+        assert_eq!(sjis_chars[0].glyph, Some(GlyphId(1)));
+        assert!((sjis_chars[0].width - 0.5).abs() < 1e-6);
+        assert_eq!(sjis_chars[1].text.as_str(), "\u{3042}");
+        assert_eq!(sjis_chars[1].glyph, Some(GlyphId(3)));
+        assert!((sjis_chars[1].width - 1.0).abs() < 1e-6);
     }
 }

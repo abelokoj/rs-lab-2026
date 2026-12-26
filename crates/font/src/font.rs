@@ -990,4 +990,73 @@ mod tests {
             }
         }
     }
+
+    fn build_ttc(faces: &[Vec<u8>]) -> Vec<u8> {
+        let header_len = (12 + faces.len() * 4).next_multiple_of(4);
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&[0, 1, 0, 0]);
+        ttc.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+
+        let mut face_starts = Vec::with_capacity(faces.len());
+        let mut cursor = header_len;
+        for face in faces {
+            face_starts.push(cursor);
+            cursor += face.len().next_multiple_of(4);
+        }
+        for &start in &face_starts {
+            ttc.extend_from_slice(&(start as u32).to_be_bytes());
+        }
+        ttc.resize(header_len, 0);
+
+        for (face, &start) in faces.iter().zip(&face_starts) {
+            let mut shifted = face.clone();
+            let num_tables = usize::from(u16::from_be_bytes([shifted[4], shifted[5]]));
+            for idx in 0..num_tables {
+                let off_pos = 12 + idx * 16 + 8;
+                let old_off = u32::from_be_bytes(
+                    shifted[off_pos..off_pos + 4]
+                        .try_into()
+                        .expect("4-byte offset"),
+                );
+                let new_off = old_off + start as u32;
+                shifted[off_pos..off_pos + 4].copy_from_slice(&new_off.to_be_bytes());
+            }
+            ttc.extend_from_slice(&shifted);
+            ttc.resize(ttc.len().next_multiple_of(4), 0);
+        }
+        ttc
+    }
+
+    #[test]
+    fn ttc_collection_indexes_distinct_faces_and_rejects_out_of_range() {
+        let face0 = TestFont::squares("CollectionZero", "ab").build();
+        let face1 = TestFont::squares("CollectionOne", "xyz").build();
+        let ttc: Arc<[u8]> = build_ttc(&[face0, face1]).into();
+
+        let f0 = Font::from_bytes(Arc::clone(&ttc), 0).expect("TTC face 0 loads");
+        let f1 = Font::from_bytes(Arc::clone(&ttc), 1).expect("TTC face 1 loads");
+        assert!(Font::from_bytes(Arc::clone(&ttc), 2).is_err());
+
+        assert_eq!(f0.name(), "CollectionZero");
+        assert_eq!(f0.glyph_count(), 3);
+        assert_eq!(f0.glyph_for_char('a'), Some(GlyphId(1)));
+        assert_eq!(f0.glyph_for_char('z'), None);
+
+        assert_eq!(f1.name(), "CollectionOne");
+        assert_eq!(f1.glyph_count(), 4);
+        assert_eq!(f1.glyph_for_char('z'), Some(GlyphId(3)));
+        assert_eq!(f1.glyph_for_char('a'), None);
+
+        let subset1 = crate::subset::subset_truetype_with(
+            &ttc,
+            1,
+            &std::collections::BTreeSet::from([3]),
+            &crate::subset::CmapPolicy::Keep,
+        )
+        .expect("TTC face 1 subsets cleanly");
+        let loaded_subset1 =
+            Font::from_bytes(subset1.into(), 0).expect("subset of TTC face 1 loads");
+        assert_eq!(loaded_subset1.outline(GlyphId(3)), f1.outline(GlyphId(3)));
+    }
 }

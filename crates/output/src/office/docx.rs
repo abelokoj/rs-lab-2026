@@ -238,7 +238,7 @@ impl DocxWriter {
                 if idx > 0 {
                     self.document.write_all(b"<w:r><w:br/></w:r>")?;
                 }
-                let runs = build_runs(page, page.line_chars(line), links);
+                let runs = build_runs(page, page.line_chars(line), links, self.context.page_map());
                 self.write_runs(&runs)?;
             }
             self.document.write_all(b"</w:p>\n")?;
@@ -289,11 +289,11 @@ impl DocxWriter {
             _ => {}
         }
         if rtl {
-            ppr.push_str("<w:bidi/><w:jc w:val=\"right\"/>");
+            ppr.push_str("<w:bidi/>");
         }
         ppr.push_str("</w:pPr>");
 
-        let runs = build_runs(page, slice, links);
+        let runs = build_runs(page, slice, links, self.context.page_map());
         write!(self.document, "<w:p>{ppr}")?;
         self.write_runs(&runs)?;
         self.document.write_all(b"</w:p>\n")?;
@@ -327,7 +327,7 @@ impl DocxWriter {
                  <w:spacing w:before=\"0\" w:after=\"0\"/>\
                  {bidi}</w:pPr>"
             )?;
-            let runs = build_runs(page, chars, links);
+            let runs = build_runs(page, chars, links, self.context.page_map());
             self.write_runs(&runs)?;
             self.document.write_all(b"</w:p>\n")?;
         }
@@ -374,8 +374,8 @@ impl DocxWriter {
         let font = escape_attribute(&run.font);
         let sz = pt_to_half_pt(run.size_pt);
         let mut rpr = format!(
-            "<w:rPr><w:rFonts w:ascii=\"{font}\" w:hAnsi=\"{font}\" w:cs=\"{font}\"/>\
-             <w:sz w:val=\"{sz}\"/><w:szCs w:val=\"{sz}\"/>"
+            "<w:rPr><w:rFonts w:ascii=\"{font}\" w:hAnsi=\"{font}\" w:eastAsia=\"{font}\" \
+             w:cs=\"{font}\"/><w:sz w:val=\"{sz}\"/><w:szCs w:val=\"{sz}\"/>"
         );
         if run.style.contains(Style::BOLD) {
             rpr.push_str("<w:b/><w:bCs/>");
@@ -761,7 +761,7 @@ fn styles_xml(info: &DocumentInfo) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
          <w:styles xmlns:w=\"{W_NS}\">\n\
          <w:docDefaults><w:rPrDefault><w:rPr>\
-         <w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:cs=\"Calibri\"/>\
+         <w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Calibri\" w:cs=\"Calibri\"/>\
          <w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/>\
          <w:lang w:val=\"{lang}\" w:bidi=\"ar-SA\"/>\
          </w:rPr></w:rPrDefault></w:docDefaults>\n\
@@ -788,7 +788,8 @@ fn styles_xml(info: &DocumentInfo) -> String {
          </w:style>\n\
          <w:style w:type=\"paragraph\" w:styleId=\"Code\">\
            <w:name w:val=\"Code\"/><w:basedOn w:val=\"Normal\"/>\
-           <w:rPr><w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\" w:cs=\"Courier New\"/>\
+           <w:rPr><w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\" \
+           w:eastAsia=\"Courier New\" w:cs=\"Courier New\"/>\
            <w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr>\
          </w:style>\n\
          <w:style w:type=\"paragraph\" w:styleId=\"Caption\">\
@@ -1044,6 +1045,14 @@ mod tests {
                 .expect("UTF-8");
             assert!(doc_xml.contains("<w:bidi/>"), "{mode}: RTL missing");
             assert!(
+                !doc_xml.contains("<w:jc w:val=\"right\"/>"),
+                "{mode}: natural RTL paragraph must not force w:jc right"
+            );
+            assert!(
+                doc_xml.contains("w:eastAsia=\"TestFont\""),
+                "{mode}: East Asian font attribute missing"
+            );
+            assert!(
                 doc_xml.contains("<w:hyperlink"),
                 "{mode}: hyperlink missing"
             );
@@ -1067,5 +1076,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn docx_remaps_internal_links_for_page_subsets_and_drops_excluded_targets() {
+        let font = proportional(
+            "LinkFont",
+            1000.0,
+            " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+        );
+        let mut b = DisplayList::builder(Rect::new(0.0, 0.0, 300.0, 200.0));
+        b.push(Event::FillText {
+            text: Arc::new(Text {
+                spans: vec![span(&font, "InsideLink", 20.0, 40.0, 12.0, 0)],
+            }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        });
+        b.push(Event::FillText {
+            text: Arc::new(Text {
+                spans: vec![span(&font, "OutsideLink", 20.0, 90.0, 12.0, 0)],
+            }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        });
+        let extras = PageExtras {
+            links: vec![
+                Link {
+                    areas: vec![Quad::from_rect(Rect::new(15.0, 25.0, 160.0, 50.0))],
+                    target: LinkTarget::Internal(Destination::page_top(7)),
+                    description: None,
+                },
+                Link {
+                    areas: vec![Quad::from_rect(Rect::new(15.0, 75.0, 160.0, 100.0))],
+                    target: LinkTarget::Internal(Destination::page_top(2)),
+                    description: None,
+                },
+            ],
+        };
+        let page = b.finish();
+
+        // Converting pages 5..=10 (0-based 4..=9 -> output 0..=5, i.e., 1-based `page_1..=page_6`):
+        // source page 7 -> output index 3 -> `page_4`; source page 2 -> `usize::MAX` -> dropped.
+        let mut map = [usize::MAX; 12];
+        for (out_idx, src_idx) in (4..10).enumerate() {
+            map[src_idx] = out_idx;
+        }
+        let (sink, buffer) = Sink::memory();
+        let options = WriterOptions::default().with_page_map(Some(&map));
+        let mut writer = create_writer(OutputFormat::Docx, options, sink).expect("writer");
+        writer.add_page_with(&page, &extras).expect("page");
+        writer.finish().expect("finish");
+
+        let zip = archive::open(buffer.take().into()).expect("ZIP");
+        let doc_xml =
+            String::from_utf8(zip.read("word/document.xml", 4 << 20).expect("doc")).expect("UTF-8");
+        assert!(doc_xml.contains("w:anchor=\"page_4\""), "{doc_xml}");
+        assert!(!doc_xml.contains("w:anchor=\"page_3\""), "{doc_xml}");
+        assert!(!doc_xml.contains("w:anchor=\"page_8\""), "{doc_xml}");
+        assert!(doc_xml.contains("OutsideLink"), "{doc_xml}");
     }
 }

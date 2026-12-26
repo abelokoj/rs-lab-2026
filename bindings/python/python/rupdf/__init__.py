@@ -35,6 +35,7 @@ from ._rupdf import (
     PdfDocument,
     PdfGraftMap,
     PdfObject,
+    PdfPage,
     Pixmap,
     Placement,
     Point,
@@ -120,5 +121,6 @@ __all__ = [
     "BarcodeResult",
     "OcrEngine",
     "OcrResult",
+    "PdfPage",
     "SignatureReport",
 ]

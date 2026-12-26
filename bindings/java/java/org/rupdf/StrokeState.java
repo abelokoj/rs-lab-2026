@@ -1,5 +1,7 @@
 package org.rupdf;
 
+import java.util.Arrays;
+
 /**
  * Stroke parameters for stroking a {@link Path} (line width, caps, joins, miter limit, dash array).
  */
@@ -33,5 +35,38 @@ public class StrokeState extends NativeHandle {
 
     public StrokeState(float lineWidth) {
         this(LINE_CAP_BUTT, LINE_JOIN_MITER, lineWidth, 10.0f);
+    }
+
+    public int getStartCap() {
+        return NativeBridge.strokeStateCapsJoin(requireHandle())[0];
+    }
+
+    public int getDashCap() {
+        return NativeBridge.strokeStateCapsJoin(requireHandle())[1];
+    }
+
+    public int getEndCap() {
+        return NativeBridge.strokeStateCapsJoin(requireHandle())[2];
+    }
+
+    public int getLineJoin() {
+        return NativeBridge.strokeStateCapsJoin(requireHandle())[3];
+    }
+
+    public float getLineWidth() {
+        return NativeBridge.strokeStateFloats(requireHandle())[0];
+    }
+
+    public float getMiterLimit() {
+        return NativeBridge.strokeStateFloats(requireHandle())[1];
+    }
+
+    public float getDashPhase() {
+        return NativeBridge.strokeStateFloats(requireHandle())[2];
+    }
+
+    public float[] getDashes() {
+        float[] all = NativeBridge.strokeStateFloats(requireHandle());
+        return all.length > 3 ? Arrays.copyOfRange(all, 3, all.length) : new float[0];
     }
 }

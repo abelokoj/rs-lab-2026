@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rupdf::Document;
 use rupdf_color::{ColorSpace, SeparationBehavior};
 use rupdf_core::{CancelToken, Limits, Point, Quad, Rect};
-use rupdf_display::{LinkTarget, OutlineItem};
+use rupdf_display::{LinkTarget, OutlineItem, Usage};
 use rupdf_js::{ConsoleAction, ScriptError, Value as JsValue};
 use rupdf_pdf::PdfDocument;
 use rupdf_pdf::content::{LayerAudience, LayerNode, LayerState, LayerVisibility, page_usage};
@@ -432,6 +432,7 @@ pub struct LayerRow {
 #[derive(Debug, Clone, Default)]
 pub struct LayersPanel {
     state: Option<LayerState>,
+    file: Option<PdfFile>,
     config_index: usize,
     rows: Vec<LayerRow>,
 }
@@ -440,7 +441,12 @@ impl LayersPanel {
     /// Initializes layer state from `document` (empty for non-PDFs or PDFs without `/OCProperties`).
     pub fn load_from_document(&mut self, document: &Document) {
         self.config_index = 0;
-        self.state = document.as_pdf().map(|pdf| pdf.layers().clone());
+        self.file = document.pdf_file().cloned();
+        self.state = document.as_pdf().map(|pdf| {
+            let mut state = pdf.layers().clone();
+            state.apply_system_locale();
+            state
+        });
         self.rebuild_rows();
     }
 
@@ -549,6 +555,54 @@ impl LayersPanel {
         }
     }
 
+    /// Updates magnification `zoom` (`1.0` = `100%`) and seeds system locale languages on the
+    /// active [`LayerState`], returning `true` when any layer's effective `Usage::View` visibility
+    /// changed.
+    pub fn set_zoom(&mut self, file: Option<&PdfFile>, zoom: f32) -> bool {
+        if let Some(pdf_file) = file {
+            self.file = Some(pdf_file.clone());
+        }
+        let Some(state) = &mut self.state else {
+            return false;
+        };
+        if state.layers().is_empty() {
+            return false;
+        }
+        let had_no_languages = state.audience().languages.is_empty();
+        let before: Vec<Option<LayerVisibility>> = state
+            .layers()
+            .layers()
+            .iter()
+            .map(|layer| Self::layer_row_visibility(state, self.file.as_ref(), layer.id))
+            .collect();
+        state.apply_system_locale();
+        let prev_zoom = state.audience().zoom;
+        state.set_zoom(Some(zoom));
+        let after: Vec<Option<LayerVisibility>> = state
+            .layers()
+            .layers()
+            .iter()
+            .map(|layer| Self::layer_row_visibility(state, self.file.as_ref(), layer.id))
+            .collect();
+        let changed = after != before;
+        if changed
+            || prev_zoom != state.audience().zoom
+            || (had_no_languages && !state.audience().languages.is_empty())
+        {
+            self.rebuild_rows();
+        }
+        changed
+    }
+
+    fn layer_row_visibility(
+        state: &LayerState,
+        file: Option<&PdfFile>,
+        id: ObjRef,
+    ) -> Option<LayerVisibility> {
+        file.and_then(|pdf_file| state.effective_visibility(pdf_file, id, Usage::View))
+            .or_else(|| state.visibility(id))
+    }
+
     /// Rebuilds the flattened [`LayerRow`] list from the current [`LayerState`].
     pub fn rebuild_rows(&mut self) {
         self.rows.clear();
@@ -558,6 +612,7 @@ impl LayersPanel {
         if state.layers().is_empty() {
             return;
         }
+        let file = self.file.as_ref();
         let locked: HashSet<ObjRef> = state
             .configuration()
             .map(|cfg| cfg.locked.iter().copied().collect())
@@ -566,7 +621,7 @@ impl LayersPanel {
         if let Some(cfg) = state.configuration()
             && !cfg.tree.is_empty()
         {
-            Self::flatten_nodes(state, &locked, &cfg.tree, 0, &mut self.rows);
+            Self::flatten_nodes(state, file, &locked, &cfg.tree, 0, &mut self.rows);
             return;
         }
         for layer in state.layers().layers() {
@@ -578,7 +633,7 @@ impl LayersPanel {
                     layer.name.clone()
                 },
                 id: Some(layer.id),
-                visibility: state.visibility(layer.id),
+                visibility: Self::layer_row_visibility(state, file, layer.id),
                 locked: locked.contains(&layer.id),
             });
         }
@@ -586,6 +641,7 @@ impl LayersPanel {
 
     fn flatten_nodes(
         state: &LayerState,
+        file: Option<&PdfFile>,
         locked: &HashSet<ObjRef>,
         nodes: &[LayerNode],
         depth: usize,
@@ -604,10 +660,10 @@ impl LayersPanel {
                         depth,
                         name,
                         id: Some(*id),
-                        visibility: state.visibility(*id),
+                        visibility: Self::layer_row_visibility(state, file, *id),
                         locked: locked.contains(id),
                     });
-                    Self::flatten_nodes(state, locked, children, depth + 1, out);
+                    Self::flatten_nodes(state, file, locked, children, depth + 1, out);
                 }
                 LayerNode::Label { text, children } => {
                     out.push(LayerRow {
@@ -617,7 +673,7 @@ impl LayersPanel {
                         visibility: None,
                         locked: false,
                     });
-                    Self::flatten_nodes(state, locked, children, depth + 1, out);
+                    Self::flatten_nodes(state, file, locked, children, depth + 1, out);
                 }
             }
         }
@@ -1567,7 +1623,7 @@ pub struct JsLogEntry {
     pub text: String,
 }
 
-/// Host bridging Acrobat `console` and viewer metadata into the sandboxed JS worker thread.
+/// Host bridging PDF `console` and viewer metadata into the sandboxed JS worker thread.
 struct ViewerJsHost {
     doc_name: String,
     doc_path: String,

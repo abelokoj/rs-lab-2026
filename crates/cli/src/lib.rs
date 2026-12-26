@@ -3,9 +3,9 @@
 //!
 //! All 20 `MuPDF` `mutool` subcommands (`draw`, `convert`, `clean`, `extract`, `info`, `pages`,
 //! `poster`, `show`, `create`, `merge`, `sign`, `audit`, `bake`, `recolor`, `trim`, `trace`,
-//! `grep`, `cmapdump`, `barcode`, `run`) and 3 `RuPDF` superset subcommands (`compare`,
-//! `validate`, `ocr`) are exposed through [`run_cli`] and [`run_cli_with_io`], while the
-//! streaming/banded printer rasterizer is exposed through [`run_muraster`] and
+//! `grep`, `cmapdump`, `barcode`, `run`) and 5 `RuPDF` superset subcommands (`compare`,
+//! `validate`, `ocr`, `form`, `attach`) are exposed through [`run_cli`] and [`run_cli_with_io`],
+//! while the streaming/banded printer rasterizer is exposed through [`run_muraster`] and
 //! [`run_muraster_with_io`].
 
 #![forbid(unsafe_code)]
@@ -597,7 +597,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         out
     }
 
-    /// Builds a minimal valid TrueType font file containing `.notdef` and `'A'` (solid rectangle).
+    /// Builds a minimal valid `TrueType` font file containing `.notdef` and `'A'` (solid rectangle).
     fn build_minimal_ttf(family: &str) -> Vec<u8> {
         fn pad4(mut v: Vec<u8>) -> Vec<u8> {
             while v.len() % 4 != 0 {
@@ -1613,5 +1613,777 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             partial_out.contains("BEFORE_THROW_LINE"),
             "print() output before throw must be flushed: out={partial_out:?}, err={throw_err:?}"
         );
+    }
+
+    #[test]
+    fn js_runtime_exposes_550_plus_functions_and_mirrors_mupdf_namespace() {
+        let script = r#"
+            var classes = [
+                "Buffer", "Matrix", "Rect", "Quad", "ColorSpace", "DefaultColorSpaces",
+                "DOM", "Path", "StrokeState", "Font", "Text", "Pixmap", "Image", "Shade",
+                "DisplayList", "Device", "DrawDevice", "DisplayListDevice", "StructuredText",
+                "Outline", "OutlineIterator", "Search", "Link", "Archive", "MultiArchive",
+                "TreeArchive", "Story", "DocumentWriter", "Document", "Page", "PDFDocument",
+                "PDFObject", "PDFPage", "PDFAnnotation", "PDFWidget", "PDFGraftMap",
+                "PDFPKCS7Signer"
+            ];
+            var totalFns = 0;
+            var missingNamespace = [];
+            for (var i = 0; i < classes.length; i++) {
+                var name = classes[i];
+                var ctor = globalThis[name];
+                if (typeof ctor !== "function" || mupdf[name] !== ctor) {
+                    missingNamespace.push(name);
+                    continue;
+                }
+                totalFns += 1;
+                var staticKeys = Object.getOwnPropertyNames(ctor);
+                for (var s = 0; s < staticKeys.length; s++) {
+                    var sk = staticKeys[s];
+                    if (sk !== "prototype" && sk !== "length" && sk !== "name" && typeof ctor[sk] === "function") {
+                        totalFns += 1;
+                    }
+                }
+                if (ctor.prototype) {
+                    var protoKeys = Object.getOwnPropertyNames(ctor.prototype);
+                    for (var p = 0; p < protoKeys.length; p++) {
+                        var pk = protoKeys[p];
+                        if (pk !== "constructor") {
+                            var desc = Object.getOwnPropertyDescriptor(ctor.prototype, pk);
+                            if (desc && typeof desc.value === "function") {
+                                totalFns += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            var globals = [
+                "print", "repr", "read", "readBuffer", "readFile", "write", "writeFile",
+                "load", "gc", "enableICC", "isICCEnabled", "setAA", "getAA", "setTextAA",
+                "getTextAA", "setGraphicsAA", "getGraphicsAA", "installLoadFontFunction",
+                "encodeBarcode", "decodeBarcode", "validate", "quit", "exit"
+            ];
+            for (var g = 0; g < globals.length; g++) {
+                if (typeof globalThis[globals[g]] === "function") {
+                    totalFns += 1;
+                } else {
+                    missingNamespace.push("global:" + globals[g]);
+                }
+            }
+            print("MISSING=" + missingNamespace.join(","));
+            print("TOTAL_FNS=" + totalFns);
+            totalFns;
+        "#;
+
+        let outcome = run_script("count.js", script, ScriptConfig::default())
+            .expect("introspection script succeeds");
+        assert!(
+            outcome.stdout.contains("MISSING=\n"),
+            "missing classes or globals: {}",
+            outcome.stdout
+        );
+        let count = outcome.last_value.as_i64().expect("numeric function count");
+        assert!(
+            count >= 550,
+            "expected >= 550 MuPDF-compatible JS functions, got {count} ({})",
+            outcome.stdout
+        );
+    }
+
+    #[test]
+    fn js_dom_default_colorspaces_archives_outline_iterator_and_search() {
+        let tmp = TempDir::new("js_new_classes");
+        let dom_xml_path = tmp.file("dom_saved.xml");
+        let pdf_path = tmp.file("indexed.pdf");
+
+        let script = r#"
+            // 1. DOM (all 21+ methods)
+            var dom = new DOM("<catalog><book id='b1'>First</book><book id='b2'>Second</book></catalog>");
+            var root = dom.root();
+            if (root.getTag() !== "catalog") throw new Error("bad root tag: " + root.getTag());
+            var b1 = root.find("book", "id", "b1");
+            var b2 = b1.findNext("book", "id", "b2");
+            if (!b1 || !b2 || b2.getAttribute("id") !== "b2") throw new Error("find/findNext failed");
+            b2.setAttribute("lang", "en");
+            if (b2.getAttribute("lang") !== "en") throw new Error("setAttribute failed");
+            b2.removeAttribute("lang");
+            if (b2.getAttribute("lang") !== null) throw new Error("removeAttribute failed");
+            var txtNode = b1.firstChild();
+            if (!txtNode.isText() || txtNode.getText() !== "First") throw new Error("text child failed");
+            if (root.lastChild().getAttribute("id") !== "b2") throw new Error("lastChild failed");
+            if (b1.nextSibling().getAttribute("id") !== "b2") throw new Error("nextSibling failed");
+            if (b2.previousSibling().getAttribute("id") !== "b1") throw new Error("previousSibling failed");
+            if (b1.parent().getTag() !== "catalog") throw new Error("parent failed");
+            var added = root.addChild("note");
+            added.addText("Appendix");
+            var pre = dom.createElement("header");
+            pre.appendChild(dom.createTextNode("Title"));
+            b1.insertBefore(pre);
+            var post = dom.createElement("footer");
+            b2.insertAfter(post);
+            var cloned = added.clone();
+            post.appendChild(cloned);
+            added.remove();
+            var xmlBuf = dom.toBuffer();
+            if (xmlBuf.asString().indexOf("<header>Title</header>") < 0) throw new Error("missing header in DOM XML");
+            dom.save(scriptArgs[0]);
+
+            // 2. DefaultColorSpaces (all 8 methods)
+            var dcs = new DefaultColorSpaces();
+            if (dcs.getDefaultGray().getNumberOfComponents() !== 1) throw new Error("bad default gray");
+            if (dcs.getDefaultRGB().getNumberOfComponents() !== 3) throw new Error("bad default rgb");
+            if (dcs.getDefaultCMYK().getNumberOfComponents() !== 4) throw new Error("bad default cmyk");
+            if (dcs.getOutputIntent() !== null) throw new Error("expected null initial output intent");
+            dcs.setDefaultGray(ColorSpace.DeviceGray);
+            dcs.setDefaultRGB(ColorSpace.DeviceRGB);
+            dcs.setDefaultCMYK(ColorSpace.DeviceCMYK);
+            dcs.setOutputIntent(ColorSpace.DeviceCMYK);
+            if (dcs.getOutputIntent().getNumberOfComponents() !== 4) throw new Error("setOutputIntent failed");
+
+            // 3. TreeArchive & MultiArchive
+            var t1 = new TreeArchive();
+            t1.add("alpha.txt", "Hello Alpha");
+            t1.add("drop.txt", "Temporary");
+            if (!t1.hasEntry("drop.txt") || t1.countEntries() !== 2) throw new Error("TreeArchive add failed");
+            t1.remove("drop.txt");
+            if (t1.hasEntry("drop.txt") || t1.countEntries() !== 1) throw new Error("TreeArchive remove failed");
+
+            var t2 = new TreeArchive();
+            t2.add("beta.txt", new Buffer("Hello Beta"));
+
+            var multi = new MultiArchive();
+            multi.mount(t1, "vol1/");
+            multi.mount(t2, "vol2");
+            if (multi.countEntries() !== 2) throw new Error("MultiArchive count failed: " + multi.countEntries());
+            if (!multi.hasEntry("vol1/alpha.txt") || !multi.hasEntry("vol2/beta.txt")) {
+                throw new Error("MultiArchive hasEntry failed: " + multi.listEntries().join(","));
+            }
+            if (multi.readEntry("vol2/beta.txt").asString() !== "Hello Beta") {
+                throw new Error("MultiArchive readEntry failed");
+            }
+
+            // 4. PDFDocument + OutlineIterator + Search
+            var pdf = new PDFDocument();
+            var f1 = pdf.addSimpleFont("Helvetica");
+            var res = pdf.newDictionary();
+            var fonts = pdf.newDictionary();
+            fonts.put("F1", f1);
+            res.put("Font", fonts);
+            var p1 = pdf.addPage([0, 0, 200, 100], 0, res, "BT /F1 12 Tf 10 60 Td (Alpha Searchable Token) Tj ET");
+            var p2 = pdf.addPage([0, 0, 200, 100], 0, res, "BT /F1 12 Tf 10 60 Td (Beta Second Token) Tj ET");
+            pdf.insertPage(-1, p1);
+            pdf.insertPage(-1, p2);
+
+            var it = pdf.outlineIterator();
+            it.insert({ title: "Part 1", page: 0, open: true });
+            it.reset();
+            if (!it.valid() || it.item().title !== "Part 1") throw new Error("OutlineIterator insert failed");
+            it.down();
+            it.insert({ title: "Child Link", uri: "https://example.org" });
+            it.up();
+            it.update({ title: "Part One Updated", page: 0, open: true });
+            it.next();
+            it.insert({ title: "Temporary Chapter", page: 1 });
+            it.reset();
+            it.next();
+            it.delete();
+            pdf.save(scriptArgs[1]);
+
+            var reopened = Document.openDocument(scriptArgs[1]);
+            var oit2 = reopened.outlineIterator();
+            if (!oit2.valid() || oit2.item().title !== "Part One Updated") {
+                throw new Error("persisted outline mismatch");
+            }
+            var searcher = new Search(reopened, "token", { ignoreCase: true });
+            var hits = searcher.search();
+            if (searcher.count() !== 2 || hits.length !== 2 || searcher.pageHits(1).length !== 1) {
+                throw new Error("Search hits mismatch: " + searcher.count());
+            }
+            print("ALL_NEW_CLASSES_OK");
+        "#;
+
+        let config = ScriptConfig {
+            file_access: FileAccess::AllowedDirs(vec![tmp.path.clone()]),
+            script_args: vec![dom_xml_path.clone(), pdf_path.clone()],
+            ..ScriptConfig::default()
+        };
+        let outcome = run_script("new_classes.js", script, config).expect("new classes script");
+        assert!(
+            outcome.stdout.contains("ALL_NEW_CLASSES_OK"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        let saved_xml = fs::read_to_string(&dom_xml_path).expect("read saved dom xml");
+        assert!(saved_xml.contains("<header>Title</header>"));
+    }
+
+    #[test]
+    fn js_display_list_device_annotations_widgets_signer_pdfdoc_and_barcodes() {
+        let tmp = TempDir::new("js_pdf_full");
+        let pfx_path = tmp.file("signer.pfx");
+        let signed_out = tmp.file("signed_widget.pdf");
+        let io_probe = tmp.file("probe.bin");
+        fs::write(&pfx_path, decode_base64_test(TEST_SIGNER_PFX_B64)).expect("write pfx");
+
+        let script = r#"
+            // 1. DisplayListDevice + global AA/ICC + readFile/writeFile
+            enableICC(false);
+            if (isICCEnabled() !== false) throw new Error("enableICC(false) failed");
+            enableICC(true);
+            setAA(4);
+            setTextAA(6);
+            if (getGraphicsAA() !== 4 || getTextAA() !== 6) throw new Error("AA getters failed");
+            setAA(8);
+
+            writeFile(scriptArgs[2], new Buffer("file-io-ok"));
+            if (readFile(scriptArgs[2]).asString() !== "file-io-ok") throw new Error("readFile/writeFile failed");
+
+            var dl = new DisplayList([0, 0, 100, 80]);
+            var dld = new DisplayListDevice(dl);
+            var p = new Path();
+            p.rect(10, 10, 60, 50);
+            dld.fillPath(p, false, Matrix.identity, ColorSpace.DeviceRGB, [0.2, 0.4, 0.8], 1.0);
+            dld.strokePath(p, new StrokeState({ lineWidth: 2 }), Matrix.identity, ColorSpace.DeviceRGB, [0, 0, 0], 1.0);
+            dld.close();
+            var dlPix = dl.toPixmap(Matrix.identity, ColorSpace.DeviceRGB, false);
+            if (dlPix.getWidth() !== 100 || dlPix.getHeight() !== 80) throw new Error("DisplayListDevice pixmap size mismatch");
+
+            // 2. Barcode encode/decode in JS
+            var qrPix = encodeBarcode("qrcode", "RUPDF-JS-BARCODE", { scale: 5, quietZone: 4 });
+            var decoded = decodeBarcode(qrPix);
+            if (decoded.length !== 1 || decoded[0].text !== "RUPDF-JS-BARCODE") {
+                throw new Error("JS barcode round-trip failed");
+            }
+
+            // 3. PDFDocument journal, FDF/XFDF, embedded files, portfolio, invoice, annotations, widgets & PKCS#7 signing
+            var doc = new PDFDocument();
+            doc.enableJournal();
+            doc.beginOperation("init-page");
+            var f1 = doc.addSimpleFont("Helvetica");
+            var res = doc.newDictionary();
+            var fonts = doc.newDictionary();
+            fonts.put("F1", f1);
+            res.put("Font", fonts);
+            var pObj = doc.addPage([0, 0, 300, 200], 0, res, "BT /F1 12 Tf 20 160 Td (Form and Annot Page) Tj ET");
+            doc.insertPage(-1, pObj);
+            doc.endOperation();
+            if (!doc.canUndo()) throw new Error("expected canUndo after operation");
+            doc.undo();
+            if (doc.countPages() !== 0 || !doc.canRedo()) throw new Error("undo failed");
+            doc.redo();
+            if (doc.countPages() !== 1) throw new Error("redo failed");
+
+            var page = doc.loadPage(0);
+            var annot = page.createAnnotation("Square");
+            annot.setRect([20, 20, 120, 70]);
+            annot.setContents("Box note");
+            annot.setAuthor("Tester");
+            annot.setModificationDateNow();
+            annot.setColor([1, 0, 0]);
+            annot.setInteriorColor([0, 1, 0]);
+            annot.setOpacity(0.8);
+            annot.setBorderWidth(2);
+            annot.setLineDashPattern([3, 2], 1);
+            if (annot.getType() !== "Square" || annot.getContents() !== "Box note" || annot.getAuthor() !== "Tester") {
+                throw new Error("PDFAnnotation getters failed");
+            }
+            if (annot.getLineDashCount() !== 2 || !annot.hasInteriorColor()) {
+                throw new Error("PDFAnnotation dash/interior failed");
+            }
+            annot.clearInteriorColor();
+            annot.clearLineDashPattern();
+            annot.eventEnter();
+            annot.eventExit();
+            annot.update();
+            var annotPm = annot.toPixmap();
+            if (annotPm.getWidth() < 1) throw new Error("annot.toPixmap failed");
+
+            var lineAnnot = page.createAnnotation("Line");
+            lineAnnot.setLine([10, 10], [80, 40]);
+            lineAnnot.setLineEndingStyles("OpenArrow", "ClosedArrow");
+            if (lineAnnot.getLineEndingStyles()[0] !== "OpenArrow") throw new Error("line endings failed");
+
+            var inkAnnot = page.createAnnotation("Ink");
+            inkAnnot.addInkListStroke([[10, 10], [20, 25], [35, 15]]);
+            if (inkAnnot.getInkListCount() !== 1 || inkAnnot.getInkListStrokeCount(0) !== 3) {
+                throw new Error("inkList failed");
+            }
+
+            // Widgets + FDF export/import
+            var txWidget = page.createWidget("Text", "customer_name", [20, 80, 180, 105]);
+            txWidget.setTextValue("Ada Lovelace");
+            txWidget.setEditingState(true);
+            if (!txWidget.editingState() || txWidget.getValue() !== "Ada Lovelace") {
+                throw new Error("PDFWidget text state failed");
+            }
+            var layout = txWidget.layoutTextWidget();
+            if (!layout || !Array.isArray(layout.lines)) throw new Error("layoutTextWidget failed");
+
+            var fdfBuf = doc.exportFDF();
+            txWidget.setTextValue("Changed");
+            doc.importFDF(fdfBuf);
+            var reloadedPage = doc.loadPage(0);
+            var widgets = reloadedPage.getWidgets();
+            if (widgets[0].getValue() !== "Ada Lovelace") {
+                throw new Error("FDF round-trip failed: " + widgets[0].getValue());
+            }
+
+            // Embedded files, portfolio, and Factur-X invoice
+            doc.addEmbeddedFile("readme.txt", "Attached readme", "text/plain", "Readme");
+            if (doc.countEmbeddedFiles() !== 1) throw new Error("addEmbeddedFile failed");
+            doc.setCollection("tile");
+            if (doc.getCollection().view !== "tile") throw new Error("setCollection failed");
+
+            var ciiXml = "<?xml version='1.0' encoding='UTF-8'?>" +
+                "<rsm:CrossIndustryInvoice xmlns:rsm='urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100' " +
+                "xmlns:ram='urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100'>" +
+                "<rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter>" +
+                "<ram:ID>urn:cen.eu:en16931:2017</ram:ID></ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>" +
+                "<rsm:ExchangedDocument><ram:ID>INV-2026-01</ram:ID></rsm:ExchangedDocument>" +
+                "<rsm:SupplyChainTradeTransaction><ram:ApplicableHeaderTradeSettlement>" +
+                "<ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>" +
+                "<ram:SpecifiedTradeSettlementHeaderMonetarySummation><ram:GrandTotalAmount>199.00</ram:GrandTotalAmount></ram:SpecifiedTradeSettlementHeaderMonetarySummation>" +
+                "</ram:ApplicableHeaderTradeSettlement></ram:SupplyChainTradeTransaction></rsm:CrossIndustryInvoice>";
+            doc.embedInvoice(ciiXml);
+            var inv = doc.getInvoice();
+            if (!inv || inv.invoiceNumber !== "INV-2026-01") throw new Error("embedInvoice/getInvoice failed");
+
+            // Signature widget + PDFPKCS7Signer
+            var sigPage = doc.loadPage(0);
+            var sigW = sigPage.createWidget("Signature", "SigField1", [20, 115, 180, 145]);
+            var signer = new PDFPKCS7Signer(scriptArgs[0], "testpass");
+            if (signer.maxDigestLen() < 1024 || !signer.checkCertificate()) {
+                throw new Error("PDFPKCS7Signer check failed");
+            }
+            if (signer.getSubject().indexOf("RuPDF Test Signer") < 0) {
+                throw new Error("PDFPKCS7Signer subject mismatch: " + signer.getSubject());
+            }
+            sigW.sign(signer);
+            doc.save(scriptArgs[1]);
+
+            var signedDoc = PDFDocument.openDocument(scriptArgs[1]);
+            if (signedDoc.countSignatures() !== 1) throw new Error("countSignatures failed");
+            var signedWidgets = signedDoc.loadPage(0).getWidgets();
+            var foundSig = null;
+            for (var w = 0; w < signedWidgets.length; w++) {
+                if (signedWidgets[w].getFieldType() === "Signature") foundSig = signedWidgets[w];
+            }
+            if (!foundSig || !foundSig.isSigned() || !foundSig.checkDigest() || foundSig.incrementalChangeSinceSigning()) {
+                throw new Error("signed widget digest check failed");
+            }
+            print("FULL_PDF_JS_OK");
+        "#;
+
+        let config = ScriptConfig {
+            file_access: FileAccess::AllowedDirs(vec![tmp.path.clone()]),
+            script_args: vec![pfx_path, signed_out.clone(), io_probe],
+            ..ScriptConfig::default()
+        };
+        let outcome = run_script("pdf_full.js", script, config).expect("pdf_full script");
+        assert!(
+            outcome.stdout.contains("FULL_PDF_JS_OK"),
+            "stdout: {}",
+            outcome.stdout
+        );
+        assert!(fs::metadata(&signed_out).expect("signed pdf").len() > 100);
+
+        // Test persistent multi-line REPL state (`run_repl_lines`) and `exit(code)`.
+        let repl_out = crate::script::run_repl_lines(
+            &["var acc = 19;", "acc + 23", "exit(5)", "acc = 999"],
+            ScriptConfig::default(),
+        )
+        .expect("repl lines");
+        assert_eq!(repl_out.exit_code, 5);
+        assert!(
+            repl_out.stdout.contains("42"),
+            "repl stdout: {}",
+            repl_out.stdout
+        );
+    }
+
+    #[test]
+    fn cli_draw_options_aa_pbm_diagnostics_muraster_grep_index_and_wrt15() {
+        use rupdf_pdf::interactive::{Appearances, FieldKind, FieldValue, FormEdit, WritePolicy};
+        use rupdf_pdf::syntax::write::{WriteOptions, save};
+        use rupdf_pdf::syntax::{Dict, Edit, File, Object, Stream};
+
+        let tmp = TempDir::new("cli_wave_d_parity");
+        let p1_txt = tmp.file("p1.txt");
+        let p2_txt = tmp.file("p2.txt");
+        let pdf = tmp.file("doc.pdf");
+
+        fs::write(
+            &p1_txt,
+            "%%MediaBox 0 0 120 80\n\
+             %%Font F1 Helvetica\n\
+             0.8 0.1 0.1 rg 10 10 50 40 re f\n\
+             BT /F1 12 Tf 10 60 Td (FirstPage needle-alpha) Tj ET\n",
+        )
+        .expect("write p1");
+        fs::write(
+            &p2_txt,
+            "%%MediaBox 0 0 120 80\n\
+             %%Font F1 Helvetica\n\
+             0.1 0.6 0.2 rg 15 15 60 40 re f\n\
+             BT /F1 12 Tf 10 60 Td (SecondPage needle-beta) Tj ET\n",
+        )
+        .expect("write p2");
+        let (code, _, err) = exec(&["create", "-o", &pdf, &p1_txt, &p2_txt]);
+        assert_eq!(code, EXIT_OK, "create stderr: {err}");
+
+        // 1. `draw -O quality=50` vs `quality=95` (`OUT-02`, `OUT-06`).
+        let jpg50 = tmp.file("q50.jpg");
+        let jpg95 = tmp.file("q95.jpg");
+        let (code, _, err) = exec(&["draw", "-O", "quality=50", "-o", &jpg50, &pdf, "1"]);
+        assert_eq!(code, EXIT_OK, "draw quality=50 stderr: {err}");
+        let (code, _, err) = exec(&["draw", "-O", "quality=95", "-o", &jpg95, &pdf, "1"]);
+        assert_eq!(code, EXIT_OK, "draw quality=95 stderr: {err}");
+        let len50 = fs::metadata(&jpg50).expect("jpg50").len();
+        let len95 = fs::metadata(&jpg95).expect("jpg95").len();
+        assert!(
+            len50 < len95,
+            "expected quality=50 ({len50} B) < quality=95 ({len95} B)"
+        );
+
+        // 2. `draw -A 4`, `-A 9` (cop), `-A 10` (app), and `-A 11` error (`OUT-09`).
+        let aa4_png = tmp.file("aa4.png");
+        let aa9_png = tmp.file("aa9.png");
+        let aa10_png = tmp.file("aa10.png");
+        assert_eq!(
+            exec(&["draw", "-A", "4", "-o", &aa4_png, &pdf, "1"]).0,
+            EXIT_OK
+        );
+        assert_eq!(
+            exec(&["draw", "-A", "9", "-o", &aa9_png, &pdf, "1"]).0,
+            EXIT_OK
+        );
+        assert_eq!(
+            exec(&["draw", "-A", "10", "-o", &aa10_png, &pdf, "1"]).0,
+            EXIT_OK
+        );
+        let (bad_aa_code, _, bad_aa_err) = exec(&["draw", "-A", "11", "-o", &aa4_png, &pdf, "1"]);
+        assert_eq!(
+            bad_aa_code, EXIT_USAGE,
+            "expected -A 11 usage error: {bad_aa_err}"
+        );
+
+        // 3. `draw -F pbm`, `draw -F pgm`, `draw -F pkm -c cmyk`, `-c mono`, `-N`, `-M 2` (`OUT-08`, `OUT-14`).
+        let pbm_path = tmp.file("out.pbm");
+        let pgm_path = tmp.file("out.pgm");
+        let pkm_path = tmp.file("out.pkm");
+        let mono_png = tmp.file("mono.png");
+        let spot_png = tmp.file("spot.png");
+
+        let (code, _, err) = exec(&["draw", "-F", "pbm", "-o", &pbm_path, &pdf, "1"]);
+        assert_eq!(code, EXIT_OK, "draw pbm stderr: {err}");
+        assert!(
+            fs::read(&pbm_path).expect("pbm").starts_with(b"P4\n"),
+            "expected binary PBM (P4) header"
+        );
+
+        let (code, _, err) = exec(&["draw", "-F", "pgm", "-o", &pgm_path, &pdf, "1"]);
+        assert_eq!(code, EXIT_OK, "draw pgm stderr: {err}");
+        assert!(
+            fs::read(&pgm_path).expect("pgm").starts_with(b"P5\n"),
+            "expected binary PGM (P5) header"
+        );
+
+        let (code, _, err) = exec(&[
+            "draw", "-F", "pkm", "-c", "cmyk", "-o", &pkm_path, &pdf, "1",
+        ]);
+        assert_eq!(code, EXIT_OK, "draw pkm stderr: {err}");
+        assert!(fs::metadata(&pkm_path).expect("pkm").len() > 16);
+
+        let (code, _, err) = exec(&["draw", "-c", "mono", "-o", &mono_png, &pdf, "1"]);
+        assert_eq!(code, EXIT_OK, "draw -c mono stderr: {err}");
+        assert!(
+            fs::read(&mono_png)
+                .expect("mono png")
+                .starts_with(b"\x89PNG")
+        );
+
+        let (code, _, err) = exec(&["draw", "-N", "-M", "2", "-o", &spot_png, &pdf, "1"]);
+        assert_eq!(code, EXIT_OK, "draw -N -M 2 stderr: {err}");
+
+        // 4. Incompatible flag rejection on Office output (`OUT-07`) and SVG `-w`/`-r` forwarding.
+        let docx_path = tmp.file("out.docx");
+        let (bad_tint_code, _, bad_tint_err) = exec(&[
+            "draw",
+            "--tint",
+            "000000,FFFFFF",
+            "-F",
+            "docx",
+            "-o",
+            &docx_path,
+            &pdf,
+        ]);
+        assert_eq!(
+            bad_tint_code, EXIT_USAGE,
+            "expected --tint on docx to fail with usage error: {bad_tint_err}"
+        );
+        let svg_scaled = tmp.file("scaled.svg");
+        let (code, _, err) = exec(&[
+            "draw",
+            "-w",
+            "240",
+            "-r",
+            "144",
+            "-F",
+            "svg",
+            "-o",
+            &svg_scaled,
+            &pdf,
+            "1",
+        ]);
+        assert_eq!(code, EXIT_OK, "draw svg -w -r stderr: {err}");
+        assert!(
+            fs::read_to_string(&svg_scaled)
+                .expect("svg")
+                .contains("width=\"240\"")
+        );
+
+        // 5. Unknown-option diagnostics emitted to stderr across `draw`, `convert`, and `muraster` (`OUT-10`),
+        //    plus `muraster -G 1.8 --overprint 0 -P` forwarding (`OUT-11`).
+        let typo_jpg = tmp.file("typo.jpg");
+        let (code, _, draw_warn) = exec(&["draw", "-O", "qualty=50", "-o", &typo_jpg, &pdf, "1"]);
+        assert_eq!(code, EXIT_OK, "draw typo stderr: {draw_warn}");
+        assert!(
+            draw_warn.contains("warning:")
+                && draw_warn.contains("qualty")
+                && draw_warn.contains("quality"),
+            "expected typo suggestion on draw stderr, got: {draw_warn:?}"
+        );
+
+        let conv_typo_jpg = tmp.file("conv_typo.jpg");
+        let (code, _, conv_warn) = exec(&[
+            "convert",
+            "-O",
+            "qualty=50",
+            "-o",
+            &conv_typo_jpg,
+            &pdf,
+            "1",
+        ]);
+        assert_eq!(code, EXIT_OK, "convert typo stderr: {conv_warn}");
+        assert!(
+            conv_warn.contains("warning:") && conv_warn.contains("quality"),
+            "expected typo suggestion on convert stderr, got: {conv_warn:?}"
+        );
+
+        let mur_out = tmp.file("mur.pwg");
+        let (code, _, mur_clean_err) = exec_muraster(&[
+            "-r",
+            "72",
+            "-G",
+            "1.8",
+            "--overprint",
+            "0",
+            "-P",
+            "-F",
+            "pwg",
+            "-o",
+            &mur_out,
+            &pdf,
+        ]);
+        assert_eq!(
+            code, EXIT_OK,
+            "muraster -G --overprint -P stderr: {mur_clean_err}"
+        );
+        assert!(
+            !mur_clean_err.contains("unknown option"),
+            "muraster flags must not emit unknown option warnings: {mur_clean_err:?}"
+        );
+
+        let mur_typo = tmp.file("mur_typo.jpg");
+        let (code, _, mur_warn) = exec_muraster(&[
+            "-r",
+            "72",
+            "-F",
+            "jpg",
+            "-O",
+            "qualty=60",
+            "-o",
+            &mur_typo,
+            &pdf,
+            "1",
+        ]);
+        assert_eq!(code, EXIT_OK, "muraster typo stderr: {mur_warn}");
+        assert!(
+            mur_warn.contains("warning:") && mur_warn.contains("quality"),
+            "expected typo suggestion on muraster stderr, got: {mur_warn:?}"
+        );
+
+        // 6. `grep --index <file>` + `--keep-lines` / `--keep-paragraphs` / `--keep-hyphens` (`TXT-02`, `TXT-04`).
+        let idx_file = tmp.file("doc.sidx");
+        let (code, grep_out_1, err) = exec(&[
+            "grep",
+            "--index",
+            &idx_file,
+            "--keep-lines",
+            "--keep-paragraphs",
+            "--keep-hyphens",
+            "--json",
+            "needle-beta",
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "grep build index stderr: {err}");
+        assert!(
+            fs::read(&idx_file)
+                .expect("read sidx")
+                .starts_with(b"RuPDFsi\x01"),
+            "expected persistent SearchIndex header"
+        );
+        let g1: Value = serde_json::from_str(&grep_out_1).expect("grep json 1");
+        assert_eq!(g1["total_matches"], 1);
+        assert_eq!(g1["files"][0]["matches"][0]["page"], 2);
+
+        let (code, grep_out_2, err) =
+            exec(&["grep", "--index", &idx_file, "--json", "needle-beta", &pdf]);
+        assert_eq!(code, EXIT_OK, "grep reuse index stderr: {err}");
+        let g2: Value = serde_json::from_str(&grep_out_2).expect("grep json 2");
+        assert_eq!(g2["total_matches"], 1);
+        assert_eq!(g2["files"][0]["matches"][0]["page"], 2);
+
+        // 7. `barcode -h` documents all BAR-17 flags.
+        let (code, bc_help, err) = exec(&["barcode", "-h"]);
+        assert_eq!(code, EXIT_OK, "barcode -h stderr: {err}");
+        for required_flag in [
+            "--addon",
+            "--eci",
+            "--checksum",
+            "--aztec",
+            "--dm-shape",
+            "--maxicode-mode",
+            "--pdf417-cols",
+            "--bar-height",
+            "--max",
+        ] {
+            assert!(
+                bc_help.contains(required_flag),
+                "barcode -h missing {required_flag}: {bc_help}"
+            );
+        }
+
+        // 8. CLI FDF import/export, Factur-X / ZUGFeRD invoice embedding, and PDF portfolio (`WRT-15`).
+        let form_src_pdf = tmp.file("form_src.pdf");
+        let form_dst_pdf = tmp.file("form_dst.pdf");
+        let form_updated_pdf = tmp.file("form_updated.pdf");
+        let exported_fdf = tmp.file("fields.fdf");
+
+        let make_form_pdf = |path: &str, value: Option<&str>| {
+            let mut edit = Edit::new(&File::empty());
+            let content_ref = edit.add(Stream::new(Dict::new(), Vec::new()));
+            let mut page_dict = Dict::new();
+            page_dict.set("Type", Object::name("Page"));
+            page_dict.set(
+                "MediaBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(200),
+                    Object::Int(120),
+                ],
+            );
+            page_dict.set("Contents", content_ref);
+            edit.insert_page(0, page_dict).expect("insert form page");
+            let mut looks = Appearances::new(rupdf_pdf::resource::LoaderOptions::default());
+            let field_id = FormEdit::new(&mut edit)
+                .create_field(
+                    0,
+                    "applicant.name",
+                    FieldKind::Text,
+                    rupdf_core::Rect::new(10.0, 20.0, 160.0, 45.0),
+                    &mut looks,
+                )
+                .expect("create text field");
+            if let Some(val) = value {
+                FormEdit::new(&mut edit)
+                    .set_value(
+                        field_id,
+                        &FieldValue::Text(val.to_owned()),
+                        WritePolicy::BypassReadOnly,
+                        &mut looks,
+                    )
+                    .expect("set field text");
+            }
+            looks.finish(&mut edit).expect("finish form appearances");
+            save(&edit.commit(), path, &WriteOptions::default()).expect("save form pdf");
+        };
+        make_form_pdf(&form_src_pdf, Some("Grace Hopper"));
+        make_form_pdf(&form_dst_pdf, None);
+
+        let (code, _, err) = exec(&["form", "--fdf", "-o", &exported_fdf, &form_src_pdf]);
+        assert_eq!(code, EXIT_OK, "form --fdf export stderr: {err}");
+        assert!(
+            fs::read(&exported_fdf)
+                .expect("read fdf")
+                .starts_with(b"%FDF-1.2"),
+            "expected %FDF-1.2 header"
+        );
+
+        let (code, imp_json, err) = exec(&[
+            "form",
+            "--fdf",
+            "--import",
+            &exported_fdf,
+            "-o",
+            &form_updated_pdf,
+            "--json",
+            &form_dst_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "form --fdf import stderr: {err}");
+        let imp_j: Value = serde_json::from_str(&imp_json).expect("import json");
+        assert_eq!(imp_j["fields_updated"], 1);
+        let (code, show_form_out, err) = exec(&["show", &form_updated_pdf, "form"]);
+        assert_eq!(code, EXIT_OK, "show form stderr: {err}");
+        assert!(
+            show_form_out.contains("Grace Hopper"),
+            "expected imported FDF field value, got: {show_form_out}"
+        );
+
+        // Attach file + embed Factur-X invoice + set portfolio layout (`attach` and `info`).
+        let invoice_xml = tmp.file("factur-x.xml");
+        let note_file = tmp.file("notes.txt");
+        let portfolio_pdf = tmp.file("portfolio.pdf");
+        fs::write(&note_file, "Portfolio attachment payload").expect("write note");
+        fs::write(
+            &invoice_xml,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <rsm:CrossIndustryInvoice xmlns:rsm=\"urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100\" \
+             xmlns:ram=\"urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100\">\
+             <rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter>\
+             <ram:ID>urn:cen.eu:en16931:2017</ram:ID></ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>\
+             <rsm:ExchangedDocument><ram:ID>INV-CLI-900</ram:ID></rsm:ExchangedDocument>\
+             <rsm:SupplyChainTradeTransaction><ram:ApplicableHeaderTradeSettlement>\
+             <ram:InvoiceCurrencyCode>USD</ram:InvoiceCurrencyCode>\
+             <ram:SpecifiedTradeSettlementHeaderMonetarySummation><ram:GrandTotalAmount>450.00</ram:GrandTotalAmount></ram:SpecifiedTradeSettlementHeaderMonetarySummation>\
+             </ram:ApplicableHeaderTradeSettlement></rsm:SupplyChainTradeTransaction></rsm:CrossIndustryInvoice>",
+        )
+        .expect("write invoice xml");
+
+        let (code, attach_out, err) = exec(&[
+            "attach",
+            "--add",
+            &note_file,
+            "--embed-invoice",
+            &invoice_xml,
+            "--portfolio",
+            "tile",
+            "-o",
+            &portfolio_pdf,
+            "--json",
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "attach stderr: {err}");
+        let att_j: Value = serde_json::from_str(&attach_out).expect("attach json");
+        assert_eq!(att_j["portfolio"]["view"], "tile");
+        assert_eq!(att_j["invoice"]["invoice_number"], "INV-CLI-900");
+
+        let (code, info_port_out, err) = exec(&["info", "-Z", "--json", &portfolio_pdf]);
+        assert_eq!(code, EXIT_OK, "info -Z portfolio stderr: {err}");
+        let info_p: Value = serde_json::from_str(&info_port_out).expect("info portfolio json");
+        assert_eq!(info_p["portfolio"]["view"], "tile");
+        assert_eq!(info_p["invoice"]["invoice_number"], "INV-CLI-900");
+        assert_eq!(info_p["invoice"]["grand_total"], "450.00");
     }
 }

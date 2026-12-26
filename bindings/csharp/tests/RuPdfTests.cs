@@ -100,6 +100,121 @@ public sealed class RuPdfTests
 
         using var sigs = pdf.VerifySignatures();
         Assert.Equal(0, sigs.Count);
+        Assert.Equal("[]", pdf.VerifySignaturesJson());
+    }
+
+    [Fact]
+    public void FullPdfProtectionAnnotationsFdfLayersAttachmentsInvoiceAndPhotoTools()
+    {
+        using var pdf = new PdfDocument();
+        pdf.InsertBlankPage(0, 300, 200);
+
+        using var annot = pdf.CreateAnnotation(0, "Square", new Rect(10, 10, 90, 60), "Draft", "Alice");
+        pdf.SetAnnotationAuthor(annot, "Bob");
+        Assert.Equal("Bob", annot.Author);
+        pdf.SetAnnotationColor(annot, new float[] { 1f, 0.2f, 0f });
+        Assert.Equal(3, annot.Color.Length);
+        pdf.SetAnnotationInteriorColor(annot, new float[] { 0.9f, 0.95f, 1f });
+        pdf.SetAnnotationOpacity(annot, 0.7f);
+        Assert.Equal(0.7f, annot.Opacity, 2);
+        pdf.SetAnnotationBorderWidth(annot, 2f);
+        Assert.Equal(2f, annot.BorderWidth, 2);
+        pdf.SetAnnotationFlags(annot, 4u);
+        Assert.Equal(4u, annot.Flags);
+        pdf.SetAnnotationRect(annot, new Rect(15, 15, 105, 70));
+        pdf.UpdateAnnotation(annot);
+
+        using var field = pdf.CreateWidget(0, "doc.ref", "text", new Rect(20, 120, 200, 146));
+        pdf.SetWidgetValue(field, "REF-42");
+        string xfdf = pdf.ExportXfdf();
+        byte[] fdf = pdf.ExportFdf();
+        Assert.NotEmpty(fdf);
+
+        pdf.SetWidgetValue(field, "CHANGED");
+        pdf.ImportXfdf(xfdf);
+        using (var restored = pdf.FindWidget("doc.ref"))
+        {
+            Assert.Equal("REF-42", restored.Value);
+        }
+
+        pdf.SetWidgetValue(field, "CHANGED-2");
+        pdf.ImportFdf(fdf);
+        using (var restoredFdf = pdf.FindWidget("doc.ref"))
+        {
+            Assert.Equal("REF-42", restoredFdf.Value);
+        }
+
+        pdf.Bake(annotations: true, forms: true);
+        Assert.Equal(0, pdf.GetAnnotationCount(0));
+        Assert.Equal(0, pdf.WidgetCount);
+
+        byte[] payload = Encoding.UTF8.GetBytes("portfolio attachment");
+        pdf.AddEmbeddedFile("notes.txt", payload, "text/plain", "Test attachment");
+        Assert.Equal(1, pdf.EmbeddedFileCount);
+        Assert.Equal("notes.txt", pdf.GetEmbeddedFileName(0));
+        Assert.Equal(payload, pdf.ExtractEmbeddedFile("notes.txt"));
+        pdf.SetCollection("details", "notes.txt");
+        pdf.DeleteEmbeddedFile("notes.txt");
+        Assert.Equal(0, pdf.EmbeddedFileCount);
+
+        Assert.Null(pdf.ExtractInvoice());
+        byte[] invoiceXml = Encoding.UTF8.GetBytes(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<rsm:CrossIndustryInvoice xmlns:rsm=\"urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100\" " +
+            "xmlns:ram=\"urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100\">" +
+            "<rsm:ExchangedDocument><ram:ID>CS-INV-77</ram:ID></rsm:ExchangedDocument>" +
+            "</rsm:CrossIndustryInvoice>");
+        pdf.EmbedInvoice(invoiceXml, "factur-x", "EN 16931");
+        string? extractedInv = pdf.ExtractInvoice();
+        Assert.NotNull(extractedInv);
+        Assert.Contains("CS-INV-77", extractedInv);
+
+        pdf.SetOutlineJson("[{\"title\":\"Page One\",\"page\":0,\"open\":true}]");
+        pdf.AddOcrLayerJson(0, "[{\"text\":\"CSHARPOCR\",\"rect\":[10,20,120,38]}]");
+        using (var snap = pdf.ToDocument())
+        {
+            Assert.Single(snap.GetOutline());
+            Assert.NotEmpty(snap.Search("CSHARPOCR"));
+        }
+
+        using var second = new PdfDocument();
+        second.InsertBlankPage(0, 200, 200);
+        pdf.MergeFrom(second);
+        Assert.Equal(2, pdf.PageCount);
+        pdf.MovePage(0, 1);
+        pdf.Deduplicate();
+        pdf.SubsetFonts();
+        pdf.RewriteImages(150f, 80);
+        pdf.Recolor("gray");
+        pdf.Trim("crop");
+        pdf.Poster(2, 1);
+        Assert.Equal(4, pdf.PageCount);
+        Assert.Contains("\"total_objects\":", pdf.AuditJson(5));
+
+        // Redaction verification on SamplePdf
+        using var sampleDoc = Document.OpenBytes(SamplePdf, "sample.pdf");
+        using var samplePdf = PdfDocument.FromDocument(sampleDoc);
+        samplePdf.RedactRects(0, new[] { new Rect(0, 0, 200, 100) }, "REDACTED");
+        using (var redactedDoc = samplePdf.ToDocument())
+        using (var rPage = redactedDoc.LoadPage(0))
+        using (var rText = rPage.ExtractText())
+        {
+            Assert.DoesNotContain("Hello", rText.ToString());
+        }
+
+        // Photo tools: Deskew & Autowarp
+        byte[] photoSvg = Encoding.UTF8.GetBytes(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"160\">" +
+            "<rect width=\"240\" height=\"160\" fill=\"#101010\"/>" +
+            "<rect x=\"30\" y=\"20\" width=\"180\" height=\"120\" fill=\"#ffffff\"/></svg>");
+        using var photoDoc = Document.OpenBytes(photoSvg, "photo.svg");
+        using var photoPage = photoDoc.LoadPage(0);
+        using var photoPix = photoPage.Render(72f);
+        using var deskewed = photoPix.Deskew();
+        Assert.True(deskewed.Width > 0);
+        using var warped = photoPix.Autowarp();
+        Assert.NotNull(warped);
+        Assert.True(warped!.Width > 50);
     }
 
     [Fact]

@@ -172,8 +172,17 @@ impl Edit {
     /// Finishes the edit and returns the new snapshot.
     #[must_use]
     pub fn commit(self) -> File {
+        if !self.base.is_same_snapshot(&self.work) && !self.base.permissions().can_modify() {
+            warn_restricted_modification(&self.work);
+        }
         self.work
     }
+}
+
+pub(crate) fn warn_restricted_modification(file: &File) {
+    file.diagnostics().warn(
+        "document has restrictive /P permission bits disallowing modification; proceeding permissively",
+    );
 }
 
 /// One state of the document, and the name of the operation that led to it.
@@ -232,6 +241,9 @@ impl History {
     pub fn commit(&mut self, edit: Edit) -> Result<&File, SyntaxError> {
         if !edit.base.is_same_snapshot(self.current()) {
             return Err(SyntaxError::StaleEdit);
+        }
+        if !edit.base.is_same_snapshot(&edit.work) && !edit.base.permissions().can_modify() {
+            warn_restricted_modification(&edit.work);
         }
         match edit.kind {
             StepKind::Named(name) => {
@@ -637,5 +649,56 @@ mod tests {
         let file = File::open(written.into(), &open).expect("opens");
         let loaded = History::load(file, &saved).expect("loads");
         assert_eq!(loaded.undo_name(), Some("hidden name"));
+    }
+
+    #[test]
+    fn editing_and_saving_restricted_permissions_pdf_records_non_blocking_warning() {
+        use crate::syntax::Permissions;
+
+        let settings = EncryptionSettings {
+            user_password: "user".into(),
+            owner_password: "owner".into(),
+            permissions: Permissions::PRINT,
+            ..EncryptionSettings::default()
+        };
+        let encrypted = write(
+            &File::empty(),
+            &WriteOptions {
+                encryption: EncryptionChange::Set(settings),
+                ..WriteOptions::default()
+            },
+        )
+        .expect("encrypt restricted file");
+
+        let user_file = File::open(
+            encrypted.into(),
+            &OpenOptions {
+                password: Some("user".into()),
+                ..OpenOptions::default()
+            },
+        )
+        .expect("open with user password");
+        assert!(!user_file.permissions().can_modify());
+        let _ = user_file.diagnostics().take();
+
+        // Committing a modification succeeds permissively and records a diagnostic warning.
+        let mut edit = Edit::new(&user_file);
+        let added = edit.add(42);
+        let modified = edit.commit();
+        assert_eq!(modified.object(added).as_int(), Some(42));
+        let edit_warnings = modified.diagnostics().take();
+        assert!(
+            edit_warnings.iter().any(|w| w.contains("/P")),
+            "expected restrictive /P diagnostic warning on edit, got {edit_warnings:?}"
+        );
+
+        // Writing the modified restricted file also succeeds permissively and records a warning.
+        let saved_bytes = write(&modified, &WriteOptions::default()).expect("permissive save");
+        assert!(!saved_bytes.is_empty());
+        let write_warnings = modified.diagnostics().take();
+        assert!(
+            write_warnings.iter().any(|w| w.contains("/P")),
+            "expected restrictive /P diagnostic warning on write, got {write_warnings:?}"
+        );
     }
 }

@@ -55,42 +55,146 @@ pub(super) fn write_selection(
     Ok(())
 }
 
+/// Tracks nested list item depth from structure `<L>` ancestry and visual indentation.
+#[derive(Default)]
+pub(super) struct ListDepthTracker {
+    indents: Vec<f32>,
+}
+
+impl ListDepthTracker {
+    pub(super) fn reset(&mut self) {
+        self.indents.clear();
+    }
+
+    pub(super) fn depth(
+        &mut self,
+        page: &TextPage,
+        block: &TextBlock,
+        extra_list_ancestors: usize,
+    ) -> usize {
+        let tag_depth = list_tag_depth(page, block).max(extra_list_ancestors);
+        let Some(first_line) = page.block_lines(block).first() else {
+            return tag_depth;
+        };
+        let is_rtl = page
+            .line_chars(first_line)
+            .first()
+            .is_some_and(|ch| ch.bidi_level % 2 == 1);
+        let edge = if is_rtl {
+            -first_line.bbox.x1
+        } else {
+            first_line.bbox.x0
+        };
+        let step = 0.75 * first_line.size.max(8.0);
+        while self
+            .indents
+            .last()
+            .is_some_and(|&prev| edge < prev - step * 0.5)
+        {
+            self.indents.pop();
+        }
+        if self.indents.is_empty() {
+            self.indents.push(edge);
+        } else if let Some(&last) = self.indents.last()
+            && edge > last + step
+        {
+            self.indents.push(edge);
+        }
+        let visual_depth = self.indents.len().saturating_sub(1);
+        tag_depth.max(visual_depth)
+    }
+}
+
+fn list_tag_depth(page: &TextPage, block: &TextBlock) -> usize {
+    let mut current = page
+        .block_lines(block)
+        .iter()
+        .flat_map(|line| page.line_chars(line))
+        .find_map(|ch| ch.structure);
+    let mut lists = 0_usize;
+    while let Some(id) = current {
+        let Some(element) = page.structure(id) else {
+            break;
+        };
+        if element.role == Some(StructureRole::List) || element.name.as_ref() == "L" {
+            lists += 1;
+        }
+        current = element.parent;
+    }
+    lists.saturating_sub(1)
+}
+
+fn close_open_lists(out: &mut dyn Write, open_lists: &mut Vec<&'static str>) -> io::Result<()> {
+    while let Some(tag) = open_lists.pop() {
+        writeln!(out, "</li>\n</{tag}>")?;
+    }
+    Ok(())
+}
+
 fn write_blocks(
     out: &mut dyn Write,
     page: &TextPage,
     blocks: &[Block],
     options: &OutputOptions,
 ) -> io::Result<()> {
-    // The list that is still open.
-    let mut list: Option<&str> = None;
+    let mut open_lists: Vec<&'static str> = Vec::new();
+    let mut list_tracker = ListDepthTracker::default();
+    write_blocks_in_scope(
+        out,
+        page,
+        blocks,
+        options,
+        0,
+        &mut open_lists,
+        &mut list_tracker,
+    )?;
+    close_open_lists(out, &mut open_lists)
+}
+
+fn write_blocks_in_scope(
+    out: &mut dyn Write,
+    page: &TextPage,
+    blocks: &[Block],
+    options: &OutputOptions,
+    list_ancestors: usize,
+    open_lists: &mut Vec<&'static str>,
+    list_tracker: &mut ListDepthTracker,
+) -> io::Result<()> {
     for block in blocks {
-        let item = match &block.content {
-            BlockContent::Text(text) if text.role == TextRole::ListItem => Some(text),
-            // Vectors are not written, so they do not end a list either.
+        match &block.content {
             BlockContent::Vector(_) => continue,
-            _ => None,
-        };
-        let marker = item.and_then(|text| marker_of(page, text));
-        let needed = item.map(|_| match marker {
-            Some((ListMarker::Number(_), _)) => "ol",
-            _ => "ul",
-        });
-        if list != needed {
-            if let Some(name) = list {
-                writeln!(out, "</{name}>")?;
+            BlockContent::Text(text) if text.role == TextRole::ListItem => {
+                let marker = marker_of(page, text);
+                let kind = match marker {
+                    Some((ListMarker::Number(_), _)) => "ol",
+                    _ => "ul",
+                };
+                let raw_depth = list_tracker.depth(page, text, list_ancestors.saturating_sub(1));
+                let target_depth = raw_depth.min(open_lists.len());
+                while open_lists.len() > target_depth + 1 {
+                    if let Some(inner) = open_lists.pop() {
+                        writeln!(out, "</li>\n</{inner}>")?;
+                    }
+                }
+                if open_lists.len() == target_depth + 1 {
+                    if open_lists[target_depth] == kind {
+                        writeln!(out, "</li>")?;
+                    } else {
+                        let old = open_lists[target_depth];
+                        writeln!(out, "</li>\n</{old}>\n<{kind}>")?;
+                        open_lists[target_depth] = kind;
+                    }
+                } else {
+                    if target_depth > 0 {
+                        writeln!(out)?;
+                    }
+                    writeln!(out, "<{kind}>")?;
+                    open_lists.push(kind);
+                }
+                write_open_item(out, page, text, marker)?;
             }
-            if let Some(name) = needed {
-                writeln!(out, "<{name}>")?;
-            }
-            list = needed;
-        }
-        match (&block.content, item) {
-            (_, Some(item)) => write_item(out, page, item, marker)?,
-            (BlockContent::Text(text), None) => write_text(out, page, text)?,
-            (BlockContent::Image(block), None) => write_image(out, page, block, options)?,
-            (BlockContent::Grid(table), None) => write_table(out, page, table)?,
-            (BlockContent::Structure(structure), None) => {
-                let name = match structure.role {
+            BlockContent::Structure(structure) => {
+                let wrapper = match structure.role {
                     Some(StructureRole::Art) => Some("article"),
                     Some(StructureRole::Sect) => Some("section"),
                     Some(StructureRole::Aside) => Some("aside"),
@@ -100,19 +204,53 @@ fn write_blocks(
                     }
                     _ => None,
                 };
-                if let Some(name) = name {
+                let is_list =
+                    structure.role == Some(StructureRole::List) || structure.name.as_ref() == "L";
+                if let Some(name) = wrapper {
+                    close_open_lists(out, open_lists)?;
+                    list_tracker.reset();
                     writeln!(out, "<{name}>")?;
-                }
-                write_blocks(out, page, &structure.children, options)?;
-                if let Some(name) = name {
+                    let mut inner_lists = Vec::new();
+                    let mut inner_tracker = ListDepthTracker::default();
+                    write_blocks_in_scope(
+                        out,
+                        page,
+                        &structure.children,
+                        options,
+                        0,
+                        &mut inner_lists,
+                        &mut inner_tracker,
+                    )?;
+                    close_open_lists(out, &mut inner_lists)?;
                     writeln!(out, "</{name}>")?;
+                } else {
+                    write_blocks_in_scope(
+                        out,
+                        page,
+                        &structure.children,
+                        options,
+                        list_ancestors + usize::from(is_list),
+                        open_lists,
+                        list_tracker,
+                    )?;
                 }
             }
-            (BlockContent::Vector(_), None) => {}
+            BlockContent::Text(text) => {
+                close_open_lists(out, open_lists)?;
+                list_tracker.reset();
+                write_text(out, page, text)?;
+            }
+            BlockContent::Image(block) => {
+                close_open_lists(out, open_lists)?;
+                list_tracker.reset();
+                write_image(out, page, block, options)?;
+            }
+            BlockContent::Grid(table) => {
+                close_open_lists(out, open_lists)?;
+                list_tracker.reset();
+                write_table(out, page, table)?;
+            }
         }
-    }
-    if let Some(name) = list {
-        writeln!(out, "</{name}>")?;
     }
     Ok(())
 }
@@ -123,7 +261,7 @@ pub(super) fn marker_of(page: &TextPage, text: &TextBlock) -> Option<(ListMarker
     list_marker(page.line_chars(first).iter().map(|ch| ch.c))
 }
 
-fn write_item(
+fn write_open_item(
     out: &mut dyn Write,
     page: &TextPage,
     item: &TextBlock,
@@ -138,11 +276,7 @@ fn write_item(
         None => (String::new(), 0),
     };
     let text = text.get(skipped..).unwrap_or_default();
-    writeln!(
-        out,
-        "<li{attributes}>{}</li>",
-        inline(text, Style::default())
-    )
+    write!(out, "<li{attributes}>{}", inline(text, Style::default()))
 }
 
 fn write_text(out: &mut dyn Write, page: &TextPage, block: &TextBlock) -> io::Result<()> {

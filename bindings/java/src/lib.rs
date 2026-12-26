@@ -9,8 +9,10 @@
 
 pub mod convert;
 pub mod doc;
+pub mod dom_ext;
 pub mod error;
 pub mod graphics;
 pub mod handles;
 pub mod pdf;
+pub mod pdf_annot;
 pub mod stext;
