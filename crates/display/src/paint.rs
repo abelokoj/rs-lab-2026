@@ -141,6 +141,12 @@ impl Paint {
         Self::new(ColorSpace::device_rgb(), [red, green, blue])
     }
 
+    /// Creates an opaque device CMYK paint with components from 0 to 1.
+    #[must_use]
+    pub fn cmyk(cyan: f32, magenta: f32, yellow: f32, black: f32) -> Self {
+        Self::new(ColorSpace::device_cmyk(), [cyan, magenta, yellow, black])
+    }
+
     /// Returns this paint with the given opacity.
     #[must_use]
     pub fn with_alpha(mut self, alpha: f32) -> Self {

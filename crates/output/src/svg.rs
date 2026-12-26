@@ -677,9 +677,9 @@ impl SvgBuilder {
     }
 
     fn write_links(&mut self, links: &[Link], resolve: impl Fn(usize) -> Option<String>) {
-        let page_map = self.context.page_map();
+        let page_map: Option<Vec<usize>> = self.context.page_map().map(<[usize]>::to_vec);
         for link in links {
-            let Some(href) = resolve_link_href(&link.target, page_map, &resolve) else {
+            let Some(href) = resolve_link_href(&link.target, page_map.as_deref(), &resolve) else {
                 continue;
             };
             let title = link

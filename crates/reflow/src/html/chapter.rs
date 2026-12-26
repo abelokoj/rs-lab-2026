@@ -18,8 +18,8 @@ use super::dom::{Dom, NodeId};
 use super::layout::{self, Fragment, Room, Strip};
 use super::marks::{Mark, Marks};
 use super::pages::{
-    Cursor, FOOTNOTE_GAP_ABOVE, FOOTNOTE_GAP_BELOW, FOOTNOTE_ITEM_GAP, FOOTNOTE_RULE_HEIGHT,
-    FootnoteEntry, Slice, Slicer,
+    Cursor, FOOTNOTE_GAP_BELOW, FOOTNOTE_ITEM_GAP, FOOTNOTE_RULE_HEIGHT, FootnoteEntry, Slice,
+    Slicer,
 };
 use super::paint::{Painter, View};
 use super::parse::{self, Parsed};

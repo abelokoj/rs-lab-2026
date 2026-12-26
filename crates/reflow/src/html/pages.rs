@@ -23,7 +23,7 @@ const AVOIDED: Penalty = 2;
 const BESIDE: Penalty = 3;
 
 /// Space between main page content and the footnote separator rule, in points.
-pub(super) const FOOTNOTE_GAP_ABOVE: f32 = 6.0;
+const FOOTNOTE_GAP_ABOVE: f32 = 6.0;
 
 /// Thickness of the thin footnote separator rule, in points.
 pub(super) const FOOTNOTE_RULE_HEIGHT: f32 = 0.5;
@@ -95,7 +95,7 @@ pub(super) struct Window {
     pub(super) bottom: f32,
     /// Where `top` is on the page.
     pub(super) offset: f32,
-    shown: f32,
+    pub(super) shown: f32,
     /// Units taller than this are cut.
     room: f32,
 }

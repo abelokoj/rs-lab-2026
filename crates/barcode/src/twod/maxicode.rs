@@ -865,33 +865,33 @@ fn decode_message_codewords(
         let cw = usize::from(codewords[i] & 0x3F);
         let tok = SETS[set][cw];
         match tok {
-            SetToken::LatchA => {
+            LatchA => {
                 set = 0;
                 shift = -1;
             }
-            SetToken::LatchB => {
+            LatchB => {
                 set = 1;
                 shift = -1;
             }
-            SetToken::Shift(target) => {
+            Shift(target) => {
                 last_set = set;
                 set = target;
                 shift = 1;
             }
-            SetToken::TwoShiftA => {
+            TwoShiftA => {
                 last_set = set;
                 set = 0;
                 shift = 2;
             }
-            SetToken::ThreeShiftA => {
+            ThreeShiftA => {
                 last_set = set;
                 set = 0;
                 shift = 3;
             }
-            SetToken::Lock => {
+            Lock => {
                 shift = -1;
             }
-            SetToken::Ns => {
+            Ns => {
                 if i + 5 >= end {
                     return None;
                 }
@@ -904,7 +904,7 @@ fn decode_message_codewords(
                 let formatted = format!("{ns_val:09}");
                 seg_bytes.extend_from_slice(formatted.as_bytes());
             }
-            SetToken::Eci => {
+            Eci => {
                 i += 1;
                 let b1 = u32::from(*codewords.get(i)? & 0x3F);
                 let val = if (b1 & 0x20) == 0 {
@@ -940,11 +940,11 @@ fn decode_message_codewords(
                     first_eci = Some(val);
                 }
             }
-            SetToken::Pad => {
+            Pad => {
                 // Mid-stream PAD acts as space only if non-pad data follows; trailing PADs are stripped.
                 trailing_pads += 1;
             }
-            SetToken::Byte(b) => {
+            B(b) => {
                 if trailing_pads > 0 {
                     // Preserve any interior pad placeholders if real bytes follow.
                     trailing_pads = 0;
@@ -1106,11 +1106,11 @@ pub(crate) fn decode_maxicode_grid(
     // 2. Secondary EVEN and ODD RS decode over GF(64) (62 codewords per stream).
     let mut even_stream = Vec::with_capacity(62);
     let mut odd_stream = Vec::with_capacity(62);
-    for idx in 20..144 {
+    for (idx, &cw) in codewords.iter().enumerate().take(144).skip(20) {
         if idx.is_multiple_of(2) {
-            even_stream.push(codewords[idx]);
+            even_stream.push(cw);
         } else {
-            odd_stream.push(codewords[idx]);
+            odd_stream.push(cw);
         }
     }
     errors_corrected += gf256_decode(&field, &mut even_stream, sec_ec_per_stream).ok()?;

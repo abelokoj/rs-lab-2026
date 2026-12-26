@@ -192,7 +192,7 @@ impl DisplayList {
             let Some(entry) = self.entries.get(index) else {
                 break;
             };
-            if *sent % CANCEL_INTERVAL == 0 {
+            if (*sent).is_multiple_of(CANCEL_INTERVAL) {
                 options.cancel.check()?;
             }
             *sent += 1;
