@@ -140,7 +140,8 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_cookieMetrics<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Updates `Cookie` counters (`0`=setProgress, `1`=setProgressMax, `2`=setIncomplete, `3`=addErrors, `4`=reset).
+/// Updates `Cookie` counters (`0`=setIncomplete, `1`=setProgress, `2`=setProgressMax,
+/// `3`=setErrorCount, `4`=incrementErrorCount, `5`=reset).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_cookieUpdate<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -153,13 +154,14 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_cookieUpdate<'local>(
         .with_env(|_env| -> BindingResult<()> {
             let cookie = global_handles().cookie(handle)?;
             match op {
-                0 => cookie.progress.store(value, Ordering::Relaxed),
-                1 => cookie.progress_max.store(value, Ordering::Relaxed),
-                2 => cookie.incomplete.store(value != 0, Ordering::Relaxed),
-                3 => {
-                    cookie.errors.fetch_add(value, Ordering::Relaxed);
-                }
+                0 => cookie.incomplete.store(value != 0, Ordering::Relaxed),
+                1 => cookie.progress.store(value, Ordering::Relaxed),
+                2 => cookie.progress_max.store(value, Ordering::Relaxed),
+                3 => cookie.errors.store(value, Ordering::Relaxed),
                 4 => {
+                    cookie.errors.fetch_add(1, Ordering::Relaxed);
+                }
+                5 => {
                     cookie.incomplete.store(false, Ordering::Relaxed);
                     cookie.progress.store(0, Ordering::Relaxed);
                     cookie.progress_max.store(0, Ordering::Relaxed);

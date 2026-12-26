@@ -294,6 +294,10 @@ public sealed class Document : IDisposable, IEnumerable<Page>
         return SearchHit.ReadAll(hits);
     }
 
+    /// <summary>Alias for <see cref="SearchAll"/> searching all pages in parallel for <paramref name="needle"/>.</summary>
+    public IReadOnlyList<SearchHit> Search(string needle, string? options = null) =>
+        SearchAll(needle, options);
+
     /// <summary>Converts this document to <paramref name="outPath"/>.</summary>
     public unsafe void ConvertToPath(string outPath, string? format = null, string? options = null, int[]? pages = null)
     {

@@ -2123,9 +2123,12 @@ fn register_pdf_document(
         })
         .method("poster", 3, |this, scope, args| {
             let (x_div, y_div, overlap, rtl, btt) = if let Value::Object(obj) = arg(args, 0) {
-                let x = val_to_usize(scope, &scope.get(obj, "x")?, 1)?.max(1) as u32;
-                let y = val_to_usize(scope, &scope.get(obj, "y")?, 1)?.max(1) as u32;
-                let ov = val_to_f32(scope, &scope.get(obj, "overlap")?, 0.0)?.max(0.0);
+                let x_val = scope.get(obj, "x")?;
+                let y_val = scope.get(obj, "y")?;
+                let ov_val = scope.get(obj, "overlap")?;
+                let x = val_to_usize(scope, &x_val, 1)?.max(1) as u32;
+                let y = val_to_usize(scope, &y_val, 1)?.max(1) as u32;
+                let ov = val_to_f32(scope, &ov_val, 0.0)?.max(0.0);
                 let r = val_to_bool(&scope.get(obj, "rtl")?, false);
                 let b = val_to_bool(&scope.get(obj, "bottomToTop")?, false);
                 (x, y, ov, r, b)
@@ -3630,11 +3633,13 @@ fn walk_annots_for_flag(
     check_transparency: bool,
     visited: &mut HashSet<u32>,
 ) -> bool {
-    let Some(annots) = file.get(page_dict, "Annots").as_array() else {
+    let annots_obj = file.get(page_dict, "Annots");
+    let Some(annots) = annots_obj.as_array() else {
         return false;
     };
     for annot_val in annots {
-        let Some(adict) = file.resolve(annot_val).as_dict() else {
+        let annot_resolved = file.resolve(annot_val);
+        let Some(adict) = annot_resolved.as_dict() else {
             continue;
         };
         if check_transparency
@@ -3649,7 +3654,8 @@ fn walk_annots_for_flag(
         {
             return true;
         }
-        let Some(ap_dict) = file.get(adict, "AP").as_dict() else {
+        let ap_obj = file.get(adict, "AP");
+        let Some(ap_dict) = ap_obj.as_dict() else {
             continue;
         };
         for (_, ap_entry) in ap_dict.iter() {

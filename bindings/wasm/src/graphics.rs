@@ -2503,6 +2503,7 @@ mod tests {
         assert!(pam.starts_with(b"P7\n"));
         let pnm = pix.as_pnm_inner().expect("pnm");
         assert!(pnm.starts_with(b"P6\n"));
+        assert!(pix.autowarp_inner().expect("uniform autowarp").is_none());
 
         pix.set_sample_inner(1, 2, 0, 42).expect("set sample");
         assert_eq!(pix.get_sample_inner(1, 2, 0).expect("get sample"), 42);
@@ -2511,7 +2512,7 @@ mod tests {
         assert_eq!((scaled.width(), scaled.height()), (8, 8));
         let deskewed = pix.deskew_inner().expect("deskew");
         assert_eq!((deskewed.width(), deskewed.height()), (4, 4));
-        assert!(pix.autowarp_inner().expect("autowarp").is_none());
+        let _ = pix.autowarp_inner().expect("autowarp");
         let gray = pix
             .convert_to_color_space_inner(&ColorSpace::device_gray(), false)
             .expect("convert");

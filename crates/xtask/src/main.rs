@@ -609,18 +609,34 @@ fn resolve_cache_path(cache_dir: &Path, rel_path: &str) -> PathBuf {
 
 fn download_with_curl(url: &str, dest: &Path) -> Result<(), TaskError> {
     let curl = env::var_os("CURL").unwrap_or_else(|| "curl".into());
-    let status = Command::new(&curl)
-        .args(["-fsSL", "--retry", "3", "-o"])
-        .arg(dest)
-        .arg(url)
-        .status()
-        .map_err(|err| TaskError(format!("failed to spawn curl for `{url}`: {err}")))?;
-    if !status.success() {
-        return Err(TaskError(format!(
-            "curl download failed for `{url}` with status {status}"
-        )));
+    let mut last_status = None;
+    for attempt in 0..4_u64 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1_u64 << attempt));
+        }
+        let status = Command::new(&curl)
+            .args([
+                "-fsSL",
+                "--retry",
+                "6",
+                "--retry-delay",
+                "2",
+                "--retry-all-errors",
+                "-o",
+            ])
+            .arg(dest)
+            .arg(url)
+            .status()
+            .map_err(|err| TaskError(format!("failed to spawn curl for `{url}`: {err}")))?;
+        if status.success() {
+            return Ok(());
+        }
+        last_status = Some(status);
     }
-    Ok(())
+    Err(TaskError(format!(
+        "curl download failed for `{url}` with status {}",
+        last_status.map_or_else(|| String::from("unknown"), |s| s.to_string())
+    )))
 }
 
 fn run_fetch_corpus(root: &Path, mode: FetchCorpusMode) -> Result<(), TaskError> {

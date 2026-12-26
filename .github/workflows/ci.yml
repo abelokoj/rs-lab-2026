@@ -205,6 +205,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mupdf-tools qpdf poppler-utils
+      - name: Cache external public test corpus
+        uses: actions/cache@v4
+        with:
+          path: parity/files
+          key: external-corpus-v1-${{ hashFiles('parity/external_corpus.tsv') }}
+          restore-keys: |
+            external-corpus-v1-
       - name: Fetch and verify external public test corpus
         run: |
           cargo xtask fetch-corpus

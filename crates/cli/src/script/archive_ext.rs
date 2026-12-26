@@ -542,7 +542,7 @@ fn register_outline_iterator(runtime: &mut Runtime) -> Result<(), ScriptError> {
         })
         .method("next", 0, |this, _, _| {
             let mut st = this.state.borrow_mut();
-            let len = st.current_list().map_or(0, Vec::len);
+            let len = st.current_list().map_or(0, <[_]>::len);
             if st.index < len {
                 st.index += 1;
             }
@@ -583,7 +583,7 @@ fn register_outline_iterator(runtime: &mut Runtime) -> Result<(), ScriptError> {
             Ok(Value::Undefined)
         })
         .method("count", 0, |this, _, _| {
-            let len = this.state.borrow().current_list().map_or(0, Vec::len);
+            let len = this.state.borrow().current_list().map_or(0, <[_]>::len);
             Ok(Value::Number(len as f64))
         })
         .method("insert", 1, |this, scope, args| {
