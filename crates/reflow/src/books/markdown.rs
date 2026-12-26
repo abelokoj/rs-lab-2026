@@ -202,16 +202,16 @@ fn annotate_markdown_footnotes(body: &str) -> String {
         let ws_len = rest.len() - rest.trim_start().len();
         out.push_str(&rest[..ws_len]);
         rest = &rest[ws_len..];
-        if rest.starts_with("<p>") || rest.starts_with("<p ") {
-            if let Some(p_close) = rest.find('>') {
-                out.push_str(&rest[..=p_close]);
-                let _ = std::fmt::Write::write_fmt(
-                    &mut out,
-                    format_args!("<span class=\"footnote-num\">{ordinal}. </span>"),
-                );
-                rest = &rest[p_close + 1..];
-                continue;
-            }
+        if (rest.starts_with("<p>") || rest.starts_with("<p "))
+            && let Some(p_close) = rest.find('>')
+        {
+            out.push_str(&rest[..=p_close]);
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("<span class=\"footnote-num\">{ordinal}. </span>"),
+            );
+            rest = &rest[p_close + 1..];
+            continue;
         }
         let _ = std::fmt::Write::write_fmt(
             &mut out,

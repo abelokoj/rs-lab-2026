@@ -733,19 +733,14 @@ fn rupdf_and_rxing_interop_for_databar_rmqr_maxicode_dxfilmedge_and_dm144() {
     );
 
     // GS1 DataBar Limited (ISO/IEC 24724 Clause 5.3 + Mod-89 check character round-trip).
+    let mut lim_opts = DecodeOptions::default();
+    lim_opts.formats = vec![BarcodeFormat::DataBarLimited];
     for lim_gtin in ["00012345678905", "15012345678907"] {
         let lim_sym =
             encode(BarcodeFormat::DataBarLimited, lim_gtin, &default).expect("encode limited");
         assert_eq!(lim_sym.width(), 79);
         let lim_pm = lim_sym.to_pixmap(5).expect("limited pixmap");
-        let lim_dec = decode_pixmap(
-            &lim_pm,
-            &DecodeOptions {
-                formats: vec![BarcodeFormat::DataBarLimited],
-                ..DecodeOptions::default()
-            },
-        )
-        .expect("decode limited");
+        let lim_dec = decode_pixmap(&lim_pm, &lim_opts).expect("decode limited");
         assert_eq!(lim_dec[0].text, lim_gtin);
     }
 
@@ -780,14 +775,9 @@ fn rupdf_and_rxing_interop_for_databar_rmqr_maxicode_dxfilmedge_and_dm144() {
     )
     .expect("parse rMQR vector");
     let rmqr_pm = rxing_bitmatrix_to_pixmap(&rmqr_bm, 4, 16);
-    let rmqr_got = decode_pixmap(
-        &rmqr_pm,
-        &DecodeOptions {
-            formats: vec![BarcodeFormat::RmQrCode],
-            ..DecodeOptions::default()
-        },
-    )
-    .expect("RuPDF decode rMQR vector");
+    let mut rmqr_opts = DecodeOptions::default();
+    rmqr_opts.formats = vec![BarcodeFormat::RmQrCode];
+    let rmqr_got = decode_pixmap(&rmqr_pm, &rmqr_opts).expect("RuPDF decode rMQR vector");
     assert_eq!(rmqr_got[0].text, "ABCDEFG");
 
     // 3. BAR-04: MaxiCode Modes 2, 3, 4, and 5 (RuPDF -> rxing MAXICODE).

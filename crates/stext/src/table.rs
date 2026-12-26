@@ -266,6 +266,9 @@ struct TaggedCellDraft {
     lines: Vec<RawLine>,
 }
 
+type TaggedCellEntry = (TaggedCellPath, RawLine);
+type OrderedTaggedTable = (u32, u32, Vec<TaggedCellEntry>);
+
 fn extract_tagged_tables(
     lines: Vec<RawLine>,
     rules: &[Rule],
@@ -273,7 +276,7 @@ fn extract_tagged_tables(
     tuning: &Tuning,
     cancel: &CancelToken,
 ) -> Result<(Vec<RawBlock>, Vec<RawLine>), Cancelled> {
-    let mut by_table: BTreeMap<u32, Vec<(TaggedCellPath, RawLine)>> = BTreeMap::new();
+    let mut by_table: BTreeMap<u32, Vec<TaggedCellEntry>> = BTreeMap::new();
     let mut untagged = Vec::new();
 
     for line in lines {
@@ -292,7 +295,7 @@ fn extract_tagged_tables(
         return Ok((Vec::new(), untagged));
     }
 
-    let mut ordered_tables: Vec<(u32, u32, Vec<(TaggedCellPath, RawLine)>)> = by_table
+    let mut ordered_tables: Vec<OrderedTaggedTable> = by_table
         .into_iter()
         .map(|(table_node, items)| (tags.rank(table_node), table_node, items))
         .collect();
@@ -312,7 +315,7 @@ fn extract_tagged_tables(
 
 fn build_one_tagged_table(
     table_node: u32,
-    items: Vec<(TaggedCellPath, RawLine)>,
+    items: Vec<TaggedCellEntry>,
     rules: &[Rule],
     tags: &Tags,
     tuning: &Tuning,
@@ -329,9 +332,9 @@ fn build_one_tagged_table(
 
     // Group lines into logical rows (by `TR` structure node when present, otherwise by baseline `v`).
     let has_tr = items.iter().any(|(path, _)| path.row_node.is_some());
-    let mut row_groups: Vec<Vec<(TaggedCellPath, RawLine)>> = Vec::new();
+    let mut row_groups: Vec<Vec<TaggedCellEntry>> = Vec::new();
     if has_tr {
-        let mut tr_map: BTreeMap<(u32, u32), Vec<(TaggedCellPath, RawLine)>> = BTreeMap::new();
+        let mut tr_map: BTreeMap<(u32, u32), Vec<TaggedCellEntry>> = BTreeMap::new();
         for (path, mut line) in items {
             if is_rotated {
                 line = project_line(line, frame, tuning);
@@ -344,7 +347,7 @@ fn build_one_tagged_table(
         }
         row_groups.extend(tr_map.into_values());
     } else {
-        let mut projected: Vec<(TaggedCellPath, RawLine)> = items
+        let mut projected: Vec<TaggedCellEntry> = items
             .into_iter()
             .map(|(path, line)| {
                 let line = if is_rotated {
@@ -498,9 +501,17 @@ fn build_one_tagged_table(
                 .row_span_hint
                 .map_or(1, |rs| rs.min(num_rows - r_idx).max(1));
 
-            for rr in r_idx..(r_idx + row_span).min(num_rows) {
-                for cc in col_start..(col_start + col_span).min(num_cols) {
-                    occupied[rr][cc] = true;
+            for row_occ in occupied
+                .iter_mut()
+                .take((r_idx + row_span).min(num_rows))
+                .skip(r_idx)
+            {
+                for cell_occ in row_occ
+                    .iter_mut()
+                    .take((col_start + col_span).min(num_cols))
+                    .skip(col_start)
+                {
+                    *cell_occ = true;
                 }
             }
             if col_span == 1 {

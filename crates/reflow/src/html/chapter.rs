@@ -946,7 +946,7 @@ impl ChapterLayout {
                 } else {
                     area.width()
                 };
-                let rule_width = (along_room * 0.35).min(144.0).max(12.0).min(along_room);
+                let rule_width = (along_room * 0.35).clamp(12.0, 144.0).min(along_room);
                 let is_rtl = self
                     .strip
                     .footnotes

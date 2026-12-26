@@ -11,11 +11,11 @@ use rupdf_font::{FallbackQuery, WritingMode};
 use rupdf_js::{Class, Runtime, Scope, ScriptError, Value};
 use rupdf_pdf::interactive::{
     AnnotActionKind, Annotation, AnnotationEdit, AnnotationFlags, AnnotationKind, Appearances,
-    Border, BorderEffect, BorderStyle, CaptionPosition, ChoiceOption, Color, DefaultAppearance,
-    FieldFlags, FieldKind, FieldValue, Form, FormEdit, LineEnding, OverlayFill, PopupState,
-    RefusingFormHost, ReplyType, ReviewState, RichText, ScriptConfig as FormScriptConfig,
-    ScriptEngine, ScriptMode, StampContent, StandardStamp, TextAlign, WritePolicy,
-    annotations as list_annotations, delete_annotation, make_editable, set_popup,
+    BorderEffect, BorderStyle, CaptionPosition, ChoiceOption, Color, DefaultAppearance, FieldFlags,
+    FieldKind, FieldValue, Form, FormEdit, LineEnding, OverlayFill, PopupState, RefusingFormHost,
+    ReplyType, ReviewState, RichText, ScriptConfig as FormScriptConfig, ScriptEngine, ScriptMode,
+    StampContent, StandardStamp, TextAlign, WritePolicy, annotations as list_annotations,
+    delete_annotation, make_editable, set_popup,
 };
 use rupdf_pdf::protect::{
     ByteRangeCoverage, Certificate, KeySigner, RedactOptions, SignOptions, SignatureCheck,
@@ -33,9 +33,9 @@ use crate::script::draw::{JsDisplayList, JsImage, JsPixmap, replay_list_to_js_de
 use crate::script::geometry::JsBuffer;
 use crate::script::pdf::{JsPdfObject, JsPdfPage, PdfObjectBacking, SharedPdfDoc};
 use crate::script::state::{
-    SharedScriptState, arg, matrix_to_js_array, quad_to_js_array, rect_to_js_array, val_to_bool,
-    val_to_bytes, val_to_color_vec, val_to_colorspace, val_to_f32, val_to_i32, val_to_matrix,
-    val_to_point, val_to_quad, val_to_rect, val_to_string, val_to_usize,
+    SharedScriptState, arg, quad_to_js_array, rect_to_js_array, val_to_bool, val_to_bytes,
+    val_to_color_vec, val_to_colorspace, val_to_f32, val_to_i32, val_to_matrix, val_to_point,
+    val_to_quad, val_to_rect, val_to_string, val_to_usize,
 };
 use crate::script::stext::JsLink;
 
@@ -433,9 +433,11 @@ fn trigger_annot_or_widget_event(
         let guard = doc.borrow();
         (guard.edit.file().clone(), guard.file_state.borrow().limits)
     };
-    let mut cfg = FormScriptConfig::default();
-    cfg.mode = ScriptMode::Enabled;
-    cfg.limits = limits;
+    let cfg = FormScriptConfig {
+        mode: ScriptMode::Enabled,
+        limits,
+        ..FormScriptConfig::default()
+    };
     let appearances = Appearances::new(LoaderOptions::default());
     let mut engine = ScriptEngine::new(&file, appearances, cfg, RefusingFormHost)
         .map_err(|err| ScriptError::error(err.to_string()))?;
@@ -1597,7 +1599,7 @@ fn register_pdf_annotation(
             let rect = if let Value::Object(obj) = arg(args, 0)
                 && let Some(other) = scope.host_value::<JsPdfAnnotation>(obj)
             {
-                read_annot(other)?.rect()
+                read_annot(&other)?.rect()
             } else {
                 val_to_rect(scope, arg(args, 0))?
             };
@@ -1773,7 +1775,7 @@ fn register_pdf_annotation(
                 return Ok(Value::Null);
             };
             let obj = scope.object()?;
-            scope.set(&obj, "filename", &Value::String(spec.name().to_owned()))?;
+            scope.set(&obj, "filename", &Value::String(spec.name.clone()))?;
             scope.set(
                 &obj,
                 "description",
@@ -1790,7 +1792,10 @@ fn register_pdf_annotation(
                     .as_ref()
                     .map_or(Value::Null, |m| Value::String(m.clone())),
             )?;
-            let size = spec.read_data(a.file()).map_or(0, |bytes| bytes.len());
+            let size = spec.data(a.file()).map_or_else(
+                || spec.size.unwrap_or(0) as usize,
+                |decoded| decoded.data.len(),
+            );
             scope.set(&obj, "size", &Value::Number(size as f64))?;
             Ok(Value::Object(obj))
         })
@@ -1802,11 +1807,12 @@ fn register_pdf_annotation(
                 let desc_val = scope.get(obj, "description")?;
                 let mime_val = scope.get(obj, "mimeType")?;
                 let data_val = scope.get(obj, "data")?;
-                let mut spec = FileSpec::new(if fname.is_empty() {
+                let mut spec = FileSpec::default();
+                spec.name = if fname.is_empty() {
                     "attachment.bin".to_owned()
                 } else {
                     fname
-                });
+                };
                 if !desc_val.is_nullish() {
                     spec.description = Some(val_to_string(scope, &desc_val)?);
                 }
@@ -1824,7 +1830,8 @@ fn register_pdf_annotation(
                 return Ok(Value::Undefined);
             }
             let fname = val_to_string(scope, first)?;
-            let spec = FileSpec::new(fname);
+            let mut spec = FileSpec::default();
+            spec.name = fname;
             edit_annot(this, |e| {
                 e.set_attachment(&spec, &[]);
             })?;
@@ -1843,14 +1850,15 @@ fn register_pdf_annotation(
             } else {
                 let existing_name = read_annot(this)?
                     .attachment()
-                    .map_or_else(|| "attachment.bin".to_owned(), |s| s.name().to_owned());
+                    .map_or_else(|| "attachment.bin".to_owned(), |s| s.name);
                 (existing_name, val_to_bytes(scope, arg(args, 0))?, None)
             };
-            let mut spec = FileSpec::new(if filename.is_empty() {
+            let mut spec = FileSpec::default();
+            spec.name = if filename.is_empty() {
                 "attachment.bin".to_owned()
             } else {
                 filename
-            });
+            };
             spec.mime_type = mime;
             edit_annot(this, |e| {
                 e.set_attachment(&spec, &bytes);
@@ -1862,9 +1870,10 @@ fn register_pdf_annotation(
             let Some(spec) = a.attachment() else {
                 return Ok(Value::Null);
             };
-            let Some(bytes) = spec.read_data(a.file()) else {
+            let Some(decoded) = spec.data(a.file()) else {
                 return Ok(Value::Null);
             };
+            let bytes = decoded.data;
             scope.charge(bytes.len())?;
             Ok(Value::Object(scope.create(JsBuffer::new(bytes))?))
         })
@@ -2403,13 +2412,14 @@ fn register_pdf_annotation(
                 for p in 0..isolated_file.page_count() {
                     if let Ok(annots) = list_annotations(&isolated_file, p) {
                         for (idx, a) in annots.iter().enumerate() {
-                            if a.kind() == Some(AnnotationKind::Redact) && a.id() != Some(this.id) {
-                                if let Ok(oid) = make_editable(&mut temp_edit, p, idx) {
-                                    let _ = temp_edit.update_dict(oid, |d| {
-                                        d.set("Subtype", PdfObject::name("_DeferredRedact"));
-                                    });
-                                    preserved.push(oid);
-                                }
+                            if a.kind() == Some(AnnotationKind::Redact)
+                                && a.id() != Some(this.id)
+                                && let Ok(oid) = make_editable(&mut temp_edit, p, idx)
+                            {
+                                let _ = temp_edit.update_dict(oid, |d| {
+                                    d.set("Subtype", PdfObject::name("_DeferredRedact"));
+                                });
+                                preserved.push(oid);
                             }
                         }
                     }
@@ -2561,7 +2571,7 @@ pub(crate) fn signature_report_to_js(
         &Value::Bool(
             rep.chain
                 .as_ref()
-                .is_some_and(rupdf_pdf::protect::CertificateChain::is_trusted),
+                .is_some_and(rupdf_pdf::protect::CertificateChain::leads_to_supplied_root),
         ),
     )?;
     scope.set(&obj, "incrementalChange", &Value::Bool(incremental_change))?;
@@ -2977,7 +2987,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
             let form = Form::new(&file);
             let label = form
                 .find_by_id(this.id)
-                .and_then(|f| f.alternate_name().map(str::to_owned))
+                .and_then(|f| f.alternate_name())
                 .unwrap_or_default();
             Ok(Value::String(label))
         })
@@ -3433,7 +3443,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 || rep
                     .chain
                     .as_ref()
-                    .is_some_and(rupdf_pdf::protect::CertificateChain::is_trusted);
+                    .is_some_and(rupdf_pdf::protect::CertificateChain::leads_to_supplied_root);
             Ok(Value::Bool(cert_ok && trust_ok))
         })
         .method("incrementalChangeSinceSigning", 0, |this, _, _| {

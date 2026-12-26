@@ -11,9 +11,9 @@ use rupdf_core::{CancelToken, Matrix, Point, Quad, Rect};
 use rupdf_display::{BlendMode, Device, DisplayList, Event, FillRule};
 use rupdf_pdf::interactive::{
     AnnotActionKind, Annotation, AnnotationEdit, AnnotationFlags, AnnotationKind, Appearances,
-    Border, BorderEffect, BorderStyle, Color, DefaultAppearance, FieldKind, FieldValue, Form,
-    FormEdit, LineEnding, OverlayFill, PopupState, RefusingFormHost, ScriptConfig, ScriptEngine,
-    ScriptMode, TextAlign, WritePolicy, annotations, delete_annotation, make_editable, set_popup,
+    BorderEffect, BorderStyle, Color, DefaultAppearance, FieldKind, FieldValue, Form, FormEdit,
+    LineEnding, OverlayFill, PopupState, RefusingFormHost, ScriptConfig, ScriptEngine, ScriptMode,
+    TextAlign, WritePolicy, delete_annotation, make_editable, set_popup,
 };
 use rupdf_pdf::protect::{
     ChainEnd, RedactOptions, RedactOverlay, RedactionArea, SignOptions, SignatureCheck,
@@ -1119,7 +1119,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotToDisplayList<'local>
             let mut clip_path = rupdf_core::Path::new();
             clip_path.rect(local_bounds);
             builder.push(Event::ClipPath {
-                path: clip_path,
+                path: Arc::new(clip_path),
                 rule: FillRule::NonZero,
                 transform: Matrix::IDENTITY,
             });
@@ -1567,7 +1567,8 @@ fn extract_annot_link(file: &PdfFile, dict: &Dict) -> (Option<String>, i32) {
 }
 
 fn resolve_dest_page(file: &PdfFile, dest: &PdfObject) -> Option<i32> {
-    let arr = file.resolve(dest).as_array()?.clone();
+    let resolved = file.resolve(dest);
+    let arr = resolved.as_array()?;
     let page_ref = arr.first()?.as_reference()?;
     for idx in 0..file.page_count() {
         if file.page(idx).ok()?.id() == Some(page_ref) {
@@ -1611,6 +1612,7 @@ fn parse_line_ending(text: &str) -> LineEnding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rupdf_pdf::interactive::annotations;
 
     #[test]
     fn border_style_and_line_ending_parsers_accept_names_and_codes() {

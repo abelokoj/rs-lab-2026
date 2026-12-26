@@ -2554,7 +2554,7 @@ pub unsafe extern "C" fn rupdf_pdf_poster(
             if cols == 0 || rows == 0 {
                 return Err(FfiError::invalid_arg("poster cols and rows must be >= 1"));
             }
-            let opts = PosterOptions::new(cols as usize, rows as usize);
+            let opts = PosterOptions::new(cols, rows);
             let updated = poster(p.history.current(), &opts, &CancelToken::new())?;
             p.history.push("poster", updated);
             Ok(())

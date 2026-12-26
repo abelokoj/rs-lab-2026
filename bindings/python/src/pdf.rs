@@ -984,7 +984,7 @@ impl PyPdfPage {
         let file = guard.current();
         let page = file.page(self.page_index).map_err(map_syntax_err)?;
         let size = page.geometry(file).size();
-        Ok(PyRect::from(Rect::new(0.0, 0.0, size.x, size.y)))
+        Ok(PyRect::from(Rect::new(0.0, 0.0, size.0, size.1)))
     }
 
     #[getter]
@@ -2157,10 +2157,14 @@ impl PyPdfDocument {
         if cols == 0 || rows == 0 {
             return Err(PyValueError::new_err("poster cols and rows must be >= 1"));
         }
+        let cols_u32 = u32::try_from(cols)
+            .map_err(|_| PyValueError::new_err("poster cols exceeds u32::MAX"))?;
+        let rows_u32 = u32::try_from(rows)
+            .map_err(|_| PyValueError::new_err("poster rows exceeds u32::MAX"))?;
         let file = self.current_file();
         let updated = py
             .allow_threads(move || {
-                let opts = PosterOptions::new(cols, rows);
+                let opts = PosterOptions::new(cols_u32, rows_u32);
                 poster(&file, &opts, &CancelToken::new())
             })
             .map_err(map_protect_err)?;

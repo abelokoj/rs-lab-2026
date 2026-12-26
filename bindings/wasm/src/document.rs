@@ -838,9 +838,9 @@ impl Page {
             })
             .with_depth(Depth::Eight)
             .with_parts(if show_extras {
-                rupdf::PageParts::All
+                PageParts::All
             } else {
-                rupdf::PageParts::Contents
+                PageParts::Contents
             });
         config.limits = Some(Limits::default());
         Ok(Pixmap::from_core(self.inner.render(&config)?))
@@ -854,9 +854,9 @@ impl Page {
     pub fn to_display_list_inner(&self, show_extras: bool) -> WasmResult<DisplayList> {
         let mut opts = DisplayOptions::default();
         opts.parts = if show_extras {
-            rupdf::PageParts::All
+            PageParts::All
         } else {
-            rupdf::PageParts::Contents
+            PageParts::Contents
         };
         Ok(DisplayList::from_arc(self.inner.display_list_with(&opts)?))
     }
@@ -992,7 +992,7 @@ impl Document {
             .expect("document lock poisoned")
             .document
             .format()
-            == rupdf_core::DocumentFormat::Pdf
+            == DocumentFormat::Pdf
     }
 
     /// Returns a [`PDFDocument`] view if this document is an unlocked PDF.
@@ -1472,7 +1472,7 @@ impl Document {
             .document
             .clone();
         let (sink, memory) = Sink::memory();
-        convert_document(&snapshot, output_format, writer_opts, sink)?;
+        convert_document(&snapshot, output_format, writer_opts, sink, None)?;
         Ok(memory.take())
     }
 }

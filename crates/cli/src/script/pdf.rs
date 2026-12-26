@@ -209,6 +209,15 @@ impl JsDocument {
             .map_err(|err| ScriptError::error(err.to_string()))?;
         Ok((hits, pc))
     }
+
+    pub(crate) fn extract_page_text(&self, index: usize) -> Option<TextPage> {
+        self.doc
+            .borrow()
+            .page(index)
+            .ok()?
+            .text(&StextOptions::default())
+            .ok()
+    }
 }
 
 /// Multi-format page exposed as `Page`.
@@ -982,7 +991,7 @@ fn register_pdf_document(
         .method("getVersion", 0, |this, _, _| {
             let v = this.0.borrow().edit.file().version();
             Ok(Value::Number(
-                f64::from(v.major()) * 10.0 + f64::from(v.minor()),
+                f64::from(v.major) * 10.0 + f64::from(v.minor),
             ))
         })
         .method("setVersion", 1, |this, scope, args| {
@@ -1908,9 +1917,11 @@ fn register_pdf_document(
             if !form.has_form() {
                 return Ok(Value::Undefined);
             }
-            let mut cfg = FormScriptConfig::default();
-            cfg.mode = ScriptMode::Enabled;
-            cfg.limits = limits;
+            let cfg = FormScriptConfig {
+                mode: ScriptMode::Enabled,
+                limits,
+                ..FormScriptConfig::default()
+            };
             let appearances = Appearances::new(LoaderOptions::default());
             let mut engine = ScriptEngine::new(&file, appearances, cfg, RefusingFormHost)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
@@ -1939,6 +1950,10 @@ fn register_pdf_document(
             let loader = Loader::new(file.clone(), LoaderOptions::default());
             let mut opts = RedactOptions::default();
             if let Value::Object(obj) = arg(args, 0) {
+                let strip_meta = scope.get(obj, "stripMetadata")?;
+                if !strip_meta.is_nullish() {
+                    opts.scrub_metadata = val_to_bool(&strip_meta, true);
+                }
                 let needle_val = scope.get(obj, "text")?;
                 if !needle_val.is_nullish() {
                     let needle = val_to_string(scope, &needle_val)?;
@@ -1947,40 +1962,21 @@ fn register_pdf_document(
                         let hits = doc
                             .search_all([needle.as_str()], &SearchOptions::default())
                             .map_err(|err| ScriptError::error(err.to_string()))?;
-                        let mut areas = Vec::new();
-                        for h in hits {
-                            let page_geom = file
-                                .page(h.page)
-                                .map(|p| p.geometry(&file))
-                                .map_err(|err| ScriptError::error(err.to_string()))?;
-                            let to_user = page_geom.to_page().invert().unwrap_or(Matrix::IDENTITY);
-                            let user_quads: Vec<_> = h
-                                .quads
-                                .into_iter()
-                                .map(|q| to_user.transform_quad(q))
-                                .collect();
-                            let bounds = user_quads
-                                .iter()
-                                .fold(Rect::INVALID, |acc, q| acc.enclose(q.bounds()));
-                            let mut area = rupdf_pdf::protect::RedactionArea::new(h.page, bounds);
-                            area.quads = user_quads;
-                            areas.push(area);
-                        }
+                        let areas: Vec<_> = hits
+                            .into_iter()
+                            .map(|h| rupdf_pdf::protect::RedactionArea::quads(h.page, h.quads))
+                            .collect();
                         let (out, rep) = redact(&file, &loader, &areas, &opts, &CancelToken::new())
                             .map_err(|err| ScriptError::error(err.to_string()))?;
                         this.0.borrow_mut().replace_file(out);
-                        return Ok(Value::Number(rep.redacted_areas as f64));
+                        return Ok(Value::Number(redaction_report_total(&rep) as f64));
                     }
-                }
-                let strip_meta = scope.get(obj, "stripMetadata")?;
-                if !strip_meta.is_nullish() {
-                    opts.strip_metadata = val_to_bool(&strip_meta, true);
                 }
             }
             let (out, rep) = apply_redact_annotations(&file, &loader, &opts, &CancelToken::new())
                 .map_err(|err| ScriptError::error(err.to_string()))?;
             this.0.borrow_mut().replace_file(out);
-            Ok(Value::Number(rep.redacted_areas as f64))
+            Ok(Value::Number(redaction_report_total(&rep) as f64))
         })
         .method("rewriteImages", 1, |this, scope, args| {
             let mut opts = ImageRewriteOptions::default();
@@ -2235,7 +2231,7 @@ fn register_pdf_document(
             for (key, spec) in list {
                 let obj = scope.object()?;
                 scope.set(&obj, "key", &Value::String(key))?;
-                scope.set(&obj, "filename", &Value::String(spec.name().to_owned()))?;
+                scope.set(&obj, "filename", &Value::String(spec.name.clone()))?;
                 scope.set(
                     &obj,
                     "description",
@@ -2252,7 +2248,8 @@ fn register_pdf_document(
                         .as_ref()
                         .map_or(Value::Null, |m| Value::String(m.clone())),
                 )?;
-                if let Some(data) = spec.read_data(&file) {
+                if let Some(decoded) = spec.data(&file) {
+                    let data = decoded.data;
                     scope.charge(data.len())?;
                     scope.set(&obj, "size", &Value::Number(data.len() as f64))?;
                     let buf = scope.create(JsBuffer::new(data))?;
@@ -2269,8 +2266,9 @@ fn register_pdf_document(
             let name = val_to_string(scope, arg(args, 0))?;
             let file = this.0.borrow().edit.file().clone();
             for (key, spec) in list_attachments(&file) {
-                if key == name || spec.name() == name {
-                    if let Some(bytes) = spec.read_data(&file) {
+                if key == name || spec.name == name {
+                    if let Some(decoded) = spec.data(&file) {
+                        let bytes = decoded.data;
                         scope.charge(bytes.len())?;
                         return Ok(Value::Object(scope.create(JsBuffer::new(bytes))?));
                     }
@@ -2287,7 +2285,8 @@ fn register_pdf_document(
                 ));
             }
             let bytes = val_to_bytes(scope, arg(args, 1))?;
-            let mut spec = FileSpec::new(name);
+            let mut spec = FileSpec::default();
+            spec.name = name;
             if args.len() >= 3 && !args[2].is_nullish() {
                 let mt = val_to_string(scope, &args[2])?;
                 if !mt.is_empty() {
@@ -2466,10 +2465,11 @@ fn register_pdf_document(
                 down_edit.update_root(|r| {
                     r.set("Version", PdfObject::name("1.7"));
                 });
-                let mut wopts = WriteOptions::default();
-                wopts.version = Some(PdfVersion::new(1, 7));
-                let rewritten = write_pdf_file(&down_edit.commit(), &wopts)
+                let mut rewritten = write_pdf_file(&down_edit.commit(), &WriteOptions::default())
                     .map_err(|err| ScriptError::error(err.to_string()))?;
+                if rewritten.starts_with(b"%PDF-2.") && rewritten.len() >= 8 {
+                    rewritten[5..8].copy_from_slice(b"1.7");
+                }
                 file = PdfFile::open(Arc::from(rewritten), &PdfOpenOptions::default())
                     .map_err(|err| ScriptError::error(err.to_string()))?;
             }
@@ -2529,7 +2529,7 @@ fn register_pdf_document(
                     .standard14("Helvetica")
                     .ok_or_else(|| ScriptError::error("standard Helvetica font unavailable"))?;
                 Box::new(
-                    TemplateOcrEngine::from_font(&helv, rupdf_ocr::DEFAULT_LATIN_CHARSET, 32.0)
+                    TemplateOcrEngine::from_font(&helv, rupdf_ocr::DEFAULT_LATIN_CHARSET)
                         .map_err(|err| ScriptError::error(err.to_string()))?,
                 )
             } else {
@@ -3228,7 +3228,7 @@ fn register_pdf_object(runtime: &mut Runtime) -> Result<(), ScriptError> {
             };
             let decoded = match this.doc_ref() {
                 Some(doc) => doc.borrow().edit.file().stream_bytes(&stream).data,
-                None => stream.data.to_vec(),
+                None => PdfFile::empty().stream_bytes(&stream).data,
             };
             scope.charge(decoded.len())?;
             Ok(Value::Object(scope.create(JsBuffer::new(decoded))?))
@@ -3239,7 +3239,7 @@ fn register_pdf_object(runtime: &mut Runtime) -> Result<(), ScriptError> {
             };
             let raw = match this.doc_ref() {
                 Some(doc) => doc.borrow().edit.file().stream_raw(&stream),
-                None => stream.data.to_vec(),
+                None => PdfFile::empty().stream_raw(&stream),
             };
             scope.charge(raw.len())?;
             Ok(Value::Object(scope.create(JsBuffer::new(raw))?))
@@ -3481,6 +3481,247 @@ fn parse_field_kind_arg(name: &str) -> FieldKind {
     }
 }
 
+fn redaction_report_total(rep: &rupdf_pdf::protect::RedactionReport) -> usize {
+    rep.removed_glyphs
+        + rep.blanked_images
+        + rep.removed_images
+        + rep.removed_paths
+        + rep.removed_annotations
+        + rep.scrubbed_structure_entries
+        + rep.scrubbed_metadata_entries
+        + rep.removed_attachments
+}
+
+fn read_page_box_rect(file: &PdfFile, page: &rupdf_pdf::syntax::Page, key: &str) -> Option<Rect> {
+    let obj = file.resolve(page.attribute(key)?);
+    let arr = obj.as_array()?;
+    let corner = |at: usize| {
+        let val = file.resolve(arr.get(at)?).as_f64()? as f32;
+        val.is_finite().then_some(val)
+    };
+    let rect = Rect::new(corner(0)?, corner(1)?, corner(2)?, corner(3)?);
+    (!rect.is_empty()).then_some(rect)
+}
+
+fn dict_has_transparency_group(file: &PdfFile, dict: &Dict) -> bool {
+    file.get(dict, "Group")
+        .as_dict()
+        .and_then(|g| file.get(g, "S").as_name().cloned())
+        .is_some_and(|s| s == "Transparency")
+}
+
+fn extgstate_has_transparency(file: &PdfFile, gs: &Dict) -> bool {
+    if file.get(gs, "ca").as_f64().is_some_and(|v| v < 1.0 - 1e-6)
+        || file.get(gs, "CA").as_f64().is_some_and(|v| v < 1.0 - 1e-6)
+    {
+        return true;
+    }
+    let bm = file.get(gs, "BM");
+    if let Some(name) = bm.as_name()
+        && *name != "Normal"
+        && *name != "Compatible"
+    {
+        return true;
+    }
+    if let Some(arr) = bm.as_array()
+        && arr.iter().any(|item| {
+            file.resolve(item)
+                .as_name()
+                .is_some_and(|n| *n != "Normal" && *n != "Compatible")
+        })
+    {
+        return true;
+    }
+    if let Some(smask) = gs.get("SMask") {
+        let resolved = file.resolve(smask);
+        if !resolved.is_null() && resolved.as_name().is_none_or(|n| *n != "None") {
+            return true;
+        }
+    }
+    false
+}
+
+fn extgstate_has_overprint(file: &PdfFile, gs: &Dict) -> bool {
+    file.get(gs, "OP").as_bool() == Some(true) || file.get(gs, "op").as_bool() == Some(true)
+}
+
+fn walk_resources_for_flag(
+    file: &PdfFile,
+    resources: &Dict,
+    check_transparency: bool,
+    visited: &mut HashSet<u32>,
+    depth: usize,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if let Some(gs_dict) = file.get(resources, "ExtGState").as_dict() {
+        for (_, gs_val) in gs_dict.iter() {
+            if let Some(gs) = file.resolve(gs_val).as_dict() {
+                let matched = if check_transparency {
+                    extgstate_has_transparency(file, gs)
+                } else {
+                    extgstate_has_overprint(file, gs)
+                };
+                if matched {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(xobj_dict) = file.get(resources, "XObject").as_dict() {
+        for (_, xobj_val) in xobj_dict.iter() {
+            let obj_num = xobj_val.as_reference().map(|r| r.number);
+            if obj_num.is_some_and(|n| !visited.insert(n)) {
+                continue;
+            }
+            let resolved = file.resolve(xobj_val);
+            let Some(xdict) = resolved.as_dict() else {
+                continue;
+            };
+            let subtype = file.get(xdict, "Subtype");
+            if check_transparency && subtype.as_name().is_some_and(|n| *n == "Image") {
+                if !file.get(xdict, "SMask").is_null() || !file.get(xdict, "Mask").is_null() {
+                    return true;
+                }
+            } else if subtype.as_name().is_some_and(|n| *n == "Form") {
+                if check_transparency && dict_has_transparency_group(file, xdict) {
+                    return true;
+                }
+                if let Some(nested) = file.get(xdict, "Resources").as_dict()
+                    && walk_resources_for_flag(file, nested, check_transparency, visited, depth + 1)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(pat_dict) = file.get(resources, "Pattern").as_dict() {
+        for (_, pat_val) in pat_dict.iter() {
+            let obj_num = pat_val.as_reference().map(|r| r.number);
+            if obj_num.is_some_and(|n| !visited.insert(n)) {
+                continue;
+            }
+            if let Some(pdict) = file.resolve(pat_val).as_dict() {
+                if let Some(gs) = file.get(pdict, "ExtGState").as_dict() {
+                    let matched = if check_transparency {
+                        extgstate_has_transparency(file, gs)
+                    } else {
+                        extgstate_has_overprint(file, gs)
+                    };
+                    if matched {
+                        return true;
+                    }
+                }
+                if let Some(nested) = file.get(pdict, "Resources").as_dict()
+                    && walk_resources_for_flag(file, nested, check_transparency, visited, depth + 1)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn walk_annots_for_flag(
+    file: &PdfFile,
+    page_dict: &Dict,
+    check_transparency: bool,
+    visited: &mut HashSet<u32>,
+) -> bool {
+    let Some(annots) = file.get(page_dict, "Annots").as_array() else {
+        return false;
+    };
+    for annot_val in annots {
+        let Some(adict) = file.resolve(annot_val).as_dict() else {
+            continue;
+        };
+        if check_transparency
+            && (file
+                .get(adict, "CA")
+                .as_f64()
+                .is_some_and(|v| v < 1.0 - 1e-6)
+                || file
+                    .get(adict, "ca")
+                    .as_f64()
+                    .is_some_and(|v| v < 1.0 - 1e-6))
+        {
+            return true;
+        }
+        let Some(ap_dict) = file.get(adict, "AP").as_dict() else {
+            continue;
+        };
+        for (_, ap_entry) in ap_dict.iter() {
+            let resolved = file.resolve(ap_entry);
+            let mut streams = Vec::new();
+            if let PdfObject::Stream(st) = &resolved {
+                streams.push(Arc::clone(st));
+            } else if let Some(sub_dict) = resolved.as_dict() {
+                for (_, sub_val) in sub_dict.iter() {
+                    if let PdfObject::Stream(st) = file.resolve(sub_val) {
+                        streams.push(st);
+                    }
+                }
+            }
+            for st in streams {
+                if check_transparency && dict_has_transparency_group(file, &st.dict) {
+                    return true;
+                }
+                if let Some(nested) = file.get(&st.dict, "Resources").as_dict()
+                    && walk_resources_for_flag(file, nested, check_transparency, visited, 1)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn page_has_transparency(
+    file: &PdfFile,
+    loader: &Loader,
+    index: usize,
+) -> Result<bool, ScriptError> {
+    let page = file
+        .page(index)
+        .map_err(|err| ScriptError::error(err.to_string()))?;
+    if dict_has_transparency_group(file, page.dict()) {
+        return Ok(true);
+    }
+    let usage = page_usage(loader, index, &CancelToken::new())
+        .map_err(|err| ScriptError::error(err.to_string()))?;
+    if usage.images.iter().any(|img| {
+        !file.get(&img.stream.dict, "SMask").is_null()
+            || !file.get(&img.stream.dict, "Mask").is_null()
+    }) {
+        return Ok(true);
+    }
+    let mut visited = HashSet::new();
+    if let Some(res_obj) = page.attribute("Resources")
+        && let Some(res) = file.resolve(res_obj).as_dict()
+        && walk_resources_for_flag(file, res, true, &mut visited, 0)
+    {
+        return Ok(true);
+    }
+    Ok(walk_annots_for_flag(file, page.dict(), true, &mut visited))
+}
+
+fn page_has_overprint(file: &PdfFile, index: usize) -> Result<bool, ScriptError> {
+    let page = file
+        .page(index)
+        .map_err(|err| ScriptError::error(err.to_string()))?;
+    let mut visited = HashSet::new();
+    if let Some(res_obj) = page.attribute("Resources")
+        && let Some(res) = file.resolve(res_obj).as_dict()
+        && walk_resources_for_flag(file, res, false, &mut visited, 0)
+    {
+        return Ok(true);
+    }
+    Ok(walk_annots_for_flag(file, page.dict(), false, &mut visited))
+}
+
 fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
     let class = Class::<JsPdfPage>::new("PDFPage")
         .method("getBounds", 0, |this, _, _| {
@@ -3503,13 +3744,15 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
             let page = file
                 .page(this.index)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            let geom = page.geometry(&file);
             let rect = match box_name.trim().to_ascii_lowercase().as_str() {
-                "mediabox" | "media" => geom.media_box(),
-                "bleedbox" | "bleed" => geom.bleed_box(),
-                "trimbox" | "trim" => geom.trim_box(),
-                "artbox" | "art" => geom.art_box(),
-                _ => geom.crop_box(),
+                "mediabox" | "media" => page.media_box(&file),
+                "bleedbox" | "bleed" => read_page_box_rect(&file, &page, "BleedBox")
+                    .unwrap_or_else(|| page.crop_box(&file)),
+                "trimbox" | "trim" => read_page_box_rect(&file, &page, "TrimBox")
+                    .unwrap_or_else(|| page.crop_box(&file)),
+                "artbox" | "art" => read_page_box_rect(&file, &page, "ArtBox")
+                    .unwrap_or_else(|| page.crop_box(&file)),
+                _ => page.crop_box(&file),
             };
             Ok(rect_to_js_array(rect))
         })
@@ -3522,17 +3765,14 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
         })
         .method("hasTransparency", 0, |this, _, _| {
             let file = this.doc.borrow().edit.file().clone();
-            let loader = Loader::new(file, LoaderOptions::default());
-            let usage = page_usage(&loader, this.index, &CancelToken::new())
-                .map_err(|err| ScriptError::error(err.to_string()))?;
-            Ok(Value::Bool(usage.uses_transparency))
+            let loader = Loader::new(file.clone(), LoaderOptions::default());
+            Ok(Value::Bool(page_has_transparency(
+                &file, &loader, this.index,
+            )?))
         })
         .method("hasOverprint", 0, |this, _, _| {
             let file = this.doc.borrow().edit.file().clone();
-            let loader = Loader::new(file, LoaderOptions::default());
-            let usage = page_usage(&loader, this.index, &CancelToken::new())
-                .map_err(|err| ScriptError::error(err.to_string()))?;
-            Ok(Value::Bool(usage.uses_overprint))
+            Ok(Value::Bool(page_has_overprint(&file, this.index)?))
         })
         .method("getDefaultColorSpaces", 0, |this, scope, _| {
             let defaults = this
@@ -3918,6 +4158,14 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
         })
         .method("setPageBox", 2, |this, scope, args| {
             let box_name = val_to_string(scope, arg(args, 0))?;
+            let key = match box_name.trim().to_ascii_lowercase().as_str() {
+                "media" | "mediabox" => "MediaBox",
+                "crop" | "cropbox" => "CropBox",
+                "bleed" | "bleedbox" => "BleedBox",
+                "trim" | "trimbox" => "TrimBox",
+                "art" | "artbox" => "ArtBox",
+                _ => box_name.trim(),
+            };
             let rect = val_to_rect(scope, arg(args, 1))?;
             let page_id = this
                 .doc
@@ -3933,7 +4181,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 .edit
                 .update_dict(page_id, |d| {
                     d.set(
-                        box_name.as_str(),
+                        key,
                         vec![
                             PdfObject::from(f64::from(rect.x0)),
                             PdfObject::from(f64::from(rect.y0)),

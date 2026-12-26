@@ -2,7 +2,6 @@
 //! `form` (`xfdf`), and `attach` (`portfolio`).
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -685,7 +684,8 @@ pub(crate) fn run_form(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             || (!parsed.has_long("xfdf")
                 && (import_path.to_ascii_lowercase().ends_with(".fdf")
                     || data.starts_with(b"%FDF-")));
-        let import_opts = ImportOptions { scope };
+        let mut import_opts = ImportOptions::default();
+        import_opts.scope = scope;
         let (updated, report) = if use_fdf {
             import_fdf(&file, &data, &import_opts)?
         } else {
@@ -712,10 +712,9 @@ pub(crate) fn run_form(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let use_fdf = parsed.has_long("fdf")
         || (!parsed.has_long("xfdf")
             && output_opt.is_some_and(|p| p.to_ascii_lowercase().ends_with(".fdf")));
-    let export_opts = ExportOptions {
-        scope,
-        source_href: parsed.long_value("href").map(str::to_owned),
-    };
+    let mut export_opts = ExportOptions::default();
+    export_opts.scope = scope;
+    export_opts.source_href = parsed.long_value("href").map(str::to_owned);
     let payload: Vec<u8> = if use_fdf {
         export_fdf(&file, &export_opts)?
     } else {

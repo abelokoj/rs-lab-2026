@@ -1080,9 +1080,7 @@ pub(crate) fn decode_maxicode_grid(
                     let bit = entry as usize;
                     codewords[bit / 6] |= 1 << (5 - (bit % 6));
                 }
-            } else if entry == -2 && !is_dark {
-                orient_errors += 1;
-            } else if entry == -1 && is_dark {
+            } else if (entry == -2 && !is_dark) || (entry == -1 && is_dark) {
                 orient_errors += 1;
             }
         }

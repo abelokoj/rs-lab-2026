@@ -1167,10 +1167,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_displayListSearchJson<'local>
                 &rupdf_stext::StextOptions::default(),
                 &CancelToken::new(),
             )?;
-            let searcher = rupdf_stext::Searcher::new(
-                [query.as_str()],
-                &rupdf_stext::SearchOptions::default(),
-            )?;
+            let searcher = rupdf_stext::Searcher::new([query.as_str()], &SearchOptions::default())?;
             let hits = searcher.search_page(&text_page, 0);
             let quads: Vec<Vec<[f32; 8]>> = hits
                 .into_iter()

@@ -49,7 +49,7 @@ impl DomTree {
         let parsed = XmlDocument::parse_lenient(bytes);
         for child in parsed.document_node().children() {
             if let Some(id) = tree.import_xml_node(child) {
-                tree.append_child(0, id);
+                let _ = tree.append_child(0, id);
             }
         }
         tree
@@ -66,7 +66,7 @@ impl DomTree {
                 self.nodes[id].attrs = attrs;
                 for child in xml.children() {
                     if let Some(cid) = self.import_xml_node(child) {
-                        self.append_child(id, cid);
+                        let _ = self.append_child(id, cid);
                     }
                 }
                 Some(id)

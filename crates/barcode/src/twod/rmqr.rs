@@ -787,17 +787,21 @@ fn deinterleave_rmqr_rs(raw: &[u8], blocks: RmqrBlocks) -> Option<(Vec<u8>, usiz
     let max_d = lengths.iter().copied().max().unwrap_or(0);
     let mut offset = 0_usize;
     for col in 0..max_d {
-        for (b, &dlen) in lengths.iter().enumerate() {
-            if col < dlen {
-                block_bufs[b][col] = *raw.get(offset)?;
+        for (block_buf, &dlen) in block_bufs.iter_mut().zip(&lengths) {
+            if col < dlen
+                && let Some(slot) = block_buf.get_mut(col)
+            {
+                *slot = *raw.get(offset)?;
                 offset += 1;
             }
         }
     }
     for col in 0..ec_len {
-        for (b, &dlen) in lengths.iter().enumerate() {
-            block_bufs[b][dlen + col] = *raw.get(offset)?;
-            offset += 1;
+        for (block_buf, &dlen) in block_bufs.iter_mut().zip(&lengths) {
+            if let Some(slot) = block_buf.get_mut(dlen + col) {
+                *slot = *raw.get(offset)?;
+                offset += 1;
+            }
         }
     }
 

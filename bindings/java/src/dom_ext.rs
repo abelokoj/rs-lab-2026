@@ -21,8 +21,8 @@ use rupdf_reflow::html::{Dom, NodeId as DomNodeId};
 use serde::Serialize;
 
 use crate::convert::{
-    new_byte_array, new_jstring, quad_to_array, read_bytes, read_opt_string, read_string,
-    rect_from_coords, rect_to_array, to_json_jstring,
+    new_jstring, quad_to_array, read_bytes, read_opt_string, read_string, rect_from_coords,
+    rect_to_array, to_json_jstring,
 };
 use crate::error::{BindingResult, JniBindingError, ThrowRuPdfException};
 use crate::handles::{DomSession, HandleEntry, global_handles};
@@ -512,7 +512,7 @@ fn parse_dom_session(bytes: &[u8], strict_xml: bool) -> BindingResult<DomSession
 }
 
 fn dom_session_from_xml(xml: &XmlDocument) -> DomSession {
-    let mut dom = Dom::default();
+    let dom = Dom::default();
     let doc_root = dom.root();
     let mut session = DomSession {
         dom,

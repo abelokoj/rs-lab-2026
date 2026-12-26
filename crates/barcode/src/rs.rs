@@ -222,11 +222,6 @@ pub(crate) fn gf929_generator_fcr(field: &Gf929, ec_len: usize, fcr: usize) -> V
     poly
 }
 
-/// Computes the `PDF417` Reed-Solomon generator polynomial over `GF(929)` (`fcr = 1`).
-pub(crate) fn gf929_generator(field: &Gf929, ec_len: usize) -> Vec<u16> {
-    gf929_generator_fcr(field, ec_len, 1)
-}
-
 /// Encodes `data` over `GF(929)` with first consecutive root `fcr`, returning the negated
 /// remainder codewords so that `R(3^(fcr + i)) = 0 (mod 929)` for `i = 0..ec_len`.
 pub(crate) fn gf929_encode_fcr(field: &Gf929, data: &[u16], ec_len: usize, fcr: usize) -> Vec<u16> {

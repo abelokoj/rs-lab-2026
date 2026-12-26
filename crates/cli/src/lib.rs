@@ -1988,7 +1988,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         assert!(fs::metadata(&signed_out).expect("signed pdf").len() > 100);
 
         // Test persistent multi-line REPL state (`run_repl_lines`) and `exit(code)`.
-        let repl_out = crate::script::run_repl_lines(
+        let repl_out = script::run_repl_lines(
             &["var acc = 19;", "acc + 23", "exit(5)", "acc = 999"],
             ScriptConfig::default(),
         )

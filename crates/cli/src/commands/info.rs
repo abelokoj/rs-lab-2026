@@ -666,13 +666,6 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --json         Emit structured JSON report",
         io.program
     )?;
-    if let Some(ref port) = portfolio_json {
-        writeln!(
-            io.stdout,
-            "Portfolio: view={}",
-            port["view"].as_str().unwrap_or("details")
-        )?;
-    }
 
     Ok(())
 }

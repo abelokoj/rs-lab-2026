@@ -1186,14 +1186,10 @@ fn encode_exp_bits(text: &str) -> Result<Vec<u8>, BarcodeError> {
         };
 
     let mut bits = Vec::with_capacity(raw.len() * 8 + 24);
-    let size_bit_pos: usize;
-    let end_mode: ExpMode;
-
-    if can_use_ai01 {
+    let (size_bit_pos, end_mode): (usize, ExpMode) = if can_use_ai01 {
         // Method `1` (AI 01 and other AIs): linkage(1) + method `1`(1) + var-len(2) = 4 header bits.
         bits.push(0); // linkage = 0
         bits.push(1); // method `1`
-        size_bit_pos = 2;
         bits.push(0); // placeholder for var-len parity bit
         bits.push(0); // placeholder for var-len >14 bit
 
@@ -1208,17 +1204,16 @@ fn encode_exp_bits(text: &str) -> Result<Vec<u8>, BarcodeError> {
                 + u32::from(raw[base + 2] - b'0');
             push_msb(&mut bits, v, 10);
         }
-        end_mode = append_general_purpose_bits(&raw[16..], &mut bits)?;
+        (2, append_general_purpose_bits(&raw[16..], &mut bits)?)
     } else {
         // Method `00` (General-purpose AI stream): linkage(1) + method `00`(2) + var-len(2) = 5 header bits.
         bits.push(0); // linkage = 0
         bits.push(0);
         bits.push(0);
-        size_bit_pos = 3;
         bits.push(0); // placeholder for var-len parity bit
         bits.push(0); // placeholder for var-len >14 bit
-        end_mode = append_general_purpose_bits(&raw, &mut bits)?;
-    }
+        (3, append_general_purpose_bits(&raw, &mut bits)?)
+    };
 
     if bits.len() > 252 {
         return Err(BarcodeError::capacity(
@@ -1233,9 +1228,7 @@ fn encode_exp_bits(text: &str) -> Result<Vec<u8>, BarcodeError> {
     let mut rem = target_bits - bits.len();
     if end_mode == ExpMode::Numeric && rem >= 4 {
         // Latch Numeric -> Alphanumeric (`0000`) before `00100` padding.
-        for _ in 0..4 {
-            bits.push(0);
-        }
+        bits.extend(std::iter::repeat_n(0, 4));
         rem -= 4;
     } else if end_mode == ExpMode::Numeric && rem > 0 {
         bits.resize(target_bits, 0);
@@ -1556,7 +1549,7 @@ fn decode_exp_bits(bits: &[u8]) -> Option<String> {
             raw.push((b'0' + d) as char);
         }
         let tail = decode_general_purpose_bits(bits, 48)?;
-        raw.push_str(&tail.trim_end_matches('\u{001D}'));
+        raw.push_str(tail.trim_end_matches('\u{001D}'));
         return Some(format_gs1_element_string(&raw));
     }
 

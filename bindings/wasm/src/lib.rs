@@ -19,6 +19,10 @@ pub mod history;
 pub mod pdf;
 pub mod stext;
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use getrandom_02 as _;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use getrandom_04 as _;
 use wasm_bindgen::prelude::*;
 
 pub use document::{

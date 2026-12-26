@@ -13,7 +13,7 @@ use rupdf_barcode::{
     decode_page, decode_pixmap, encode,
 };
 use rupdf_color::ColorSpace;
-use rupdf_core::{CancelToken, IntRect, Matrix, Rect};
+use rupdf_core::{CancelToken, IntRect, Limits, Matrix, Rect};
 use rupdf_display::{FillRule, LineCap, LineJoin, OutlineItem, ReplayOptions};
 use rupdf_font::{FontFormat, FontLibrary, WritingMode};
 use rupdf_ocr::{OcrEngine, OcrOptions, TemplateOcrEngine};
@@ -375,7 +375,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfApplyRedactions<'local>(
                 .ok_or(rupdf::Error::NotPdf)?;
             let mut opts = RedactOptions::default();
             opts.default_overlay = if black_boxes {
-                Some(rupdf_pdf::protect::RedactOverlay::black())
+                Some(RedactOverlay::black())
             } else {
                 None
             };
@@ -2383,7 +2383,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddFont<'local>(
                         let ff_ref = edit.add(Stream::new(stream_dict, program));
                         desc.set("FontFile3", ff_ref);
                     }
-                    FontFormat::Type1 => {}
+                    _ => {}
                 }
             }
             let desc_ref = edit.add(desc);
@@ -3139,18 +3139,23 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddOcrLayer<'local>(
             let page = doc.page(idx)?;
             let bounds = page.bounds();
             let list = page.display_list()?;
+            use rupdf_display::Device as _;
+
             let w = ((bounds.width() * scale).ceil().max(1.0)) as i32;
             let h = ((bounds.height() * scale).ceil().max(1.0)) as i32;
-            let mut pix = Pixmap::try_new(
+            let mut pix = Pixmap::new(
                 IntRect::new(0, 0, w, h),
                 PixelFormat::new(ColorSpace::device_rgb()),
+                Limits::default().max_bitmap,
             )?;
-            pix.fill(&[255, 255, 255]);
+            pix.fill(&[1.0, 1.0, 1.0]);
             let mut dev = RasterDevice::new(pix, RenderOptions::default())?;
             let mut replay = ReplayOptions::default();
-            replay.transform = Matrix::translate(-bounds.x0, -bounds.y0).scale(scale, scale);
+            replay.transform =
+                Matrix::translate(-bounds.x0, -bounds.y0).concat(Matrix::scale(scale, scale));
             list.replay(&mut dev, &replay)?;
-            let rendered = dev.finish()?;
+            dev.finish()?;
+            let rendered = dev.into_pixmap();
 
             let engine: Arc<dyn OcrEngine> = if engine_handle > 0 {
                 global_handles().ocr_engine(engine_handle)?
@@ -3752,7 +3757,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageGetRotation<'local>(
             let (page, doc_handle) = global_handles().page(page_handle)?;
             let file = pdf_file_of(doc_handle)?;
             let p = file.page(page.index())?;
-            Ok(p.geometry(&file).rotation().degrees())
+            Ok(p.geometry(&file).rotation())
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -3798,7 +3803,8 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageGetBox<'local>(
             let rect = p
                 .attribute(&key)
                 .and_then(|obj| {
-                    let arr = file.resolve(obj).as_array()?.clone();
+                    let resolved = file.resolve(obj);
+                    let arr = resolved.as_array()?;
                     if arr.len() < 4 {
                         return None;
                     }

@@ -1364,7 +1364,7 @@ impl PDFDocument {
             )));
         }
         let file = self.pdf_file().map_err(to_js_error)?;
-        let opts = PosterOptions::new(cols as usize, rows as usize);
+        let opts = PosterOptions::new(cols, rows);
         let updated =
             poster(&file, &opts, &CancelToken::new()).map_err(|e| to_js_error(e.into()))?;
         self.commit(updated, "poster").map_err(to_js_error)
@@ -2025,18 +2025,18 @@ impl PDFDocument {
         let file = self.pdf_file()?;
         let rep: AuditReport = audit(&file, top_n, &CancelToken::new())?;
         Ok(serde_json::to_string(&AuditDto {
-            file_bytes: rep.file_bytes,
+            file_bytes: rep.file_bytes as u64,
             total_objects: rep.total_objects,
             reachable_objects: rep.reachable_objects,
             unused_objects: rep.unused_objects,
-            unused_bytes: rep.unused_bytes,
+            unused_bytes: rep.unused_bytes as u64,
             categories: rep
                 .categories
                 .into_iter()
                 .map(|c| CategoryDto {
                     category: category_name(c.category),
                     object_count: c.object_count,
-                    total_bytes: c.total_bytes,
+                    total_bytes: c.total_bytes as u64,
                 })
                 .collect(),
         })?)
@@ -2157,7 +2157,7 @@ impl PDFDocument {
         #[derive(Serialize)]
         struct InvoiceDto {
             standard: &'static str,
-            profile: &'static str,
+            profile: String,
             filename: String,
             invoice_number: Option<String>,
             issue_date: Option<String>,
@@ -2183,7 +2183,7 @@ impl PDFDocument {
         };
         Ok(Some(serde_json::to_string(&InvoiceDto {
             standard,
-            profile: info.profile.conformance_level(),
+            profile: info.profile.conformance_level().to_owned(),
             filename: info.filename,
             invoice_number: info.invoice_number,
             issue_date: info.issue_date,
@@ -2287,7 +2287,9 @@ impl PDFDocument {
                 index,
                 name: layer.name.clone(),
                 visible: state.visibility(layer.id) != Some(LayerVisibility::Hidden),
-                locked: state.is_locked(layer.id),
+                locked: state
+                    .configuration()
+                    .is_some_and(|cfg| cfg.locked.contains(&layer.id)),
             })
             .collect();
         Ok(serde_json::to_string(&list)?)
@@ -3114,7 +3116,7 @@ impl PDFPage {
                 if let Some(arr) = p
                     .attribute(other)
                     .map(|o| file.resolve(o))
-                    .and_then(|o| o.as_array().cloned())
+                    .and_then(|o| o.as_array().map(<[_]>::to_vec))
                     && arr.len() >= 4
                 {
                     let f = |i: usize| file.resolve(&arr[i]).as_f64().unwrap_or(0.0) as f32;
@@ -5503,10 +5505,7 @@ impl PDFWidget {
             .find(|r| r.field_name == field.full_name());
         if let Some(rep) = found {
             let sig_valid = rep.signature_check == SignatureCheck::Valid;
-            let cert_ok = rep
-                .certificate_chain
-                .as_ref()
-                .is_some_and(|c| c.problems.is_empty());
+            let cert_ok = rep.chain.as_ref().is_some_and(|c| c.problems.is_empty());
             Ok(serde_json::to_string(&WidgetVerifyDto {
                 is_signed: true,
                 is_valid: rep.digest_matches && sig_valid,

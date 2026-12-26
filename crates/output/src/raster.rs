@@ -546,7 +546,7 @@ fn take_gamma_power(options: &mut Options) -> Result<Option<f32>, OutputError> {
             "a positive finite number",
         ));
     }
-    Ok(((gamma - 1.0).abs() > 1e-4).then(|| 1.0 / gamma))
+    Ok(((gamma - 1.0).abs() > 1e-4).then_some(1.0 / gamma))
 }
 
 fn take_overprint(options: &mut Options) -> Result<Option<OverprintMode>, OutputError> {

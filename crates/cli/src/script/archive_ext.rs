@@ -6,14 +6,16 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
-use rupdf_core::CancelToken;
 use rupdf_core::archive::{
     self, Archive, ArchiveError, FolderArchive, MultiArchive as CoreMultiArchive, normalize_name,
 };
+use rupdf_core::{CancelToken, Quad};
 use rupdf_display::{Destination, DestinationView, LinkTarget, OutlineItem};
 use rupdf_js::{Class, Object, Runtime, Scope, ScriptError, Value};
 use rupdf_pdf::protect::set_outline;
-use rupdf_stext::{FlattenOptions, SearchHit, SearchOptions, Searcher, StextOptions, TextPage};
+use rupdf_stext::{
+    FlattenOptions, NeedleSyntax, SearchHit, SearchOptions, Searcher, StextOptions, TextPage,
+};
 
 use crate::script::draw::JsDisplayList;
 use crate::script::geometry::JsBuffer;
@@ -63,7 +65,9 @@ impl Archive for MutableTreeStore {
         let key = normalize_name(name);
         let guard = self.entries.read().expect("TreeArchive lock poisoned");
         let Some(bytes) = guard.get(&key) else {
-            return Err(ArchiveError::NotFound(name.to_owned()));
+            return Err(ArchiveError::NotFound {
+                name: name.to_owned(),
+            });
         };
         if bytes.len() > limit {
             return Err(ArchiveError::TooLarge {
@@ -100,10 +104,12 @@ pub(crate) struct JsTreeArchive {
     limit: usize,
 }
 
+type MountedArchive = (String, Arc<dyn Archive>);
+
 /// Multi-mount layered archive exposed to `JavaScript` as `MultiArchive`.
 #[derive(Debug, Clone)]
 pub(crate) struct JsMultiArchive {
-    mounts: Rc<RefCell<Vec<(String, Arc<dyn Archive>)>>>,
+    mounts: Rc<RefCell<Vec<MountedArchive>>>,
     limit: usize,
 }
 
@@ -136,12 +142,12 @@ struct OutlineIterState {
 }
 
 impl OutlineIterState {
-    fn current_list(&self) -> Option<&Vec<OutlineItem>> {
+    fn current_list(&self) -> Option<&[OutlineItem]> {
         let mut list = &self.items;
         for &idx in &self.stack {
             list = &list.get(idx)?.children;
         }
-        Some(list)
+        Some(list.as_slice())
     }
 
     fn current_list_mut(&mut self) -> Option<&mut Vec<OutlineItem>> {
@@ -182,10 +188,18 @@ impl JsOutlineIterator {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SearchHitRecord {
+    page: usize,
+    needle: usize,
+    text: String,
+    quads: Vec<Quad>,
+}
+
 /// Stateful search session exposed to `JavaScript` as `Search`.
 #[derive(Debug, Clone)]
 pub(crate) struct JsSearch {
-    hits: Rc<Vec<SearchHit>>,
+    hits: Rc<Vec<SearchHitRecord>>,
     page_count: usize,
     cursor: Rc<RefCell<usize>>,
 }
@@ -639,10 +653,11 @@ fn register_outline_iterator(runtime: &mut Runtime) -> Result<(), ScriptError> {
 fn parse_search_options_arg(
     scope: &mut Scope<'_>,
     v: &Value,
-) -> Result<SearchOptions, ScriptError> {
+) -> Result<(SearchOptions, Option<usize>), ScriptError> {
     let mut opts = SearchOptions::default();
+    let mut max_hits: Option<usize> = None;
     if v.is_nullish() {
-        return Ok(opts);
+        return Ok((opts, max_hits));
     }
     if let Value::Object(obj) = v {
         let ic = scope.get(obj, "ignoreCase")?;
@@ -653,17 +668,29 @@ fn parse_search_options_arg(
         if !cs.is_nullish() {
             opts.ignore_case = !val_to_bool(&cs, false);
         }
+        let diac = scope.get(obj, "ignoreDiacritics")?;
+        if !diac.is_nullish() {
+            opts.ignore_diacritics = val_to_bool(&diac, false);
+        }
+        let ex = scope.get(obj, "exact")?;
+        if !ex.is_nullish() && val_to_bool(&ex, false) {
+            opts.syntax = NeedleSyntax::Exact;
+        }
         let rx = scope.get(obj, "regex")?;
-        if !rx.is_nullish() {
-            opts.regex = val_to_bool(&rx, false);
+        if !rx.is_nullish() && val_to_bool(&rx, false) {
+            opts.syntax = NeedleSyntax::Regexp;
         }
         let ww = scope.get(obj, "wholeWord")?;
         if !ww.is_nullish() {
-            opts.whole_word = val_to_bool(&ww, false);
+            opts.whole_words = val_to_bool(&ww, false);
+        }
+        let wws = scope.get(obj, "wholeWords")?;
+        if !wws.is_nullish() {
+            opts.whole_words = val_to_bool(&wws, false);
         }
         let mh = scope.get(obj, "maxHits")?;
         if !mh.is_nullish() {
-            opts.max_hits = val_to_usize(scope, &mh, opts.max_hits)?.max(1);
+            max_hits = Some(val_to_usize(scope, &mh, usize::MAX)?.max(1));
         }
         let kl = scope.get(obj, "keepLines")?;
         let kp = scope.get(obj, "keepParagraphs")?;
@@ -673,27 +700,92 @@ fn parse_search_options_arg(
             keep_paragraphs: val_to_bool(&kp, false),
             keep_hyphens: val_to_bool(&kh, false),
         };
-        return Ok(opts);
+        return Ok((opts, max_hits));
     }
     let text = val_to_string(scope, v)?;
     for tok in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         match tok.to_ascii_lowercase().as_str() {
             "ignore-case" | "ignorecase" | "i" => opts.ignore_case = true,
             "case-sensitive" | "casesensitive" => opts.ignore_case = false,
-            "regex" | "regexp" => opts.regex = true,
-            "whole-word" | "wholeword" => opts.whole_word = true,
+            "ignore-diacritics" | "ignorediacritics" => opts.ignore_diacritics = true,
+            "exact" => opts.syntax = NeedleSyntax::Exact,
+            "regex" | "regexp" => opts.syntax = NeedleSyntax::Regexp,
+            "whole-word" | "wholeword" | "whole-words" | "wholewords" => opts.whole_words = true,
             "keep-lines" | "keeplines" => opts.flatten.keep_lines = true,
             "keep-paragraphs" | "keepparagraphs" => opts.flatten.keep_paragraphs = true,
             "keep-hyphens" | "keephyphens" => opts.flatten.keep_hyphens = true,
             _ => {}
         }
     }
-    Ok(opts)
+    Ok((opts, max_hits))
 }
 
-fn search_hit_to_js(scope: &mut Scope<'_>, hit: &SearchHit) -> Result<Object, ScriptError> {
+fn extract_hit_text(tp: &TextPage, hit: &SearchHit, needles: &[String]) -> String {
+    let chars = tp.chars();
+    let start = hit.chars.start as usize;
+    let end = (hit.chars.end as usize).min(chars.len());
+    if start < end {
+        chars[start..end].iter().map(|ch| ch.c).collect()
+    } else {
+        needles.get(hit.needle).cloned().unwrap_or_default()
+    }
+}
+
+fn records_from_page_hits(
+    tp: &TextPage,
+    mut raw: Vec<SearchHit>,
+    needles: &[String],
+    max_hits: Option<usize>,
+) -> Vec<SearchHitRecord> {
+    if let Some(limit) = max_hits {
+        raw.truncate(limit);
+    }
+    raw.into_iter()
+        .map(|hit| {
+            let text = extract_hit_text(tp, &hit, needles);
+            SearchHitRecord {
+                page: hit.page,
+                needle: hit.needle,
+                text,
+                quads: hit.quads,
+            }
+        })
+        .collect()
+}
+
+fn records_from_doc_hits(
+    mut raw: Vec<SearchHit>,
+    needles: &[String],
+    max_hits: Option<usize>,
+    mut load_page: impl FnMut(usize) -> Option<TextPage>,
+) -> Vec<SearchHitRecord> {
+    if let Some(limit) = max_hits {
+        raw.truncate(limit);
+    }
+    let mut cached: Option<(usize, TextPage)> = None;
+    let mut out = Vec::with_capacity(raw.len());
+    for hit in raw {
+        if cached.as_ref().is_none_or(|(idx, _)| *idx != hit.page) {
+            cached = load_page(hit.page).map(|tp| (hit.page, tp));
+        }
+        let text = match &cached {
+            Some((idx, tp)) if *idx == hit.page => extract_hit_text(tp, &hit, needles),
+            _ => needles.get(hit.needle).cloned().unwrap_or_default(),
+        };
+        out.push(SearchHitRecord {
+            page: hit.page,
+            needle: hit.needle,
+            text,
+            quads: hit.quads,
+        });
+    }
+    out
+}
+
+fn search_hit_to_js(scope: &mut Scope<'_>, hit: &SearchHitRecord) -> Result<Object, ScriptError> {
     let obj = scope.object()?;
     scope.set(&obj, "page", &Value::Number(hit.page as f64))?;
+    scope.set(&obj, "needle", &Value::Number(hit.needle as f64))?;
     scope.set(&obj, "text", &Value::String(hit.text.clone()))?;
     scope.set(
         &obj,
@@ -732,33 +824,44 @@ fn register_search(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 });
             }
 
-            let opts = parse_search_options_arg(scope, arg(args, 2))?;
+            let (opts, max_hits) = parse_search_options_arg(scope, arg(args, 2))?;
             let needle_refs: Vec<&str> = needles.iter().map(String::as_str).collect();
 
             let (hits, page_count) = if let Value::Object(obj) = target {
                 if let Some(stext) = scope.host_value::<JsStructuredText>(obj) {
                     let searcher = Searcher::new(&needle_refs, &opts)
                         .map_err(|err| ScriptError::error(err.to_string()))?;
-                    (searcher.search_page(&stext.0.borrow(), 0), 1)
+                    let tp = stext.0.borrow();
+                    let raw = searcher.search_page(&tp, 0);
+                    (records_from_page_hits(&tp, raw, &needles, max_hits), 1)
                 } else if let Some(pdf_doc) = scope.host_value::<JsPdfDocument>(obj) {
                     let doc = pdf_doc.0.borrow().snapshot_doc();
                     let pc = doc.page_count();
                     let found = doc
                         .search_all(&needle_refs, &opts)
                         .map_err(|err| ScriptError::error(err.to_string()))?;
-                    (found, pc)
+                    let records = records_from_doc_hits(found, &needles, max_hits, |p| {
+                        doc.page(p).ok()?.text(&StextOptions::default()).ok()
+                    });
+                    (records, pc)
                 } else if let Some(gen_doc) = scope.host_value::<JsDocument>(obj) {
-                    gen_doc.run_search(&needle_refs, &opts)?
+                    let (found, pc) = gen_doc.run_search(&needle_refs, &opts)?;
+                    let records = records_from_doc_hits(found, &needles, max_hits, |p| {
+                        gen_doc.extract_page_text(p)
+                    });
+                    (records, pc)
                 } else if let Some(pdf_page) = scope.host_value::<JsPdfPage>(obj) {
                     let (tp, page_idx) = pdf_page.extract_text_page()?;
                     let searcher = Searcher::new(&needle_refs, &opts)
                         .map_err(|err| ScriptError::error(err.to_string()))?;
-                    (searcher.search_page(&tp, page_idx), 1)
+                    let raw = searcher.search_page(&tp, page_idx);
+                    (records_from_page_hits(&tp, raw, &needles, max_hits), 1)
                 } else if let Some(gen_page) = scope.host_value::<JsPage>(obj) {
                     let (tp, page_idx) = gen_page.extract_text_page()?;
                     let searcher = Searcher::new(&needle_refs, &opts)
                         .map_err(|err| ScriptError::error(err.to_string()))?;
-                    (searcher.search_page(&tp, page_idx), 1)
+                    let raw = searcher.search_page(&tp, page_idx);
+                    (records_from_page_hits(&tp, raw, &needles, max_hits), 1)
                 } else if let Some(dl) = scope.host_value::<JsDisplayList>(obj) {
                     let list = dl.snapshot();
                     let tp = TextPage::from_display_list(
@@ -769,7 +872,8 @@ fn register_search(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     .map_err(|err| ScriptError::error(err.to_string()))?;
                     let searcher = Searcher::new(&needle_refs, &opts)
                         .map_err(|err| ScriptError::error(err.to_string()))?;
-                    (searcher.search_page(&tp, 0), 1)
+                    let raw = searcher.search_page(&tp, 0);
+                    (records_from_page_hits(&tp, raw, &needles, max_hits), 1)
                 } else {
                     return Err(ScriptError::type_error(
                         "Search target must be a Document, PDFDocument, Page, PDFPage, StructuredText, or DisplayList",

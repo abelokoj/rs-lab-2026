@@ -35,9 +35,9 @@ use crate::output_fmt::{hex_lower, pixmap_to_image_data};
 use crate::script::geometry::{JsBuffer, JsColorSpace, JsDefaultColorSpaces, colorspace_name};
 use crate::script::state::{
     SharedScriptState, arg, matrix_to_js_array, parse_line_cap, parse_line_join, quad_to_js_array,
-    rect_to_js_array, set_fn, val_to_blend_mode, val_to_bool, val_to_bytes, val_to_color_vec,
-    val_to_colorspace, val_to_f32, val_to_i32, val_to_matrix, val_to_paint, val_to_quad,
-    val_to_rect, val_to_string, val_to_stroke_style, val_to_usize,
+    rect_to_js_array, set_fn, val_to_blend_mode, val_to_bool, val_to_color_vec, val_to_colorspace,
+    val_to_f32, val_to_i32, val_to_matrix, val_to_paint, val_to_quad, val_to_rect, val_to_string,
+    val_to_stroke_style, val_to_usize,
 };
 use crate::script::stext::{JsStructuredText, WriterCell};
 
@@ -1076,11 +1076,6 @@ fn register_path(runtime: &mut Runtime) -> Result<(), ScriptError> {
         .method("isEmpty", 0, |this, _, _| {
             Ok(Value::Bool(this.0.borrow().is_empty()))
         })
-        .method("clone", 0, |this, scope, _| {
-            Ok(Value::Object(
-                scope.create(JsText::new(this.0.borrow().clone()))?,
-            ))
-        })
         .method("toString", 0, |this, _, _| {
             Ok(Value::String(format!(
                 "[object Path({} segments)]",
@@ -1272,7 +1267,7 @@ fn register_font(runtime: &mut Runtime, state: SharedScriptState) -> Result<(), 
                 if !ret.is_nullish() {
                     if let Value::Object(ret_obj) = &ret {
                         if let Some(existing_font) = scope.host_value::<JsFont>(ret_obj) {
-                            return Ok(existing_font.clone());
+                            return Ok((*existing_font).clone());
                         }
                         if let Some(buf) = scope.host_value::<JsBuffer>(ret_obj) {
                             let font =
@@ -2268,7 +2263,8 @@ fn register_image(runtime: &mut Runtime, state: SharedScriptState) -> Result<(),
                 && let Value::Object(as_b64) = scope.get(&proto, "asBase64")?
                 && scope.is_function(&as_b64)
             {
-                val_to_string(scope, &scope.call(&as_b64, &Value::Object(buf_obj), &[])?)?
+                let b64_val = scope.call(&as_b64, &Value::Object(buf_obj), &[])?;
+                val_to_string(scope, &b64_val)?
             } else {
                 String::new()
             };
