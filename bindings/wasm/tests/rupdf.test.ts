@@ -10,14 +10,13 @@ function countClassMethods(ctor: { prototype: object }): number {
   const protoNames = Object.getOwnPropertyNames(ctor.prototype).filter(
     (name) => name !== "constructor" && !name.startsWith("_"),
   );
-  const staticNames = Object.getOwnPropertyNames(ctor).filter(
-    (name) =>
-      name !== "length" &&
-      name !== "name" &&
-      name !== "prototype" &&
-      !name.startsWith("_") &&
-      typeof (ctor as unknown as Record<string, unknown>)[name] === "function",
-  );
+  const staticNames = Object.getOwnPropertyNames(ctor).filter((name) => {
+    if (name === "length" || name === "name" || name === "prototype" || name.startsWith("_")) {
+      return false;
+    }
+    const desc = Object.getOwnPropertyDescriptor(ctor, name);
+    return typeof desc?.value === "function" || typeof desc?.get === "function";
+  });
   return protoNames.length + staticNames.length;
 }
 

@@ -937,8 +937,8 @@ fn render_headers_footers_lists(
         y += 10.0;
     }
     for (idx, &item) in lines[3.min(body_end)..body_end].iter().enumerate() {
-        let indent = if idx == 2 { 92.0 } else { 72.0 };
-        let width = (541.0 - indent).max(120.0);
+        let indent = if idx == 2 { 92.0_f32 } else { 72.0_f32 };
+        let width = (541.0_f32 - indent).max(120.0_f32);
         y = emit_wrapped(
             &mut builder,
             item,

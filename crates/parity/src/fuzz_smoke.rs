@@ -716,11 +716,13 @@ fn mutate(rng: &mut SplitMix64, seed: &[u8]) -> Vec<u8> {
                 let pos = rng.index(buf.len() + 1);
                 buf.splice(pos..pos, nested);
             }
-            // PDF token splice.
-            _ if buf.len() < MAX_INPUT_BYTES => {
-                let token = PDF_TOKENS[rng.index(PDF_TOKENS.len())];
-                let pos = rng.index(buf.len() + 1);
-                buf.splice(pos..pos, token.iter().copied());
+            // PDF token splice (or no-op when an earlier arm's guard declined).
+            _ => {
+                if buf.len() < MAX_INPUT_BYTES {
+                    let token = PDF_TOKENS[rng.index(PDF_TOKENS.len())];
+                    let pos = rng.index(buf.len() + 1);
+                    buf.splice(pos..pos, token.iter().copied());
+                }
             }
         }
     }
@@ -876,7 +878,7 @@ fn build_seed_bank() -> SeedBank {
     let mut cfb_seed = vec![0_u8; 512];
     cfb_seed[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
 
-    let flate_sample = rupdf_codec::encode_flate(b"Hello RuPDF Flate Stream");
+    let flate_sample = rupdf_codec::encode_flate(b"Hello RuPDF Flate Stream", 6);
     let mut flate_seed = vec![0_u8];
     flate_seed.extend_from_slice(&flate_sample);
 
