@@ -102,7 +102,7 @@ impl<'a> Scanner<'a> {
 }
 
 /// Reads numbers up to the first thing that is not one.
-pub(super) fn numbers(text: &str) -> Vec<f32> {
+pub(crate) fn numbers(text: &str) -> Vec<f32> {
     let mut scanner = Scanner::new(text);
     std::iter::from_fn(|| scanner.number()).collect()
 }

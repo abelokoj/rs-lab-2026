@@ -2325,7 +2325,7 @@ mod tests {
 
     use super::*;
     use crate::interactive::testing::{appearances, one_page};
-    use crate::protect::xfdf::{ImportOptions, import_fdf};
+    use crate::protect::{ImportOptions, import_fdf};
     use crate::syntax::Stream;
 
     fn custom_form_stream(edit: &mut Edit, content: &[u8]) -> ObjRef {

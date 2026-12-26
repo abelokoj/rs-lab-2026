@@ -404,15 +404,11 @@ fn is_stripped_core_xmp_prop(qname: &str, local: &str, ns: Option<&str>) -> bool
         return true;
     }
     let is_xmp = qname.starts_with("xmp:") || ns == Some("http://ns.adobe.com/xap/1.0/");
-    if is_xmp
+    is_xmp
         && matches!(
             local,
             "CreatorTool" | "CreateDate" | "ModifyDate" | "MetadataDate"
         )
-    {
-        return true;
-    }
-    false
 }
 
 fn build_xmp_packet(metadata: &DocumentMetadata, extra_descriptions: &[String]) -> String {

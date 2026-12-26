@@ -1794,7 +1794,8 @@ mod tests {
             .add_standard_font(StandardFont::Helvetica)
             .expect("helv");
         bad.add_page(Rect::new(0.0, 0.0, 200.0, 100.0), |p| {
-            p.draw_text(helv, 12.0, Point::new(10.0, 30.0), "Hi", &Paint::gray(0.0))
+            p.draw_text(helv, 12.0, Point::new(10.0, 30.0), "Hi", &Paint::gray(0.0))?;
+            Ok(())
         })
         .expect("p3");
         assert!(matches!(
@@ -1923,15 +1924,14 @@ mod tests {
                     transform: Matrix::IDENTITY,
                     paint: Paint::rgb(0.2, 0.3, 0.4),
                 });
-                let cal_rgb = ColorSpace::srgb();
-                page.push_event(Event::SetDefaultColorSpaces(DefaultColorSpaces {
-                    gray: None,
+                let cal_rgb = ColorSpace::device_rgb();
+                page.push_event(Event::SetDefaultColorSpaces(Arc::new(DefaultColorSpaces {
                     rgb: Some(cal_rgb),
-                    cmyk: None,
-                }));
+                    ..DefaultColorSpaces::default()
+                })));
 
                 // Open transparency group and emit structure tags inside it (WRT-09).
-                page.push_event(Event::BeginGroup(Group {
+                page.push_event(Event::BeginGroup(Arc::new(Group {
                     area: Rect::new(0.0, 0.0, 300.0, 200.0),
                     transform: Matrix::IDENTITY,
                     space: None,
@@ -1939,7 +1939,7 @@ mod tests {
                     knockout: false,
                     blend_mode: BlendMode::Normal,
                     alpha: 0.9,
-                }));
+                })));
                 page.begin_tag(
                     Some(StructureRole::H1),
                     "H1",
@@ -1968,7 +1968,7 @@ mod tests {
         let list = doc
             .display_list(0, &PageOptions::default())
             .expect("replays");
-        let saw_h1 = list.events().iter().any(|ev| {
+        let saw_h1 = list.events().any(|ev| {
             matches!(
                 ev,
                 Event::BeginStructure {
@@ -2099,7 +2099,7 @@ mod tests {
             if let Event::IgnoreText { text, transform } = ev {
                 for span in &text.spans {
                     text_out.push_str(span.text());
-                    for g in span.glyphs() {
+                    for g in &span.glyphs {
                         origins_x.push(transform.transform_point(g.origin).x);
                     }
                 }

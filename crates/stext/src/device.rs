@@ -1240,20 +1240,21 @@ mod tests {
         }
         let bounds = Rect::new(0.0, 0.0, 300.0, 120.0);
         let mut builder = DisplayList::builder(bounds);
-        builder
-            .fill_text(
-                &Text { spans: vec![span] },
-                Matrix::IDENTITY,
-                &Paint::solid(ColorSpace::device_gray(), [0.0]),
-            )
-            .expect("fill_text");
+        builder.push(Event::FillText {
+            text: Arc::new(Text { spans: vec![span] }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        });
         let list = builder.finish();
 
         let (without_opts, _) = StextOptions::parse("").expect("default options");
         let unrecovered = TextPage::from_display_list(&list, &without_opts, &CancelToken::new())
             .expect("text page");
         assert_ne!(
-            unrecovered.flatten(&FlattenOptions::default()).text.trim(),
+            unrecovered
+                .flatten(&FlattenOptions::default())
+                .as_str()
+                .trim(),
             "Hello"
         );
 
@@ -1263,7 +1264,10 @@ mod tests {
         let recovered = TextPage::from_display_list(&list, &recover_opts, &CancelToken::new())
             .expect("recovered text page");
         assert_eq!(
-            recovered.flatten(&FlattenOptions::default()).text.trim(),
+            recovered
+                .flatten(&FlattenOptions::default())
+                .as_str()
+                .trim(),
             "Hello"
         );
     }

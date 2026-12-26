@@ -929,13 +929,11 @@ mod tests {
         assert!(
             !hollow_list
                 .events()
-                .iter()
                 .any(|event| matches!(event, Event::FillText { .. }))
         );
         assert!(
             hollow_list
                 .events()
-                .iter()
                 .any(|event| matches!(event, Event::StrokeText { .. }))
         );
     }

@@ -834,7 +834,8 @@ fn render_inlines(node: Node<'_>, styles: &OdfStyles, out: &mut String, depth: u
 
 #[cfg(test)]
 mod tests {
-    use rupdf_display::{Color, Event, PageOptions};
+    use rupdf_core::CancelToken;
+    use rupdf_display::{Event, PageOptions};
 
     use super::super::super::package::testing::zip;
     use super::*;
@@ -964,7 +965,7 @@ mod tests {
         let mut opts = test_options();
         opts.office.notes = NotesPlacement::Omit;
         let doc = open(Arc::clone(&file), &opts).expect("opens ODP");
-        assert_eq!(doc.page_count(), 1);
+        assert_eq!(doc.page_count(&CancelToken::new()).expect("page count"), 1);
         assert_eq!(doc.outline().len(), 1);
 
         let list = doc
@@ -973,16 +974,19 @@ mod tests {
         let mut has_title_style = false;
         let mut has_shape_path = false;
         let mut all_text = String::new();
-        let expected_color = Color::srgb_u8(0xcc, 0x22, 0x44);
         for event in list.events() {
             match event {
-                Event::FillText { text, brush, .. } => {
+                Event::FillText { text, paint, .. } => {
                     for span in &text.spans {
                         all_text.push_str(span.text());
                         all_text.push(' ');
+                        let font_size = span.matrix.a.hypot(span.matrix.b);
+                        let is_crimson = paint.components.len() >= 3
+                            && (paint.components[0] - (0xcc as f32 / 255.0)).abs() < 0.02
+                            && (paint.components[1] - (0x22 as f32 / 255.0)).abs() < 0.02;
                         if span.text().contains("Styled")
-                            && (text.size - 28.0).abs() < 0.5
-                            && brush.as_solid() == Some(expected_color)
+                            && (font_size - 28.0).abs() < 0.5
+                            && is_crimson
                         {
                             has_title_style = true;
                         }
@@ -1010,6 +1014,11 @@ mod tests {
         // With include_hidden = true -> 2 slides.
         opts.office.include_hidden = true;
         let doc_with_hidden = open(file, &opts).expect("opens ODP with hidden slide");
-        assert_eq!(doc_with_hidden.page_count(), 2);
+        assert_eq!(
+            doc_with_hidden
+                .page_count(&CancelToken::new())
+                .expect("page count"),
+            2
+        );
     }
 }

@@ -2098,7 +2098,9 @@ fn image_ink_coverage_pct(image: &Image) -> f64 {
         return 0.0;
     }
     let ink_pixels = rgb
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|px| px.iter().any(|&c| c < INK_THRESHOLD))
         .count();
     (ink_pixels as f64 / total_pixels as f64) * 100.0

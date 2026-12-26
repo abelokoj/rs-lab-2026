@@ -3895,7 +3895,7 @@ mod tests {
         let mut pdf_spec = crate::syntax::FileSpec::default();
         pdf_spec.name = "nested.pdf".to_owned();
         pdf_spec.mime_type = Some("application/pdf".to_owned());
-        edit.add_attachment(pdf_spec, b"%PDF-1.7\n%%EOF\n".to_vec());
+        edit.attach_file(&pdf_spec, b"%PDF-1.7\n%%EOF\n");
         let file = edit.commit();
 
         let loader = test_loader(file.clone());
@@ -3924,8 +3924,8 @@ mod tests {
 
     #[test]
     fn redacts_authenticated_encrypted_file_without_password_in_options() {
-        use crate::syntax::crypt::{EncryptionMethod, EncryptionSettings};
         use crate::syntax::write::EncryptionChange;
+        use crate::syntax::{EncryptionMethod, EncryptionSettings};
 
         let plain = page_file(
             "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>",

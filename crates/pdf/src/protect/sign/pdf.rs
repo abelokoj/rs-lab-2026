@@ -2039,10 +2039,13 @@ mod tests {
 
     #[test]
     fn pades_lt_and_lta_reject_missing_or_empty_validation_material() {
+        use crate::protect::ValidationRequest;
+        use crate::protect::error::ExternalError;
+
         struct EmptyValidation;
-        impl super::super::signer::ValidationSource for EmptyValidation {
-            fn fetch(&self, _url: &str) -> Result<Vec<u8>, super::super::signer::SignError> {
-                Err(super::super::signer::SignError::new("no network"))
+        impl ValidationSource for EmptyValidation {
+            fn fetch(&self, _request: &ValidationRequest) -> Result<Vec<u8>, ExternalError> {
+                Err(ExternalError::new("no network"))
             }
         }
 

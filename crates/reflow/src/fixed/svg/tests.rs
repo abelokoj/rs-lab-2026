@@ -649,7 +649,7 @@ fn fe_image_turbulence_convolve_and_hsl_blend_work_end_to_end() {
     let rupdf_display::RasterSamples::Eight(turb_bytes) = &turb_raster.samples else {
         panic!("expected 8-bit samples");
     };
-    assert!(turb_bytes.chunks_exact(4).any(|px| px[3] > 0));
+    assert!(turb_bytes.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
 
     let data_raster = images[1]
         .decode(req, &CancelToken::new())
@@ -659,7 +659,9 @@ fn fe_image_turbulence_convolve_and_hsl_blend_work_end_to_end() {
     };
     assert!(
         data_bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] > 240 && px[1] == 0 && px[2] == 0 && px[3] == 255),
         "expected red pixel from data-URI feImage"
     );

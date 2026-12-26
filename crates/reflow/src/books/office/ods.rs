@@ -945,7 +945,7 @@ mod tests {
                         text.push(' ');
                     }
                 }
-                Event::DrawImage { .. } => image_count += 1,
+                Event::FillImage { .. } => image_count += 1,
                 _ => {}
             }
         }

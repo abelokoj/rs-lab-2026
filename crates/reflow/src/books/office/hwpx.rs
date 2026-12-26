@@ -1678,7 +1678,6 @@ fn expand_hwp_numbering_template(
 
 #[cfg(test)]
 mod tests {
-    use rupdf_core::DiagnosticKind;
     use rupdf_display::{Event, PageOptions};
 
     use super::super::super::package::testing::zip;
@@ -1845,17 +1844,13 @@ mod tests {
             "missing hp:switch default fallback: {text}"
         );
 
-        let warnings = opts.diagnostics.drain();
+        let warnings = opts.diagnostics.take();
         assert!(
-            warnings
-                .iter()
-                .any(|d| d.kind == DiagnosticKind::Warning && d.message.contains("OLE")),
+            warnings.iter().any(|d| d.contains("OLE")),
             "expected OLE warning, got {warnings:?}"
         );
         assert!(
-            warnings
-                .iter()
-                .any(|d| d.kind == DiagnosticKind::Warning && d.message.contains("equation")),
+            warnings.iter().any(|d| d.contains("equation")),
             "expected equation warning, got {warnings:?}"
         );
     }
