@@ -1012,7 +1012,7 @@ fn subset_bare_cff2(
         let raw = RawGlyphId::new(gid);
         let subfont_idx = cff
             .subfont_index(raw)
-            .map_err(|_| FontError::Corrupt("damaged CFF2 FDSelect"))?;
+            .ok_or(FontError::Corrupt("damaged CFF2 FDSelect"))?;
         let subfont = cff
             .subfont(subfont_idx, &[])
             .map_err(|_| FontError::Corrupt("damaged CFF2 subfont"))?;

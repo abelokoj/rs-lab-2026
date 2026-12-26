@@ -65,10 +65,6 @@ impl<'a> StuffedBits<'a> {
         self.pos >= self.data.len() && self.bits_left == 0
     }
 
-    pub(super) const fn offset(&self) -> usize {
-        self.pos
-    }
-
     pub(super) fn peek_u16_aligned(&self) -> Option<u16> {
         let bytes = self.data.get(self.pos..self.pos + 2)?;
         Some(u16::from_be_bytes([bytes[0], bytes[1]]))

@@ -777,7 +777,7 @@ impl Size {
         let has_signed = parts.iter().any(|&[ssiz, _, _]| (ssiz & 0x80) != 0);
         let sound =
             across > 0 && down > 0 && count <= 255 && precisions.iter().all(|&bits| bits <= 31);
-        sound.then(|| Self {
+        sound.then_some(Self {
             width: across,
             height: down,
             precisions,
@@ -867,11 +867,13 @@ mod tests {
         .concat()
     }
 
+    type TestComponent<'a> = ((u8, u8, u8), &'a [i32]);
+
     /// Builds a valid 0-level reversible J2K codestream with arbitrary `(Ssiz, XRsiz, YRsiz)`,
     /// reference-grid origin `(xosiz, yosiz)`, `mct` flag, and level-shifted integer component planes.
     fn build_custom_j2k(
         (xosiz, yosiz, xsiz, ysiz): (u32, u32, u32, u32),
-        comps: &[((u8, u8, u8), &[i32])],
+        comps: &[TestComponent<'_>],
         mct: bool,
     ) -> Vec<u8> {
         let guard_bits = 2_u32;

@@ -33,7 +33,6 @@ struct ComponentSpec {
     h_samp: usize,
     v_samp: usize,
     q_table: usize,
-    blocks_x: usize,
     blocks_y: usize,
     width: usize,
     height: usize,
@@ -402,7 +401,6 @@ fn parse_sof_12bit(
             h_samp,
             v_samp,
             q_table: usize::from(tq),
-            blocks_x,
             blocks_y,
             width: comp_w,
             height: comp_h,
@@ -718,18 +716,19 @@ fn decode_one_block(
         }
     }
 
-    for y in 0..8 {
-        let dst_row = (origin_y + y) * stride + origin_x;
-        let Some(dst) = plane.get_mut(dst_row..dst_row + 8) else {
-            continue;
-        };
-        for (x, out_sample) in dst.iter_mut().enumerate() {
+    let mut block_out = [[0_u16; 8]; 8];
+    for (y, out_row) in block_out.iter_mut().enumerate() {
+        for (x, out_sample) in out_row.iter_mut().enumerate() {
             let mut sum = 0.0_f64;
-            for v in 0..8 {
-                sum += rows_out[v * 8 + x] * cosines[v][y];
+            for (v, cos_row) in cosines.iter().enumerate() {
+                sum += rows_out[v * 8 + x] * cos_row[y];
             }
             let shifted = (sum + LEVEL_SHIFT_12BIT).round() as i32;
             *out_sample = shifted.clamp(0, MAX_12BIT) as u16;
+        }
+        let dst_row = (origin_y + y) * stride + origin_x;
+        if let Some(dst) = plane.get_mut(dst_row..dst_row + 8) {
+            dst.copy_from_slice(out_row);
         }
     }
     Some(())

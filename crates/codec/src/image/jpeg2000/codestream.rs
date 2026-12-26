@@ -39,8 +39,6 @@ const MAX_BITPLANES: u8 = 31;
 /// Decoded plane for a single codestream component, upsampled to `(width, height)`.
 #[derive(Debug)]
 pub(super) struct DecodedComponent {
-    /// Original bit precision (`1..=31`).
-    pub(super) precision: u8,
     /// Unsigned samples in `0..=(1 << precision) - 1`, row-major over `width * height`.
     pub(super) samples: Vec<u32>,
 }
@@ -87,7 +85,6 @@ impl Rect32 {
 #[derive(Debug, Clone, Copy)]
 struct ComponentSiz {
     precision: u8,
-    is_signed: bool,
     dx: u32,
     dy: u32,
 }
@@ -178,7 +175,6 @@ impl Progression {
 
 #[derive(Debug, Clone)]
 struct CodingParams {
-    has_precincts: bool,
     use_sop: bool,
     use_eph: bool,
     decomp_levels: u8,
@@ -832,10 +828,7 @@ pub(super) fn decode_codestream(
                     .collect()
             }
         };
-        components.push(DecodedComponent {
-            precision: cs.precision,
-            samples,
-        });
+        components.push(DecodedComponent { samples });
     }
 
     Ok(DecodedCodestream {
@@ -1355,8 +1348,8 @@ fn build_progression_packets(
                 for r in r_start..r_end {
                     let (dx_min, dy_min) = min_grid_steps(tile, comp_res, c_start..c_end, r..r + 1);
                     for_grid_positions(tile.rect, (dx_min, dy_min), |x, y| {
-                        for c in c_start..c_end {
-                            if let Some(p) = precinct_at(tile, &comp_res[c], c, r, x, y) {
+                        for (c, res_list) in comp_res.iter().enumerate().take(c_end).skip(c_start) {
+                            if let Some(p) = precinct_at(tile, res_list, c, r, x, y) {
                                 for l in 0..l_end {
                                     emit(l, r, c, p);
                                 }
@@ -1369,9 +1362,9 @@ fn build_progression_packets(
                 let (dx_min, dy_min) =
                     min_grid_steps(tile, comp_res, c_start..c_end, r_start..r_end);
                 for_grid_positions(tile.rect, (dx_min, dy_min), |x, y| {
-                    for c in c_start..c_end {
+                    for (c, res_list) in comp_res.iter().enumerate().take(c_end).skip(c_start) {
                         for r in r_start..r_end {
-                            if let Some(p) = precinct_at(tile, &comp_res[c], c, r, x, y) {
+                            if let Some(p) = precinct_at(tile, res_list, c, r, x, y) {
                                 for l in 0..l_end {
                                     emit(l, r, c, p);
                                 }
@@ -1504,8 +1497,7 @@ fn reconstruct_component_int(
     let mut cur = decode_subband_int(comp, ll_sb, cb_vals, cb_lowest)?;
     let mut cur_rect = resolutions[0].rect;
 
-    for r in 1..=usize::from(max_res) {
-        let rg = &resolutions[r];
+    for rg in &resolutions[1..=usize::from(max_res)] {
         let sbs = &subbands[rg.subbands.clone()];
         let hl = decode_subband_int(comp, &sbs[0], cb_vals, cb_lowest)?;
         let lh = decode_subband_int(comp, &sbs[1], cb_vals, cb_lowest)?;
@@ -1599,8 +1591,7 @@ fn reconstruct_component_float(
     let mut cur = decode_subband_float(comp, ll_sb, cb_vals, cb_lowest)?;
     let mut cur_rect = resolutions[0].rect;
 
-    for r in 1..=usize::from(max_res) {
-        let rg = &resolutions[r];
+    for rg in &resolutions[1..=usize::from(max_res)] {
         let sbs = &subbands[rg.subbands.clone()];
         let hl = decode_subband_float(comp, &sbs[0], cb_vals, cb_lowest)?;
         let lh = decode_subband_float(comp, &sbs[1], cb_vals, cb_lowest)?;
@@ -1944,18 +1935,12 @@ fn parse_siz(body: &[u8]) -> Result<SizHeader, CodecError> {
     for entry in body[36..36 + csiz * 3].as_chunks::<3>().0 {
         let ssiz = entry[0];
         let precision = (ssiz & 0x7f) + 1;
-        let is_signed = (ssiz & 0x80) != 0;
         let dx = u32::from(entry[1]);
         let dy = u32::from(entry[2]);
         if precision == 0 || precision > MAX_BITPLANES || dx == 0 || dy == 0 {
             return Err(CORRUPT);
         }
-        components.push(ComponentSiz {
-            precision,
-            is_signed,
-            dx,
-            dy,
-        });
+        components.push(ComponentSiz { precision, dx, dy });
     }
     Ok(SizHeader {
         xsiz,
@@ -2005,7 +1990,6 @@ fn parse_coding_params(flags: u8, body: &[u8]) -> Result<CodingParams, CodecErro
         precincts.resize(num_res, (15, 15));
     }
     Ok(CodingParams {
-        has_precincts,
         use_sop: (flags & 0x02) != 0,
         use_eph: (flags & 0x04) != 0,
         decomp_levels,
