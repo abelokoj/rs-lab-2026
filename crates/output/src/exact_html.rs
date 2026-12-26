@@ -586,6 +586,7 @@ fn collect_block_segments(
             }
         }
         BlockContent::Image(_) | BlockContent::Vector(_) => {}
+        _ => {}
     }
 }
 

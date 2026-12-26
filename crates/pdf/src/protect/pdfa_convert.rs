@@ -788,7 +788,7 @@ fn evaluate_policy_rule(file: &File, rule: &PolicyRule) -> PolicyFinding {
                 rule: rule.clone(),
                 passed: ok,
                 message: match found {
-                    Some(v) if ok => format!("/Info /{key} matches expected substring"),
+                    Some(_) if ok => format!("/Info /{key} matches expected substring"),
                     Some(v) => {
                         format!("/Info /{key} value {v:?} does not contain {expected_substring:?}")
                     }
@@ -1223,7 +1223,7 @@ fn embed_missing_fonts(
             FontFormat::TrueType => ("FontFile2", None),
             FontFormat::OpenTypeCff => ("FontFile3", Some("OpenType")),
             FontFormat::Cff => ("FontFile3", Some("Type1C")),
-            FontFormat::Type1 => continue,
+            _ => continue,
         };
 
         let mut fstream_dict = Dict::new();
@@ -1295,7 +1295,8 @@ fn find_unembedded_fonts(file: &File) -> Vec<(ObjRef, String)> {
         if !dict.is_type("Font") {
             continue;
         }
-        let Some(subtype) = file.get(dict, "Subtype").as_name() else {
+        let subtype_obj = file.get(dict, "Subtype");
+        let Some(subtype) = subtype_obj.as_name() else {
             continue;
         };
         if matches!(subtype.as_bytes(), b"Type0" | b"Type3") {

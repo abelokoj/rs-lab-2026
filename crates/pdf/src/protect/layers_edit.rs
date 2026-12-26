@@ -318,7 +318,6 @@ pub fn delete_layer(
             if modified {
                 let bytes = write_operations(&rewritten);
                 new_content_ref = Some(edit.add(pack_stream(Dict::new(), bytes)));
-                page_changed = true;
             }
             let mut updated_res = Dict::clone(&resources);
             let mut updated_props = properties;

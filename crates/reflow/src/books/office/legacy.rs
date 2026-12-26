@@ -231,9 +231,9 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                     &mut title_buf,
                     &mut author_buf,
                 );
-                pending_high_surrogate = None;
 
                 if next == b'*' {
+                    pending_high_surrogate = None;
                     if let Some(top) = stack.last_mut() {
                         top.dest = RtfDest::Skip;
                     }
@@ -241,6 +241,7 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                     continue;
                 }
                 if !next.is_ascii_alphabetic() {
+                    pending_high_surrogate = None;
                     i += 1;
                     if skip_chars > 0 {
                         skip_chars -= 1;
@@ -309,6 +310,10 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                 // A single space delimiter after a control word is consumed by the parser.
                 if bytes.get(i) == Some(&b' ') {
                     i += 1;
+                }
+
+                if word != b"u" {
+                    pending_high_surrogate = None;
                 }
 
                 match word {
@@ -487,12 +492,12 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                     &mut title_buf,
                     &mut author_buf,
                 );
-                pending_high_surrogate = None;
                 i += 1;
                 if skip_chars > 0 {
                     skip_chars -= 1;
                     continue;
                 }
+                pending_high_surrogate = None;
                 if state.dest != RtfDest::Skip && b >= 0x20 {
                     let ch = char::from(b);
                     let mut buf = [0_u8; 4];

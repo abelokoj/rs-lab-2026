@@ -358,10 +358,10 @@ impl MatchFinder {
         let mut prev = vec![u32::MAX; span];
 
         if span >= MIN_LEN {
-            for rel in 0..=(span - MIN_LEN) {
+            for (rel, prev_slot) in prev.iter_mut().enumerate().take((span - MIN_LEN) + 1) {
                 let abs = window_start + rel;
                 let h = hash3(input[abs], input[abs + 1], input[abs + 2]);
-                prev[rel] = head[h];
+                *prev_slot = head[h];
                 head[h] = rel as u32;
             }
         }
@@ -539,8 +539,7 @@ fn optimal_lz77(
                 }
             }
 
-            for mlen in MIN_LEN..=best {
-                let dist = sublen[mlen];
+            for (mlen, &dist) in sublen.iter().enumerate().take(best + 1).skip(MIN_LEN) {
                 let (lsym, lextra) = length_symbol_extra(mlen as u16);
                 let (dsym, dextra) = dist_symbol_extra(dist);
                 let mcost = base_cost

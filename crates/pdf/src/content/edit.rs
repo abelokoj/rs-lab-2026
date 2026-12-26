@@ -2096,7 +2096,8 @@ fn try_encode_with_simple_pdf_font(pdf_font: &PdfFont, lines: &[String]) -> Opti
     }
     let mut reverse: HashMap<char, u8> = HashMap::new();
     for code in 0..=u8::MAX {
-        let mut iter = pdf_font.decode(&[code]);
+        let code_buf = [code];
+        let mut iter = pdf_font.decode(&code_buf);
         let Some(ch) = iter.next() else {
             continue;
         };

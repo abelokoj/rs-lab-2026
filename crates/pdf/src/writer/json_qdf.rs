@@ -778,7 +778,7 @@ pub fn fix_qdf(edited_bytes: &[u8]) -> Result<Vec<u8>, WritePdfError> {
                     let mut post_lexer = Lexer::new(edited_bytes, obj_parser.position());
                     let next_kw = post_lexer.next_token();
 
-                    if let (Object::Dict(dict), Token::Keyword(kw)) = (&parsed_obj, next_kw)
+                    if let (Object::Dict(dict), Token::Keyword(kw)) = (&parsed_obj, &next_kw)
                         && kw.starts_with(b"stream")
                     {
                         let kw_start = post_lexer.position() - kw.len();
@@ -2408,7 +2408,7 @@ mod tests {
         let stream_bytes = b"BT /F1 12 Tf 20 100 Td (Hello Gate 18!) Tj ET\n".to_vec();
         let mut stream_dict = Dict::new();
         stream_dict.set("Filter", Object::name("FlateDecode"));
-        stream_dict.set("CustomReal", Real::new(3.25));
+        stream_dict.set("CustomReal", Object::Real(Real::new(3.25)));
         let content_ref = edit.add(Stream::new(stream_dict, encode_flate(&stream_bytes, 6)));
 
         let mut font = Dict::new();
@@ -2436,7 +2436,7 @@ mod tests {
         info.set("FlagFalse", false);
         info.set("NullVal", Object::Null);
         info.set("IntVal", -42_i64);
-        info.set("RealVal", Real::new(1.5));
+        info.set("RealVal", Object::Real(Real::new(1.5)));
         info.set("Odd#Name/Key", Object::name("Value#1"));
         let info_ref = edit.add(info);
         edit.set_trailer_entry("Info", Some(info_ref.into()));

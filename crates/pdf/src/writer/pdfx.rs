@@ -619,7 +619,8 @@ fn check_pdfa4e(file: &File) -> ConformanceReport {
         let Some(dict) = obj.as_dict() else {
             continue;
         };
-        let Some(subtype) = file.get(dict, "Subtype").as_name() else {
+        let subtype_obj = file.get(dict, "Subtype");
+        let Some(subtype) = subtype_obj.as_name() else {
             continue;
         };
         if *subtype == "3D" {
@@ -1450,7 +1451,8 @@ fn check_fonts_embedded(
         if !dict.is_type("Font") {
             continue;
         }
-        let Some(subtype) = file.get(dict, "Subtype").as_name() else {
+        let subtype_obj = file.get(dict, "Subtype");
+        let Some(subtype) = subtype_obj.as_name() else {
             continue;
         };
         if matches!(subtype.as_bytes(), b"Type0" | b"Type3") {
@@ -1494,7 +1496,8 @@ fn check_unicode_mappings(
         if !dict.is_type("Font") {
             continue;
         }
-        let Some(subtype) = file.get(dict, "Subtype").as_name() else {
+        let subtype_obj = file.get(dict, "Subtype");
+        let Some(subtype) = subtype_obj.as_name() else {
             continue;
         };
         if matches!(subtype.as_bytes(), b"Type0" | b"Type3") && !dict.contains_key("ToUnicode") {
