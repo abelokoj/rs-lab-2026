@@ -639,7 +639,8 @@ fn find_phones(text: &str) -> Vec<(usize, usize)> {
     while i < bytes.len() {
         let b = bytes[i];
         let starts = b == b'+' || b == b'(' || b.is_ascii_digit();
-        let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let left_ok = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric() && !matches!(bytes[i - 1], b'-' | b'.'));
         if !starts || !left_ok {
             i += 1;
             continue;
@@ -648,7 +649,7 @@ fn find_phones(text: &str) -> Vec<(usize, usize)> {
         let mut digit_count = 0usize;
         let mut has_cue = b == b'+' || b == b'(';
         let mut prev_space = false;
-        while j < bytes.len() && digit_count <= 15 {
+        while j < bytes.len() {
             let ch = bytes[j];
             if ch.is_ascii_digit() {
                 digit_count += 1;
@@ -671,6 +672,10 @@ fn find_phones(text: &str) -> Vec<(usize, usize)> {
         let mut end = j;
         while end > i && matches!(bytes[end - 1], b' ' | b'-' | b'.' | b'(') {
             end -= 1;
+        }
+        if digit_count > 15 {
+            i = end.max(i + 1);
+            continue;
         }
         let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
         let slice = &bytes[i..end];

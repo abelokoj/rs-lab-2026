@@ -1026,6 +1026,15 @@ fn write_pretty_object(out: &mut Vec<u8>, obj: &Object, depth: usize) {
             }
             out.push(b']');
         }
+        Object::String(s) => {
+            if s.is_hex() || s.as_bytes().iter().any(|&b| !(0x20..=0x7E).contains(&b)) {
+                out.push(b'<');
+                out.extend_from_slice(hex_encode(s.as_bytes()).as_bytes());
+                out.push(b'>');
+            } else {
+                print(out, obj);
+            }
+        }
         other => print(out, other),
     }
 }

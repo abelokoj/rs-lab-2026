@@ -106,7 +106,7 @@ fn build_gate21_workflow_pdf() -> Arc<[u8]> {
     img_dict.set("Height", 4);
     img_dict.set("ColorSpace", Object::name("DeviceRGB"));
     img_dict.set("BitsPerComponent", 8);
-    let img_pixels = vec![40_u8, 120, 210].repeat(16);
+    let img_pixels = [40_u8, 120, 210].repeat(16);
     let img_ref = edit.add(Stream::new(img_dict, img_pixels));
 
     let mut fonts = Dict::new();

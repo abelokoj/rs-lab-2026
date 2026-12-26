@@ -1444,8 +1444,11 @@ mod tests {
             &[("/index.html", 0, topic.len() as u64)],
         );
 
-        let doc = open(Arc::from(chm_bytes), &OpenOptions::default())
-            .expect("compressed Section 1 CHM opens");
+        let opts = OpenOptions {
+            fonts: Arc::new(rupdf_font::FontLibrary::bundled()),
+            ..OpenOptions::default()
+        };
+        let doc = open(Arc::from(chm_bytes), &opts).expect("compressed Section 1 CHM opens");
         assert_eq!(doc.format(), DocumentFormat::Chm);
         assert!(doc.page_count(&CancelToken::new()).expect("pages") >= 1);
         let list = doc

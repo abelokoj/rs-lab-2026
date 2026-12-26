@@ -492,22 +492,44 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                     &mut title_buf,
                     &mut author_buf,
                 );
-                i += 1;
                 if skip_chars > 0 {
                     skip_chars -= 1;
+                    i += 1;
                     continue;
                 }
                 pending_high_surrogate = None;
-                if state.dest != RtfDest::Skip && b >= 0x20 {
-                    let ch = char::from(b);
-                    let mut buf = [0_u8; 4];
-                    emit_rtf_text(
-                        ch.encode_utf8(&mut buf),
-                        state,
-                        &mut current_para,
-                        &mut title_buf,
-                        &mut author_buf,
-                    );
+                let run_start = i;
+                while i < bytes.len()
+                    && !matches!(bytes[i], b'{' | b'}' | b'\\' | b'\r' | b'\n')
+                    && (0x20..0x80).contains(&bytes[i])
+                {
+                    i += 1;
+                }
+                if i > run_start {
+                    if state.dest != RtfDest::Skip
+                        && let Ok(text) = std::str::from_utf8(&bytes[run_start..i])
+                    {
+                        emit_rtf_text(
+                            text,
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                } else {
+                    if state.dest != RtfDest::Skip && b >= 0x20 {
+                        let ch = char::from(b);
+                        let mut buf = [0_u8; 4];
+                        emit_rtf_text(
+                            ch.encode_utf8(&mut buf),
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    i += 1;
                 }
             }
         }

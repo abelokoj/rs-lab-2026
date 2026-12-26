@@ -526,7 +526,7 @@ mod tests {
             "{bbox_xml}"
         );
         assert!(bbox_xml.contains("<doc>") && bbox_xml.contains("<word "));
-        assert!(bbox_xml.contains("A &amp; B"));
+        assert!(bbox_xml.contains(">&amp;<") && bbox_xml.contains(">&lt;test&gt;<"));
 
         let mut hocr_buf = Vec::new();
         write_hocr(std::slice::from_ref(&page), &mut hocr_buf).expect("hocr");

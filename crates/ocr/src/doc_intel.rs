@@ -368,9 +368,6 @@ fn classify_geometric(
     if math_density >= 0.14 && line_count <= 3 && trimmed.len() <= 160 {
         return (DocBlockKind::Formula, 0.84);
     }
-    if tb.role == TextRole::ListItem || is_list_prefix {
-        return (DocBlockKind::ListItem, 0.88);
-    }
     if rel_size >= 1.45 && y_rel_top < 0.35 && line_count <= 3 && trimmed.len() <= 180 {
         return (DocBlockKind::Title, 0.92);
     }
@@ -386,6 +383,9 @@ fn classify_geometric(
             0.80
         };
         return (DocBlockKind::Heading, conf);
+    }
+    if tb.role == TextRole::ListItem || is_list_prefix {
+        return (DocBlockKind::ListItem, 0.88);
     }
     (DocBlockKind::Paragraph, 0.85)
 }
