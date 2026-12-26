@@ -594,7 +594,7 @@ fn fe_image_turbulence_convolve_and_hsl_blend_work_end_to_end() {
     let vec_events = events(
         "<defs>
           <rect id='stamp' x='10' y='15' width='20' height='25' fill='#00ff00'/>
-          <filter id='fimg' filterUnits='userSpaceOnUse' x='0' y='0' width='60' height='60'>
+          <filter id='fimg' color-interpolation-filters='sRGB' filterUnits='userSpaceOnUse' x='0' y='0' width='60' height='60'>
             <feImage href='#stamp' result='img'/>
             <feFlood flood-color='#3366cc' result='bg'/>
             <feBlend in='img' in2='bg' mode='luminosity'/>

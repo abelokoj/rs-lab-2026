@@ -3625,7 +3625,9 @@ mod tests {
                 for span in &text.spans {
                     out.push_str(span.text());
                 }
-                out.push(' ');
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
             }
         }
         out

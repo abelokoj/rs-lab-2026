@@ -724,7 +724,7 @@ fn parse_data_style(node: Node<'_>, kind: DataKind) -> OdfDataStyle {
             }
             "currency-symbol" => {
                 let sym = child.text();
-                let sym = (!sym.trim().is_empty()).then(|| sym.trim().to_owned());
+                let sym = (!sym.trim().is_empty()).then_some(sym);
                 parts.push(DataPart::CurrencySymbol(sym));
             }
             "year" => {
@@ -3431,7 +3431,7 @@ mod tests {
             </office:styles>
             <office:automatic-styles>
               <style:page-layout style:name="pm1">
-                <style:page-layout-properties fo:page-width="300pt" fo:page-height="200pt" fo:margin="36pt"/>
+                <style:page-layout-properties fo:page-width="300pt" fo:page-height="360pt" fo:margin="36pt"/>
               </style:page-layout>
             </office:automatic-styles>
             <office:master-styles>

@@ -2617,6 +2617,11 @@ impl RenderCtx<'_> {
                 "object" => {
                     self.render_ole_object(child, path, out, depth + 1);
                 }
+                "control" => {
+                    self.package
+                        .diagnostics
+                        .warn("skipped ActiveX control in Word document");
+                }
                 "commentReference" => {
                     if self.include_comments
                         && let Some(id) = attr_local(child, "id")
@@ -2877,6 +2882,11 @@ impl RenderCtx<'_> {
                 }
                 "object" => {
                     self.render_ole_object(child, path, &mut inner, depth + 1);
+                }
+                "control" => {
+                    self.package
+                        .diagnostics
+                        .warn("skipped ActiveX control in Word document");
                 }
                 "AlternateContent" => {
                     if let Some(branch) = choose_docx_mc_branch(child) {

@@ -56,7 +56,11 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         }
     } else {
         match parsed.positionals().split_first() {
-            Some((first, rest)) if Path::new(first).exists() => {
+            Some((first, rest))
+                if Path::new(first).extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")
+                }) && Path::new(first).is_file() =>
+            {
                 (Some(first.as_str()), rest.to_vec())
             }
             _ => (None, parsed.positionals().to_vec()),

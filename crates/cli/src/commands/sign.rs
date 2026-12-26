@@ -1127,9 +1127,39 @@ mod tests {
         let server = std::thread::spawn(move || {
             for idx in 0..2 {
                 let (mut stream, _) = listener.accept().expect("accept");
-                let mut req_buf = [0_u8; 2048];
-                let n = stream.read(&mut req_buf).unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let mut req_bytes = Vec::with_capacity(512);
+                let mut chunk = [0_u8; 512];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(hdr_end) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let body_start = hdr_end + 4;
+                        let hdr_txt = String::from_utf8_lossy(&req_bytes[..hdr_end]);
+                        let content_len = hdr_txt
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(body_start + content_len);
+                    }
+                    if let Some(total) = expected_total
+                        && req_bytes.len() >= total
+                    {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_bytes);
                 let (ctype, payload): (&str, &[u8]) = if idx == 0 {
                     assert!(
                         req_str
@@ -1151,6 +1181,10 @@ mod tests {
                 );
                 stream.write_all(header.as_bytes()).expect("write header");
                 stream.write_all(payload).expect("write body");
+                stream.flush().expect("flush response");
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let mut drain = [0_u8; 64];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
             }
         });
 

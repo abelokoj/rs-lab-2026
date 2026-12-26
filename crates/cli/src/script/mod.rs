@@ -68,6 +68,12 @@ struct CliScriptHost {
 }
 
 impl ScriptHost for CliScriptHost {
+    fn now(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0) as i64
+    }
+
     fn console(&self, action: ConsoleAction<'_>) -> Result<(), ScriptError> {
         if let ConsoleAction::Print(text) = action {
             self.state.borrow_mut().stdout.push_str(text);
