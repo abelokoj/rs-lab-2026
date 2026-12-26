@@ -209,7 +209,8 @@ public final class JniSmokeTest {
                          Pixmap deskewed = gray.deskew();
                          Pixmap warped = scaled.autowarp()) {
                         check(scaled.getWidth() == 120 && scaled.getHeight() == 160, "scaled pixmap mismatch");
-                        check(gray.getNumberOfComponents() == 1, "gray pixmap component mismatch");
+                        check(gray.getNumberOfComponents() == (gray.getAlpha() ? 2 : 1),
+                                "gray pixmap component mismatch");
                         check(Float.isFinite(gray.detectSkew()), "detectSkew must be finite");
                         check(deskewed.getWidth() > 0 && warped.getWidth() > 0, "deskew/autowarp failed");
                     }

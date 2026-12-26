@@ -719,6 +719,7 @@ mod tests {
         let early = slicer(&units, &candidates).with_footnotes(vec![FootnoteEntry {
             index: 0,
             cite_bottom: 20.0,
+            cite_order: 0,
             height: 15.0,
         }]);
         assert_eq!(cuts(&early, 100.0), [(0.0, 70.0), (70.0, 100.0)]);
@@ -732,6 +733,7 @@ mod tests {
         let late = slicer(&units, &candidates).with_footnotes(vec![FootnoteEntry {
             index: 0,
             cite_bottom: 90.0,
+            cite_order: 0,
             height: 15.0,
         }]);
         assert_eq!(cuts(&late, 100.0), [(0.0, 80.0), (80.0, 100.0)]);
