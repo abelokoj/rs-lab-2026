@@ -807,9 +807,8 @@ fn default_ocr_options_do_not_double_existing_searchable_text() {
         &CancelToken::new(),
     )
     .expect("extract text");
-    let text = extracted
-        .flatten(&rupdf_stext::FlattenOptions::default())
-        .text;
+    let flat = extracted.flatten(&rupdf_stext::FlattenOptions::default());
+    let text = flat.as_str();
     assert_eq!(
         text.matches("HELLO").count(),
         1,

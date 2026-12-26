@@ -374,7 +374,7 @@ fn resolve_icc_from_cs_object(
         Object::Name(name) => {
             let cs_map = resources
                 .get("ColorSpace")
-                .and_then(|o| file.resolve(o).as_dict())?;
+                .and_then(|o| file.resolve(o).as_dict().cloned())?;
             let mapped = cs_map.get_bytes(name.as_bytes())?;
             resolve_icc_from_cs_object(file, mapped, resources, depth + 1)
         }

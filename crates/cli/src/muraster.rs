@@ -449,7 +449,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     let width_in = parse_positive_inches(parsed.value('w'), "media width")?;
     let height_in = parse_positive_inches(parsed.value('h'), "media height")?;
     let width_px = width_in.map(|inches| (inches * xdpi).round().max(1.0) as u32);
-    let height_px = height_in.map(|inches| (inches * ydpi).round().max(1.0) as u32);
+    let _height_px = height_in.map(|inches| (inches * ydpi).round().max(1.0) as u32);
 
     let extra_opts_joined = parsed.values('O').join(",");
     let color_mode = resolve_effective_color_mode(format, parsed.value('c'), &extra_opts_joined)?;
