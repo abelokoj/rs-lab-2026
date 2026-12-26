@@ -703,13 +703,14 @@ mod tests {
 
     #[test]
     fn non_extended_radial_outer_boundary_has_smooth_4x_subpixel_coverage() {
-        // Circle centered at (0.0, 0.5) with radius 5.375 crosses pixel x = 5 (`[5.0, 6.0]`) at
-        // x = 5.375, covering subpixel columns 5.125 and 5.375 (2 of 4 columns = 8 of 16 samples).
+        // Circle centered at (0.0, 0.5) with radius 5.5 crosses pixel x = 5 (`[5.0, 6.0]`) at
+        // x ~ 5.5, covering subpixel columns 5.125 and 5.375 across all 4 subpixel rows
+        // (sqrt(5.375^2 + 0.375^2) = 5.388 < 5.5 < 5.625, so 8 of 16 samples = 50%).
         let radial = shading(ShadingKind::Radial {
             start: Point::new(0.0, 0.5),
             start_radius: 0.0,
             end: Point::new(0.0, 0.5),
-            end_radius: 5.375,
+            end_radius: 5.5,
             domain: [0.0, 1.0],
             extend_start: false,
             extend_end: false,

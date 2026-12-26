@@ -732,6 +732,11 @@ fn page_to_svg_string(page: &rupdf::Page) -> Result<String, ScriptError> {
 
 fn register_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
     let class = Class::<JsPage>::new("Page")
+        .constructor(0, |_, _| {
+            Err(ScriptError::type_error(
+                "Page cannot be constructed directly; use Document.prototype.loadPage()",
+            ))
+        })
         .method("getBounds", 0, |this, _, _| {
             let bounds = this
                 .doc
@@ -3730,6 +3735,11 @@ fn page_has_overprint(file: &PdfFile, index: usize) -> Result<bool, ScriptError>
 
 fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
     let class = Class::<JsPdfPage>::new("PDFPage")
+        .constructor(0, |_, _| {
+            Err(ScriptError::type_error(
+                "PDFPage cannot be constructed directly; use PDFDocument.prototype.loadPage()",
+            ))
+        })
         .method("getBounds", 0, |this, _, _| {
             let doc = this.doc.borrow().snapshot_doc();
             let bounds = doc
@@ -4272,6 +4282,11 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
 
 fn register_pdf_graft_map(runtime: &mut Runtime) -> Result<(), ScriptError> {
     let class = Class::<JsPdfGraftMap>::new("PDFGraftMap")
+        .constructor(0, |_, _| {
+            Err(ScriptError::type_error(
+                "PDFGraftMap cannot be constructed directly; use PDFDocument.prototype.newGraftMap()",
+            ))
+        })
         .method("graftObject", 1, |this, scope, args| {
             let Value::Object(obj) = arg(args, 0) else {
                 return Err(ScriptError::type_error("graftObject requires a PDFObject"));

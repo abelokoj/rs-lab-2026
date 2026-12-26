@@ -115,7 +115,8 @@ impl BarcodeFormat {
             .collect();
         match normalized.as_str() {
             "codabar" | "nw7" | "usd4" | "ames" | "monarch" | "2of7" => Some(Self::Codabar),
-            "code39" | "code3of9" | "3of9" | "usd3" | "alpha39" => Some(Self::Code39),
+            "code39" | "code39ext" | "code39fullascii" | "code3of9" | "3of9" | "usd3"
+            | "alpha39" => Some(Self::Code39),
             "code93" | "uss93" => Some(Self::Code93),
             "code128" | "gs1128" | "ean128" | "ucc128" | "ucc" => Some(Self::Code128),
             "databar"

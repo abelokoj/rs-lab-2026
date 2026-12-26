@@ -900,7 +900,10 @@ mod tests {
     fn group_3_1d_round_trips_all_framing_modes() {
         let inverse = TEST_ROWS.map(|byte| !byte);
         let known = hex("0013505c004d5cd8009ad33001a8004d4170013543a1d0e8743a1d0e87");
-        assert_eq!(encode_ccitt_g3_1d(&inverse, 16, 6, true, false), known);
+        let rtc = [0x00_u8, 0x10, 0x01, 0x00, 0x10, 0x01, 0x00, 0x10, 0x01];
+        let got = encode_ccitt_g3_1d(&inverse, 16, 6, true, false);
+        assert_eq!(&got[..known.len()], &known[..]);
+        assert_eq!(&got[known.len()..], &rtc[..]);
 
         for (eol, byte_align) in [(false, false), (true, false), (false, true), (true, true)] {
             for (width, height) in [(1_usize, 7_usize), (7, 5), (16, 6), (65, 19), (3000, 5)] {

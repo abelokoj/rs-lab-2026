@@ -201,7 +201,7 @@ public final class JniSmokeTest {
                     check(pix.asPNG().length > 8, "PNG output too short");
                     check(pix.asPNM().length > 8, "PNM output too short");
                     check(pix.asPAM().length > 8, "PAM output too short");
-                    check(pix.digest().length == 16, "pixmap digest length mismatch");
+                    check(pix.digest().length == 32, "pixmap digest length mismatch");
                     check(bmp.getWidth() == 612, "bitmap width mismatch");
 
                     try (Pixmap scaled = pix.scale(120, 160);

@@ -6,7 +6,7 @@ import { Matrix, Point, Quad, Rect, TryLaterError, type WasmBindingsModule } fro
 import { RenderPool, type WorkerLike } from "../ts/pool.js";
 import type { WorkerRequest, WorkerResponse } from "../ts/worker.js";
 
-function countClassMethods(ctor: abstract new (...args: never[]) => unknown): number {
+function countClassMethods(ctor: { prototype: object }): number {
   const protoNames = Object.getOwnPropertyNames(ctor.prototype).filter(
     (name) => name !== "constructor" && !name.startsWith("_"),
   );
@@ -84,7 +84,7 @@ test("Exports all 28+ WASM classes and 437+ methods", () => {
 
   let totalMethods = 0;
   for (const cls of classes) {
-    totalMethods += countClassMethods(cls as unknown as abstract new (...args: never[]) => unknown);
+    totalMethods += countClassMethods(cls);
   }
   assert.ok(totalMethods >= 437, `expected >= 437 methods across WASM classes, got ${totalMethods}`);
   assert.ok(countClassMethods(rupdf.PDFAnnotation) >= 115);
@@ -96,7 +96,7 @@ test("Exports all 28+ WASM classes and 437+ methods", () => {
   assert.ok(countClassMethods(rupdf.Pixmap) >= 34);
   assert.ok(countClassMethods(rupdf.Link) >= 7);
   assert.ok(rupdf.Barcode.isSupportedFormat("qr"));
-  assert.equal(rupdf.Barcode.supportedFormats().length, 20);
+  assert.equal(rupdf.Barcode.supportedFormats().length, 21);
 });
 
 test("Cookie, Archive, Link, PDFAnnotation, PDFWidget, and Pixmap wrappers delegate cleanly", async () => {

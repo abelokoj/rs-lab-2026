@@ -687,10 +687,10 @@ fn fe_displacement_diffuse_specular_lighting_and_css_clip_path_shapes_work_end_t
           </filter>
         </defs>
         <rect x='0' y='0' width='20' height='20' filter='url(#flight)'/>
-        <rect x='30' y='0' width='20' height='20' style='clip-path: inset(2px 4px round 2px)'/>
-        <rect x='60' y='0' width='20' height='20' style='clip-path: circle(8px at 50% 50%)'/>
-        <rect x='90' y='0' width='20' height='20' style='clip-path: ellipse(40% 25% at center)'/>
-        <rect x='120' y='0' width='20' height='20' style='clip-path: polygon(evenodd, 0% 0%, 100% 0%, 50% 100%)'/>",
+        <rect x='22' y='0' width='16' height='20' style='clip-path: inset(2px 4px round 2px)'/>
+        <rect x='40' y='0' width='16' height='20' style='clip-path: circle(6px at 50% 50%)'/>
+        <rect x='58' y='0' width='16' height='20' style='clip-path: ellipse(40% 25% at center)'/>
+        <rect x='76' y='0' width='16' height='20' style='clip-path: polygon(evenodd, 0% 0%, 100% 0%, 50% 100%)'/>",
         &options,
     );
     assert!(

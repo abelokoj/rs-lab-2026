@@ -993,7 +993,11 @@ export class Buffer extends DisposableHandle<RawBuffer> {
         : initial instanceof Uint8Array
           ? initial
           : null;
-    super(initBytes !== null ? mod.Buffer.fromBytes(initBytes) : new mod.Buffer(initial ?? 0));
+    super(
+      initBytes !== null
+        ? mod.Buffer.fromBytes(initBytes)
+        : new mod.Buffer(typeof initial === "number" ? initial : 0),
+    );
   }
 
   public getLength(): number { return this.requireRaw().getLength(); }
@@ -2102,7 +2106,9 @@ export class PDFAnnotation extends DisposableHandle<RawPDFAnnotation> {
   // --- Icon, Open, Popup, Quadding & Default Appearance ---
   public getIcon(): string { return this.detail().icon ?? ""; }
   public setIcon(icon: string): void { this.requireRaw().setIcon(icon); }
-  public isOpen(): boolean { return this.detail().is_open; }
+  public get isOpen(): boolean { return super.isOpen; }
+  public getOpen(): boolean { return this.detail().is_open; }
+  public isPopupOpen(): boolean { return this.detail().is_open; }
   public setOpen(open: boolean): void { this.requireRaw().setOpen(open); }
   public hasPopup(): boolean { return this.detail().has_popup; }
   public getPopup(): PDFAnnotation | null {
@@ -2940,7 +2946,6 @@ export class Barcode {
     "maxicode",
     "code128",
     "code39",
-    "code39ext",
     "code93",
     "codabar",
     "itf",
@@ -2950,6 +2955,8 @@ export class Barcode {
     "upce",
     "gs1databar",
     "gs1databar_expanded",
+    "gs1databar_limited",
+    "dxfilmedge",
   ];
 
   public static encodeToPixmap(format: string, payload: string, scale = 4): Pixmap {

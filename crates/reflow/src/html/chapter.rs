@@ -1098,18 +1098,31 @@ impl Setups<'_> {
 fn collect_footnote_entries(strip: &Strip, marks: &Marks, dom: &Dom) -> Vec<FootnoteEntry> {
     let mut entries = Vec::with_capacity(strip.footnotes.len());
     for (index, item) in strip.footnotes.iter().enumerate() {
-        let mut earliest_bottom: Option<f32> = None;
+        let mut earliest: Option<(f32, usize)> = None;
         for &cite_node in &item.citations {
             let after = dom.following_outside(cite_node, dom.root());
             if let Some(mark) = marks.within(cite_node, after).first() {
                 let bottom = mark.unit.1;
-                earliest_bottom = Some(earliest_bottom.map_or(bottom, |prev| prev.min(bottom)));
+                let order = cite_node.index();
+                earliest = Some(match earliest {
+                    None => (bottom, order),
+                    Some((prev_b, prev_o)) => {
+                        if bottom.total_cmp(&prev_b).then_with(|| order.cmp(&prev_o))
+                            == std::cmp::Ordering::Less
+                        {
+                            (bottom, order)
+                        } else {
+                            (prev_b, prev_o)
+                        }
+                    }
+                });
             }
         }
-        if let Some(cite_bottom) = earliest_bottom {
+        if let Some((cite_bottom, cite_order)) = earliest {
             entries.push(FootnoteEntry {
                 index,
                 cite_bottom,
+                cite_order,
                 height: item.fragment.height,
             });
         }

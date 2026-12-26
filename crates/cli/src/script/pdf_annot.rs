@@ -542,6 +542,11 @@ fn register_pdf_annotation(
     let stamp_state = Rc::clone(&state);
 
     let class = Class::<JsPdfAnnotation>::new("PDFAnnotation")
+        .constructor(0, |_, _| {
+            Err(ScriptError::type_error(
+                "PDFAnnotation cannot be constructed directly; use PDFPage.prototype.createAnnotation()",
+            ))
+        })
         .method("getPage", 0, |this, scope, _| {
             Ok(Value::Object(scope.create(JsPdfPage {
                 doc: Rc::clone(&this.doc),
@@ -2775,6 +2780,11 @@ fn build_widget_text_layout(
 
 fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
     let class = Class::<JsPdfWidget>::new("PDFWidget")
+        .constructor(0, |_, _| {
+            Err(ScriptError::type_error(
+                "PDFWidget cannot be constructed directly; use PDFPage.prototype.createWidget()",
+            ))
+        })
         // Delegated PDFAnnotation / page / geometry methods
         .method("getPage", 0, |this, scope, _| {
             let Some(page) = widget_page_index(this) else {

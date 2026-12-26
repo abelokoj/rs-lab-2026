@@ -1934,6 +1934,9 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             doc.setCollection("tile");
             if (doc.getCollection().view !== "tile") throw new Error("setCollection failed");
 
+            var invDoc = new PDFDocument();
+            var invPageObj = invDoc.addPage([0, 0, 300, 200], 0, invDoc.newDictionary(), "0.2 0.3 0.4 rg 20 20 100 50 re f");
+            invDoc.insertPage(-1, invPageObj);
             var ciiXml = "<?xml version='1.0' encoding='UTF-8'?>" +
                 "<rsm:CrossIndustryInvoice xmlns:rsm='urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100' " +
                 "xmlns:ram='urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100'>" +
@@ -1943,9 +1946,9 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
                 "<rsm:SupplyChainTradeTransaction><ram:ApplicableHeaderTradeSettlement>" +
                 "<ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>" +
                 "<ram:SpecifiedTradeSettlementHeaderMonetarySummation><ram:GrandTotalAmount>199.00</ram:GrandTotalAmount></ram:SpecifiedTradeSettlementHeaderMonetarySummation>" +
-                "</ram:ApplicableHeaderTradeSettlement></ram:SupplyChainTradeTransaction></rsm:CrossIndustryInvoice>";
-            doc.embedInvoice(ciiXml);
-            var inv = doc.getInvoice();
+                "</ram:ApplicableHeaderTradeSettlement></rsm:SupplyChainTradeTransaction></rsm:CrossIndustryInvoice>";
+            invDoc.embedInvoice(ciiXml);
+            var inv = invDoc.getInvoice();
             if (!inv || inv.invoiceNumber !== "INV-2026-01") throw new Error("embedInvoice/getInvoice failed");
 
             // Signature widget + PDFPKCS7Signer
@@ -2139,7 +2142,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         assert!(
             fs::read_to_string(&svg_scaled)
                 .expect("svg")
-                .contains("width=\"240\"")
+                .contains("width=\"240pt\"")
         );
 
         // 5. Unknown-option diagnostics emitted to stderr across `draw`, `convert`, and `muraster` (`OUT-10`),

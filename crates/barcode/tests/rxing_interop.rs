@@ -47,27 +47,34 @@ fn decode_with_rxing(pm: &Pixmap, expected_format: RxFormat) -> rxing::RXingResu
     let mut possible = HashSet::new();
     possible.insert(expected_format);
     let hints = DecodeHints {
-        PossibleFormats: Some(possible),
+        PossibleFormats: Some(possible.clone()),
         TryHarder: Some(true),
         ReturnCodabarStartEnd: Some(true),
         ..DecodeHints::default()
     };
 
-    // First verify via RGBLuminanceSource + HybridBinarizer, falling back to Luma8LuminanceSource
-    // for readers (such as ZXing-C++ MicroQR) that query column/rotation views.
-    let rgb_src =
-        RGBLuminanceSource::new_with_width_height_pixels(w, h, &argb).expect("RGBLuminanceSource");
-    let mut rgb_bmp = BinaryBitmap::new(HybridBinarizer::new(rgb_src));
+    // Use Luma8LuminanceSource with TryHarder (supports 90-degree rotation views; rxing 0.9.4's
+    // RGBLuminanceSource::rotate_counter_clockwise panics with `not implemented` under TryHarder),
+    // falling back to upright RGBLuminanceSource without TryHarder if needed.
     let mut reader = MultiFormatReader::default();
-    if let Ok(res) = reader.decode_with_hints(&mut rgb_bmp, &hints) {
-        return res;
-    }
-
     let luma_src =
         Luma8LuminanceSource::new(luma, pm.width(), pm.height()).expect("Luma8LuminanceSource");
     let mut luma_bmp = BinaryBitmap::new(HybridBinarizer::new(luma_src));
+    if let Ok(res) = reader.decode_with_hints(&mut luma_bmp, &hints) {
+        return res;
+    }
+
+    let upright_hints = DecodeHints {
+        PossibleFormats: Some(possible),
+        TryHarder: Some(false),
+        ReturnCodabarStartEnd: Some(true),
+        ..DecodeHints::default()
+    };
+    let rgb_src =
+        RGBLuminanceSource::new_with_width_height_pixels(w, h, &argb).expect("RGBLuminanceSource");
+    let mut rgb_bmp = BinaryBitmap::new(HybridBinarizer::new(rgb_src));
     reader
-        .decode_with_hints(&mut luma_bmp, &hints)
+        .decode_with_hints(&mut rgb_bmp, &upright_hints)
         .unwrap_or_else(|e| panic!("rxing failed to decode {expected_format:?} ({w}x{h}): {e}"))
 }
 

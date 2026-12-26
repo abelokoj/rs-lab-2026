@@ -233,7 +233,7 @@ public class Pixmap extends NativeHandle {
         return new Pixmap(NativeBridge.pixmapToOpaque(requireHandle()));
     }
 
-    /** Computes a deterministic 16-byte content digest of this pixmap. */
+    /** Computes a deterministic 32-byte SHA-256 content digest of this pixmap. */
     public byte[] digest() {
         return NativeBridge.pixmapDigest(requireHandle());
     }

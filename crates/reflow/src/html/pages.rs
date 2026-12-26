@@ -41,6 +41,8 @@ pub(super) struct FootnoteEntry {
     pub(super) index: usize,
     /// Bottom edge of the citing line or unit in strip coordinates.
     pub(super) cite_bottom: f32,
+    /// Earliest citing DOM node index (preserves logical citation order on the same line).
+    pub(super) cite_order: usize,
     /// Rendered block height of the footnote fragment.
     pub(super) height: f32,
 }
@@ -246,6 +248,7 @@ impl Slicer {
         footnotes.sort_by(|a, b| {
             a.cite_bottom
                 .total_cmp(&b.cite_bottom)
+                .then_with(|| a.cite_order.cmp(&b.cite_order))
                 .then_with(|| a.index.cmp(&b.index))
         });
         self.footnotes = footnotes;
