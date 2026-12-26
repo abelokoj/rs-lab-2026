@@ -361,10 +361,10 @@ pub(crate) fn run_trim(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
              \n\
              Options:\n\
                -p <password>  Password for encrypted PDFs\n\
-               -b <box>       Target box: mediabox, cropbox (default), bleedbox, trimbox, artbox\n\
+               -b <box>       Target box: mediabox (default), cropbox, bleedbox, trimbox, artbox\n\
                -m <margins>   Inset margins: <all> | <v>,<h> | <top>,<right>,<bottom>,<left>\n\
-               -e             Invert box polarity (mark custom inset exclusion)\n\
-               -f             Fall back to MediaBox if requested box is missing\n\
+               -e             Exclude content inside the target box while keeping outer page boxes\n\
+               -f             Fall back to MediaBox if requested -b box is absent on a page\n\
                -o <out.pdf>   Output PDF path\n\
                --keep-content Update page boxes without filtering content streams\n\
                --json         Emit JSON trim report",
@@ -382,8 +382,9 @@ pub(crate) fn run_trim(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         ("out.pdf".to_owned(), &[])
     };
 
+    let explicit_box = parsed.value('b').is_some();
     let box_kind = match parsed.value('b') {
-        None => PageBox::Crop,
+        None => PageBox::Media,
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
             "media" | "mediabox" => PageBox::Media,
             "crop" | "cropbox" => PageBox::Crop,
@@ -399,8 +400,9 @@ pub(crate) fn run_trim(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     };
 
     let margins = parsed.value('m').map(parse_margins).transpose()?;
-    let _exclude = parsed.has('e');
-    let _fallback_media = parsed.has('f');
+    let exclude = parsed.has('e');
+    let fallback_media = parsed.has('f');
+    let keep_content = parsed.has_long("keep-content");
 
     let raw: Arc<[u8]> = fs::read(input_path)?.into();
     let file = File::open(
@@ -417,7 +419,7 @@ pub(crate) fn run_trim(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         parse_page_ranges(page_specs, file.page_count())?
     };
 
-    let outside = if parsed.has_long("keep-content") {
+    let outside = if keep_content {
         TrimOutside::KeepContent
     } else {
         TrimOutside::Remove
@@ -431,20 +433,58 @@ pub(crate) fn run_trim(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let mut total_images = 0_usize;
     let mut total_annots = 0_usize;
 
-    if let Some([top, right, bottom, left]) = margins {
-        // Apply per-page margin inset relative to each page's own bounds.
-        for &idx in &selected {
-            let page = current.page(idx)?;
-            let bounds = page.geometry(&current).bounds();
-            let custom = Rect::new(
-                bounds.x0 + left,
-                bounds.y0 + top,
-                bounds.x1 - right,
-                bounds.y1 - bottom,
+    for &idx in &selected {
+        let page = current.page(idx)?;
+        let Some(base_pdf_rect) =
+            resolve_trim_target_pdf_box(&current, &page, box_kind, explicit_box, fallback_media)
+        else {
+            if !json_mode {
+                writeln!(
+                    io.stderr,
+                    "warning: page {} lacks requested {:?} box (pass -f to fall back to MediaBox)",
+                    idx + 1,
+                    box_kind
+                )?;
+            }
+            continue;
+        };
+
+        let geometry = page.geometry(&current);
+        let mut target_page_rect = geometry.to_page().transform_rect(base_pdf_rect);
+        if let Some([top, right, bottom, left]) = margins {
+            target_page_rect = Rect::new(
+                target_page_rect.x0 + left,
+                target_page_rect.y0 + top,
+                target_page_rect.x1 - right,
+                target_page_rect.y1 - bottom,
             );
+        }
+
+        if exclude {
+            total_pages_trimmed += 1;
+            if !keep_content && !target_page_rect.is_empty() {
+                let mut r_opts = rupdf_pdf::protect::RedactOptions::default();
+                r_opts.default_overlay = None;
+                r_opts.images = rupdf_pdf::protect::RedactImageMode::Remove;
+                r_opts.graphics = rupdf_pdf::protect::RedactGraphicsMode::RemoveIfTouched;
+                r_opts.scrub_structure = false;
+                r_opts.scrub_metadata = false;
+                r_opts.verify_removed = false;
+                r_opts.password = parsed.value('p').map(str::to_owned);
+                let area = rupdf_pdf::protect::RedactionArea::rect(idx, target_page_rect);
+                let page_loader = loader.with_file(current.clone());
+                let (next, rep) =
+                    rupdf_pdf::protect::redact(&current, &page_loader, &[area], &r_opts, &cancel)?;
+                current = next;
+                total_glyphs += rep.removed_glyphs;
+                total_paths += rep.removed_paths;
+                total_images += rep.removed_images + rep.blanked_images;
+                total_annots += rep.removed_annotations;
+            }
+        } else {
             let mut opts = TrimOptions::default();
             opts.box_kind = box_kind;
-            opts.custom_box = Some(custom);
+            opts.custom_box = Some(target_page_rect);
             opts.pages = Some(vec![idx]);
             opts.outside = outside;
             opts.trim_annotations = outside;
@@ -457,19 +497,6 @@ pub(crate) fn run_trim(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             total_images += rep.removed_images;
             total_annots += rep.removed_annotations;
         }
-    } else {
-        let mut opts = TrimOptions::default();
-        opts.box_kind = box_kind;
-        opts.pages = Some(selected);
-        opts.outside = outside;
-        opts.trim_annotations = outside;
-        let (next, rep) = trim(&current, &loader, &opts, &cancel)?;
-        current = next;
-        total_pages_trimmed = rep.pages_trimmed;
-        total_glyphs = rep.removed_glyphs;
-        total_paths = rep.removed_paths;
-        total_images = rep.removed_images;
-        total_annots = rep.removed_annotations;
     }
 
     save(&current, &output_path, &WriteOptions::default())?;
@@ -506,5 +533,45 @@ fn parse_margins(spec: &str) -> CliResult<[f32; 4]> {
         _ => Err(CliError::usage(
             "-m expects 1, 2, or 4 comma-separated numbers",
         )),
+    }
+}
+
+fn resolve_trim_target_pdf_box(
+    file: &File,
+    page: &rupdf_pdf::syntax::Page,
+    box_kind: PageBox,
+    explicit_box: bool,
+    fallback_media: bool,
+) -> Option<Rect> {
+    if box_kind == PageBox::Media {
+        return Some(page.media_box(file));
+    }
+    let key = match box_kind {
+        PageBox::Media => "MediaBox",
+        PageBox::Crop => "CropBox",
+        PageBox::Bleed => "BleedBox",
+        PageBox::Trim => "TrimBox",
+        PageBox::Art => "ArtBox",
+    };
+    let explicit_rect = page.attribute(key).and_then(|obj| {
+        let resolved = file.resolve(obj);
+        let arr = resolved.as_array()?;
+        if arr.len() < 4 {
+            return None;
+        }
+        let x0 = file.resolve(&arr[0]).as_f64()? as f32;
+        let y0 = file.resolve(&arr[1]).as_f64()? as f32;
+        let x1 = file.resolve(&arr[2]).as_f64()? as f32;
+        let y1 = file.resolve(&arr[3]).as_f64()? as f32;
+        let r = Rect::new(x0, y0, x1, y1);
+        (!r.is_empty()).then_some(r)
+    });
+    if let Some(r) = explicit_rect {
+        return Some(r);
+    }
+    if fallback_media || !explicit_box {
+        Some(page.media_box(file))
+    } else {
+        None
     }
 }

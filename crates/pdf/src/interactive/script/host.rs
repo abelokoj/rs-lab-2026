@@ -7,7 +7,7 @@ use rupdf_display::LinkTarget;
 use rupdf_js::{Alert, AlertAnswer, ConsoleAction, Question, ScriptError, ScriptHost};
 
 use crate::content::{LayerSwitch, RadioGroups};
-use crate::interactive::form::SubmittedData;
+use crate::interactive::form::{HttpMethod, SubmittedData};
 use crate::syntax::ObjRef;
 
 /// Whether PDF form `JavaScript` execution is enabled.
@@ -85,6 +85,20 @@ pub struct SubmitRequest {
     pub data: SubmittedData,
 }
 
+impl SubmitRequest {
+    /// Returns the HTTP request method (`GET` or `POST`) for this submission.
+    #[must_use]
+    pub const fn http_method(&self) -> HttpMethod {
+        self.data.http_method
+    }
+
+    /// Returns whether this submission transmits the entire PDF document (`SubmitPDF`).
+    #[must_use]
+    pub const fn submit_pdf(&self) -> bool {
+        self.data.submit_pdf
+    }
+}
+
 /// Non-mutating document or viewer side effects requested by PDF actions or form scripts.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -116,12 +130,15 @@ pub enum ActionEffect {
 
 /// Application host asked to perform every outside effect of PDF form scripts.
 ///
-/// Every effect refuses by default (`NotAllowedError`), and the clock stands still at 1970-01-01
-/// UTC so scripts are deterministic and sandboxed unless the caller opts in.
+/// Every effect refuses by default (`NotAllowedError`), while [`FormScriptHost::now`] defaults to
+/// real wall-clock time in milliseconds since the Unix epoch (callers may override it for
+/// deterministic tests).
 pub trait FormScriptHost {
     /// Current time in milliseconds since 1970-01-01 UTC.
     fn now(&self) -> i64 {
-        0
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0) as i64
     }
 
     /// Seconds to add to UTC to obtain local time at `unix_seconds`.

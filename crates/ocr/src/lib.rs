@@ -51,7 +51,8 @@ pub use lang::{LanguageCode, LanguageSpec, Script, WritingDirection, char_script
 pub use layout::{
     ConnectedComponent, Connectivity, LayoutBlock, LayoutLine, LayoutWord, Orientation, PageLayout,
     classify_region_script, detect_orientation, find_connected_components, rlsa_blocks,
-    rlsa_horizontal, rlsa_vertical, segment_page, xy_cut_blocks,
+    rlsa_horizontal, rlsa_vertical, segment_page, segment_page_with_direction,
+    sort_line_boxes_reading_order, xy_cut_blocks, xy_cut_blocks_with_direction,
 };
 pub use model::{
     ActivationKind, ChecksumPolicy, DirectoryModelSource, LayerSpec, LoadedModelBundle,

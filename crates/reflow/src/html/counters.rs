@@ -11,6 +11,9 @@ const MAX_LEVELS: usize = 100;
 /// Most characters of a number made by repeating a symbol.
 const MAX_SYMBOLS: usize = 60;
 
+/// Largest absolute value written with additive CJK counter styles.
+const MAX_CJK_ADDITIVE: i32 = 99_999_999;
+
 /// How a counter is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CounterStyle {
@@ -28,6 +31,15 @@ pub(crate) enum CounterStyle {
     LowerArmenian,
     Georgian,
     Hebrew,
+    TradChineseInformal,
+    SimpChineseInformal,
+    TradChineseFormal,
+    SimpChineseFormal,
+    JapaneseInformal,
+    JapaneseFormal,
+    KoreanHangulFormal,
+    KoreanHanjaInformal,
+    KoreanHanjaFormal,
     /// Counts with these symbols as letters: a, b, ..., z, aa, ab.
     Alphabetic(&'static str),
     /// Counts with these symbols as digits from 0 on.
@@ -102,11 +114,16 @@ impl CounterStyle {
             "khmer" | "cambodian" => Self::Digits("០១២៣៤៥៦៧៨៩"),
             "myanmar" => Self::Digits("၀၁၂၃၄၅၆၇၈၉"),
             "tibetan" => Self::Digits("༠༡༢༣༤༥༦༧༨༩"),
-            "cjk-decimal"
-            | "cjk-ideographic"
-            | "simp-chinese-informal"
-            | "trad-chinese-informal"
-            | "japanese-informal" => Self::Digits("〇一二三四五六七八九"),
+            "cjk-decimal" => Self::Digits("〇一二三四五六七八九"),
+            "cjk-ideographic" | "trad-chinese-informal" => Self::TradChineseInformal,
+            "simp-chinese-informal" => Self::SimpChineseInformal,
+            "trad-chinese-formal" => Self::TradChineseFormal,
+            "simp-chinese-formal" => Self::SimpChineseFormal,
+            "japanese-informal" => Self::JapaneseInformal,
+            "japanese-formal" => Self::JapaneseFormal,
+            "korean-hangul-formal" => Self::KoreanHangulFormal,
+            "korean-hanja-informal" => Self::KoreanHanjaInformal,
+            "korean-hanja-formal" => Self::KoreanHanjaFormal,
             "inside" | "outside" | "inherit" | "initial" | "unset" => return None,
             _ => Self::Decimal,
         })
@@ -133,6 +150,83 @@ impl CounterStyle {
             Self::LowerArmenian => letters(value, 9999, "աբգդեզէըթժիլխծկհձղճմյնշոչպջռսվտրցւփք"),
             Self::Georgian => letters(value, 9999, "აბგდევზჱთიკლმნჲოპჟრსტჳფქღყშჩცძწჭხჴჯჰ"),
             Self::Hebrew => hebrew(value),
+            Self::TradChineseInformal => chinese(
+                value,
+                &['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'],
+                &['十', '百', '千'],
+                '萬',
+                "負",
+                true,
+            ),
+            Self::SimpChineseInformal => chinese(
+                value,
+                &['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'],
+                &['十', '百', '千'],
+                '万',
+                "负",
+                true,
+            ),
+            Self::TradChineseFormal => chinese(
+                value,
+                &['零', '壹', '貳', '參', '肆', '伍', '陸', '柒', '捌', '玖'],
+                &['拾', '佰', '仟'],
+                '萬',
+                "負",
+                false,
+            ),
+            Self::SimpChineseFormal => chinese(
+                value,
+                &['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖'],
+                &['拾', '佰', '仟'],
+                '万',
+                "负",
+                false,
+            ),
+            Self::JapaneseInformal => japanese_or_korean(
+                value,
+                &['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'],
+                &['十', '百', '千'],
+                '万',
+                "マイナス",
+                true,
+                false,
+            ),
+            Self::JapaneseFormal => japanese_or_korean(
+                value,
+                &['零', '壱', '弐', '参', '四', '伍', '六', '七', '八', '九'],
+                &['拾', '百', '阡'],
+                '万',
+                "マイナス",
+                false,
+                false,
+            ),
+            Self::KoreanHangulFormal => japanese_or_korean(
+                value,
+                &['영', '일', '이', '삼', '사', '오', '육', '칠', '팔', '구'],
+                &['십', '백', '천'],
+                '만',
+                "마이너스 ",
+                false,
+                false,
+            ),
+            Self::KoreanHanjaInformal => japanese_or_korean(
+                value,
+                &['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'],
+                &['十', '百', '千'],
+                '萬',
+                "마이너스 ",
+                true,
+                true,
+            ),
+            Self::KoreanHanjaFormal => japanese_or_korean(
+                value,
+                &['零', '壹', '貳', '參', '四', '五', '六', '七', '八', '九'],
+                &['拾', '百', '仟'],
+                '萬',
+                "마이너스 ",
+                false,
+                false,
+            ),
             Self::Alphabetic(symbols) => alphabetic(value, symbols),
             Self::Digits(symbols) => {
                 let digits: Vec<char> = symbols.chars().collect();
@@ -159,11 +253,151 @@ impl CounterStyle {
             | Self::Square
             | Self::DisclosureOpen
             | Self::DisclosureClosed => format!("{}\u{a0}", self.format(value)),
-            Self::Digits("〇一二三四五六七八九") => format!("{}、", self.format(value)),
+            Self::TradChineseInformal
+            | Self::SimpChineseInformal
+            | Self::TradChineseFormal
+            | Self::SimpChineseFormal
+            | Self::JapaneseInformal
+            | Self::JapaneseFormal
+            | Self::Digits("〇一二三四五六七八九") => format!("{}、", self.format(value)),
+            Self::KoreanHangulFormal | Self::KoreanHanjaInformal | Self::KoreanHanjaFormal => {
+                format!("{},\u{a0}", self.format(value))
+            }
             Self::Alphabetic(symbols) if !symbols.is_ascii() && symbols != LOWER_GREEK => {
                 format!("{}、", self.format(value))
             }
             _ => format!("{}.\u{a0}", self.format(value)),
+        }
+    }
+}
+
+fn chinese(
+    value: i32,
+    digits: &[char; 10],
+    units: &[char; 3],
+    myriad: char,
+    negative: &str,
+    informal: bool,
+) -> Option<String> {
+    if !(-MAX_CJK_ADDITIVE..=MAX_CJK_ADDITIVE).contains(&value) {
+        return None;
+    }
+    if value == 0 {
+        return Some(digits[0].to_string());
+    }
+    let mut out = String::new();
+    if value < 0 {
+        out.push_str(negative);
+    }
+    let n = value.unsigned_abs();
+    let (wan, rem) = (n / 10_000, n % 10_000);
+    if wan > 0 {
+        chinese_group(&mut out, wan, digits, units, informal);
+        out.push(myriad);
+        if rem > 0 {
+            if rem < 1000 {
+                out.push(digits[0]);
+            }
+            chinese_group(&mut out, rem, digits, units, false);
+        }
+    } else {
+        chinese_group(&mut out, rem, digits, units, informal);
+    }
+    Some(out)
+}
+
+fn chinese_group(
+    out: &mut String,
+    group: u32,
+    digits: &[char; 10],
+    units: &[char; 3],
+    drop_leading_ten_one: bool,
+) {
+    let places = [
+        (group / 1000, Some(units[2])),
+        ((group / 100) % 10, Some(units[1])),
+        ((group / 10) % 10, Some(units[0])),
+        (group % 10, None),
+    ];
+    let mut started = false;
+    let mut pending_zero = false;
+    for (digit, unit) in places {
+        if digit == 0 {
+            if started {
+                pending_zero = true;
+            }
+            continue;
+        }
+        if pending_zero {
+            out.push(digits[0]);
+            pending_zero = false;
+        }
+        let omit_one = drop_leading_ten_one && (10..=19).contains(&group) && unit == Some(units[0]);
+        if !omit_one {
+            out.push(digits[digit as usize]);
+        }
+        if let Some(unit) = unit {
+            out.push(unit);
+        }
+        started = true;
+    }
+}
+
+fn japanese_or_korean(
+    value: i32,
+    digits: &[char; 10],
+    units: &[char; 3],
+    myriad: char,
+    negative: &str,
+    drop_unit_one: bool,
+    drop_myriad_one: bool,
+) -> Option<String> {
+    if !(-MAX_CJK_ADDITIVE..=MAX_CJK_ADDITIVE).contains(&value) {
+        return None;
+    }
+    if value == 0 {
+        return Some(digits[0].to_string());
+    }
+    let mut out = String::new();
+    if value < 0 {
+        out.push_str(negative);
+    }
+    let n = value.unsigned_abs();
+    let (wan, rem) = (n / 10_000, n % 10_000);
+    if wan > 0 {
+        if !(drop_myriad_one && wan == 1) {
+            no_zero_group(&mut out, wan, digits, units, drop_unit_one);
+        }
+        out.push(myriad);
+    }
+    if rem > 0 {
+        no_zero_group(&mut out, rem, digits, units, drop_unit_one);
+    }
+    Some(out)
+}
+
+fn no_zero_group(
+    out: &mut String,
+    group: u32,
+    digits: &[char; 10],
+    units: &[char; 3],
+    drop_unit_one: bool,
+) {
+    let places = [
+        (group / 1000, Some(units[2])),
+        ((group / 100) % 10, Some(units[1])),
+        ((group / 10) % 10, Some(units[0])),
+        (group % 10, None),
+    ];
+    for (digit, unit) in places {
+        if digit == 0 {
+            continue;
+        }
+        if !(drop_unit_one && digit == 1 && unit.is_some()) {
+            out.push(digits[digit as usize]);
+        }
+        if let Some(unit) = unit {
+            out.push(unit);
         }
     }
 }
@@ -434,6 +668,66 @@ mod tests {
         ] {
             assert_eq!(written(name, value).as_deref(), Some(expected), "{name}");
         }
+    }
+
+    #[test]
+    fn additive_cjk_counters_above_ten() {
+        let written = |name, value| CounterStyle::from_name(name).map(|style| style.format(value));
+        for (name, value, expected) in [
+            ("cjk-decimal", 105, "一〇五"),
+            ("cjk-ideographic", 0, "零"),
+            ("cjk-ideographic", 10, "十"),
+            ("cjk-ideographic", 11, "十一"),
+            ("cjk-ideographic", 101, "一百零一"),
+            ("cjk-ideographic", 1001, "一千零一"),
+            ("cjk-ideographic", 10_005, "一萬零五"),
+            (
+                "trad-chinese-informal",
+                99_999_999,
+                "九千九百九十九萬九千九百九十九",
+            ),
+            ("simp-chinese-informal", 12, "十二"),
+            ("simp-chinese-informal", 10_015, "一万零一十五"),
+            ("simp-chinese-informal", -42, "负四十二"),
+            ("simp-chinese-formal", 11, "壹拾壹"),
+            ("japanese-informal", 0, "〇"),
+            ("japanese-informal", 11, "十一"),
+            ("japanese-informal", 1111, "千百十一"),
+            ("japanese-informal", 10_000, "一万"),
+            ("japanese-informal", 11_111, "一万千百十一"),
+            (
+                "japanese-informal",
+                99_999_999,
+                "九千九百九十九万九千九百九十九",
+            ),
+            ("japanese-formal", 11, "壱拾壱"),
+            ("korean-hangul-formal", 0, "영"),
+            ("korean-hangul-formal", 11, "일십일"),
+            ("korean-hangul-formal", 1005, "일천오"),
+            ("korean-hangul-formal", 12_345, "일만이천삼백사십오"),
+            (
+                "korean-hangul-formal",
+                99_999_999,
+                "구천구백구십구만구천구백구십구",
+            ),
+            ("korean-hangul-formal", -11, "마이너스 일십일"),
+            ("korean-hanja-informal", 10_000, "萬"),
+            ("cjk-ideographic", 100_000_000, "100000000"),
+        ] {
+            assert_eq!(
+                written(name, value).as_deref(),
+                Some(expected),
+                "{name} {value}"
+            );
+        }
+        assert_eq!(
+            CounterStyle::from_name("cjk-ideographic").map(|s| s.marker(11)),
+            Some("十一、".to_owned())
+        );
+        assert_eq!(
+            CounterStyle::from_name("korean-hangul-formal").map(|s| s.marker(11)),
+            Some("일십일,\u{a0}".to_owned())
+        );
     }
 
     #[test]

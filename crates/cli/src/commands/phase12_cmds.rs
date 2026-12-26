@@ -30,10 +30,12 @@ use crate::error::{CliError, CliResult};
 use crate::output_fmt::{RunIo, apply_parsed_resource_dirs, parse_hex_rgb, write_output_bytes};
 use crate::pages::parse_page_ranges;
 
-const BARCODE_SHORT: &str = "dc:F:t:o:r:R:e:s:q:p:";
+const BARCODE_SHORT: &str = "dcF:o:r:R:e:s:qtp:";
 const BARCODE_LONG: &[LongFlag] = &[
     LongFlag::switch("decode"),
     LongFlag::value("create"),
+    LongFlag::value("content"),
+    LongFlag::switch("stdout"),
     LongFlag::value("format"),
     LongFlag::value("output"),
     LongFlag::value("dpi"),
@@ -41,6 +43,7 @@ const BARCODE_LONG: &[LongFlag] = &[
     LongFlag::value("ecc"),
     LongFlag::value("scale"),
     LongFlag::value("quiet-zone"),
+    LongFlag::switch("no-quiet-zone"),
     LongFlag::value("hri"),
     LongFlag::value("effort"),
     LongFlag::value("binarizer"),
@@ -134,8 +137,19 @@ pub(crate) fn run_barcode(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> 
         return Ok(());
     }
 
-    let create_payload = parsed.value('c').or_else(|| parsed.long_value("create"));
-    if let Some(payload) = create_payload {
+    let is_create = parsed.has('c')
+        || parsed.long_value("content").is_some()
+        || parsed.long_value("create").is_some();
+    if is_create {
+        let payload = parsed
+            .long_value("content")
+            .or_else(|| parsed.long_value("create"))
+            .or_else(|| parsed.positionals().first().map(String::as_str))
+            .ok_or_else(|| {
+                CliError::usage(
+                    "barcode create mode (-c) requires payload text (positional or --content <text>)",
+                )
+            })?;
         return run_barcode_encode(payload, &parsed, json_mode, io);
     }
     if parsed.has('d') || parsed.has_long("decode") || !parsed.positionals().is_empty() {
@@ -154,7 +168,6 @@ fn run_barcode_encode(
 ) -> CliResult<()> {
     let format_name = parsed
         .value('F')
-        .or_else(|| parsed.value('t'))
         .or_else(|| parsed.long_value("format"))
         .unwrap_or("qrcode");
     let format = BarcodeFormat::from_name(format_name)
@@ -171,14 +184,15 @@ fn run_barcode_encode(
             .filter(|&v| v > 0)
             .ok_or_else(|| CliError::usage(format!("invalid module scale {scale:?}")))?;
     }
-    if let Some(qz) = parsed
-        .value('q')
-        .or_else(|| parsed.long_value("quiet-zone"))
-    {
+    if let Some(qz) = parsed.long_value("quiet-zone") {
         opts.quiet_zone = Some(
             qz.parse::<u32>()
                 .map_err(|_| CliError::usage(format!("invalid quiet zone {qz:?}")))?,
         );
+    } else if parsed.has_long("no-quiet-zone") {
+        opts.quiet_zone = Some(0);
+    } else if parsed.has('q') {
+        opts.quiet_zone = Some(format.default_quiet_zone().max(4));
     }
     if let Some(h) = parsed.long_value("bar-height") {
         opts.bar_height = h
@@ -198,6 +212,8 @@ fn run_barcode_encode(
                 )));
             }
         };
+    } else if parsed.has('t') {
+        opts.hri = HriMode::Below;
     }
     if parsed.has_long("gs1") {
         opts.gs1 = Gs1Mode::Gs1;
@@ -261,11 +277,17 @@ fn run_barcode_encode(
 
     let symbol = encode(format, payload, &opts)?;
 
-    let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
+    let raw_output = parsed.value('o').or_else(|| parsed.long_value("output"));
+    let to_stdout = parsed.has_long("stdout") || raw_output == Some("-");
+    let output_path = if to_stdout {
+        None
+    } else {
+        Some(raw_output.unwrap_or("out.png"))
+    };
     let ext = output_path
         .and_then(|p| Path::new(p).extension())
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_else(|| "svg".to_owned());
+        .unwrap_or_else(|| "png".to_owned());
 
     let bytes: Vec<u8> = match ext.as_str() {
         "svg" => symbol.to_svg(opts.module_size as f32).into_bytes(),
@@ -338,11 +360,7 @@ fn run_barcode_decode(parsed: &ParsedArgs, json_mode: bool, io: &mut RunIo<'_>) 
     let page_specs = &parsed.positionals()[1..];
 
     let mut opts = DecodeOptions::default();
-    if let Some(fmt_str) = parsed
-        .value('F')
-        .or_else(|| parsed.value('t'))
-        .or_else(|| parsed.long_value("format"))
-    {
+    if let Some(fmt_str) = parsed.value('F').or_else(|| parsed.long_value("format")) {
         for part in fmt_str.split(',').filter(|s| !s.trim().is_empty()) {
             let fmt = BarcodeFormat::from_name(part)
                 .ok_or_else(|| CliError::usage(format!("unknown barcode format {part:?}")))?;
@@ -498,27 +516,41 @@ fn write_barcode_help(io: &mut RunIo<'_>) -> CliResult<()> {
     writeln!(
         io.stdout,
         "Usage: {} barcode [options] [file [pages...]]\n\
+           or: {} barcode -c [options] <text>\n\
          \n\
          Decode or encode 20 1D and 2D barcode symbologies.\n\
          \n\
          Options:\n\
-           -d                 Decode barcodes from a document or raster image\n\
-           -c <text>          Encode/create a barcode from payload text\n\
-           -F <format(s)>     Symbology format(s) (qrcode, code128, ean13, pdf417, datamatrix, aztec, maxicode, ...)\n\
-           -o <path>          Output file for encode mode (.png, .svg, .pdf, .jpg, .ppm)\n\
-           -r <dpi>           Render DPI when decoding pages (default 200)\n\
-           -R <mode>          Rotation mode: auto, cardinal, upright\n\
-           -e <ecc>           ECC level: auto, L, M, Q, H, or numeric\n\
-           -s <px>            Module size in pixels (default 4)\n\
-           -q <mods>          Quiet zone width in modules\n\
-           -p <password>      Password for encrypted documents\n\
-           --hri <pos>        Human-readable text: none, below, above\n\
-           --effort <lvl>     Decode effort: fast, normal, try-harder\n\
-           --binarizer <m>    Decode binarizer: auto, otsu, adaptive\n\
-           --fg / --bg <hex>  Foreground / background hex RGB (#RRGGBB)\n\
+           -d                      Decode barcodes from a document or raster image\n\
+           -c                      Create/encode mode (takes positional text or --content <text>)\n\
+           --content <text>        Explicit payload text to encode (alias: --create)\n\
+           -F <format(s)>          Symbology format(s) (qrcode, code128, ean13, pdf417, datamatrix, aztec, maxicode, ...)\n\
+           -o <path>               Output file for create mode (.png, .svg, .pdf, .jpg, .ppm; default out.png; '-' for stdout)\n\
+           --stdout                Write encoded barcode bytes to stdout instead of out.png\n\
+           -q                      Include quiet zone border around created barcode\n\
+           --quiet-zone <mods>     Explicit quiet zone width in modules (or --no-quiet-zone)\n\
+           -t                      Render human-readable text below 1D barcode\n\
+           --hri <pos>             Human-readable text placement: none, below, above\n\
+           -r <dpi>                Render DPI when decoding pages (default 200)\n\
+           -R <mode>               Decode rotation mode: auto, cardinal, upright\n\
+           -e <ecc>                ECC level: auto, L, M, Q, H, or numeric\n\
+           -s <px>                 Module size in pixels (default 4)\n\
+           --bar-height <px>       1D bar height in modules/pixels\n\
+           --addon <digits>        2- or 5-digit UPC/EAN supplemental add-on\n\
+           --eci <num>             Extended Channel Interpretation designator\n\
+           --checksum <mode>       Checksum mode: auto, include, omit\n\
+           --aztec <style>         Aztec symbol style: auto, compact, full\n\
+           --dm-shape <shape>      Data Matrix shape: auto, square, rect\n\
+           --maxicode-mode <2..6>  MaxiCode structured mode (2..6)\n\
+           --pdf417-cols <1..30>   PDF417 data column count (1..30)\n\
+           --effort <lvl>          Decode effort: fast, normal, try-harder\n\
+           --binarizer <m>         Decode binarizer: auto, otsu, adaptive\n\
+           --max <N>               Maximum decoded barcodes to return\n\
+           --fg / --bg <hex>       Foreground / background hex RGB (#RRGGBB)\n\
            --gs1 / --full-ascii / --stacked / --list-formats\n\
-           --json             Emit JSON output",
-        io.program
+           -p <password>           Password for encrypted documents\n\
+           --json                  Emit JSON output",
+        io.program, io.program
     )?;
     Ok(())
 }
@@ -545,7 +577,7 @@ pub(crate) fn run_ocr(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                -F <fmt>              ocr.pdf, ocr.txt, ocr.html, ocr.xhtml, ocr.stext, ocr.stext.json, ocr.trace\n\
                -l <langs>            Languages (default: eng; e.g. eng+deu, chi_sim, jpn_vert, ara)\n\
                -d / --model-dir <d>  Local OCR model directory (repeatable; never downloads)\n\
-               --scope <mode>        all (default), textless-pages, textless-regions\n\
+               --scope <mode>        textless-regions (default), textless-pages, all\n\
                --engine <kind>       auto (default), ocrs, neural, template\n\
                --template-ocr        Explicitly run synthetic offline template OCR without .rten models\n\
                --font <ttf>          Font for template synthesis and/or invisible OCR layer\n\

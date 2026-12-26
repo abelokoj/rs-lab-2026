@@ -71,7 +71,9 @@ pub use rupdf_pdf::writer::{
     Conformance, ConformanceMode, ConformanceReport, ConformanceViolation, PdfALevel, PdfUaLevel,
     PdfWriteOptions, PdfWriter,
 };
+pub use rupdf_reflow::books::text::LineMode;
 pub use rupdf_reflow::html::{Book, Bookmark, Story};
+pub use rupdf_reflow::{NotesPlacement, OfficeOptions, TrackedChanges};
 pub use rupdf_render::{
     AlphaChannel, AntiAliasing, Background, Bitmap, Depth, Dithering, ImageFilter, OverprintMode,
     PixelFormat, Pixmap, Progress, ProgressListener, RasterDevice, RenderOptions, Renderer,

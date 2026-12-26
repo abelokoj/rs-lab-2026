@@ -186,16 +186,34 @@ pub fn add_ocr_layer_to_page(
     }
     updated_res.set("Font", font_dict);
 
-    // Append the overlay stream to /Contents while keeping existing content intact.
+    // Wrap existing page /Contents in `q ... Q` so an unbalanced graphics state in the original
+    // stream cannot shift, rotate, or scale the appended `3 Tr` OCR overlay.
     let existing_contents = page.dict().get("Contents").cloned();
     let new_contents: Object = match existing_contents {
         None => Object::Reference(overlay_ref),
+        Some(Object::Null) => Object::Reference(overlay_ref),
+        Some(Object::Array(arr)) if arr.is_empty() => Object::Reference(overlay_ref),
         Some(Object::Array(arr)) => {
-            let mut list = arr.as_ref().clone();
+            let q_open = edit.add(crate::syntax::Stream::new(Dict::new(), b"q\n".to_vec()));
+            let q_close = edit.add(crate::syntax::Stream::new(Dict::new(), b"\nQ\n".to_vec()));
+            let mut list = Vec::with_capacity(arr.len() + 3);
+            list.push(Object::Reference(q_open));
+            list.extend(arr.iter().cloned());
+            list.push(Object::Reference(q_close));
             list.push(Object::Reference(overlay_ref));
             list.into()
         }
-        Some(single) => vec![single, Object::Reference(overlay_ref)].into(),
+        Some(single) => {
+            let q_open = edit.add(crate::syntax::Stream::new(Dict::new(), b"q\n".to_vec()));
+            let q_close = edit.add(crate::syntax::Stream::new(Dict::new(), b"\nQ\n".to_vec()));
+            vec![
+                Object::Reference(q_open),
+                single,
+                Object::Reference(q_close),
+                Object::Reference(overlay_ref),
+            ]
+            .into()
+        }
     };
 
     edit.update_dict(page_id, |dict| {
@@ -236,15 +254,35 @@ pub(super) fn build_ocr_content_stream<T: Target + ?Sized>(
                 word.text.clone()
             };
             let b = word.bounds;
-            let font_size = b.height().max(1.0);
+            let is_vertical = line.writing_mode == WritingMode::Vertical;
+            let font_size = if is_vertical {
+                b.width().max(1.0)
+            } else {
+                b.height().max(1.0)
+            };
             let baseline_y = word.baseline.unwrap_or(b.y0 + b.height() * 0.82);
+            let center_x = word.baseline.unwrap_or(b.x0 + b.width() * 0.5);
 
             if let Some(font) = &options.font {
                 let shaped = shape(font, &word_text, &ShapeOptions::default());
-                let raw_width: f32 = shaped.iter().map(|g| g.x_advance).sum::<f32>().max(0.01);
-                let scale_x = (b.width() / (raw_width * font_size)).clamp(0.05, 20.0);
-                let tm = Matrix::new(font_size * scale_x, 0.0, 0.0, -font_size, b.x0, baseline_y)
-                    .concat(to_pdf);
+                let tm = if is_vertical {
+                    let raw_height: f32 = shaped
+                        .iter()
+                        .map(|g| {
+                            let adv = font.advance(g.glyph, WritingMode::Vertical);
+                            if adv > 0.0 { adv } else { 1.0 }
+                        })
+                        .sum::<f32>()
+                        .max(0.01);
+                    let scale_y = (b.height() / (raw_height * font_size)).clamp(0.05, 20.0);
+                    Matrix::new(font_size, 0.0, 0.0, -font_size * scale_y, center_x, b.y0)
+                        .concat(to_pdf)
+                } else {
+                    let raw_width: f32 = shaped.iter().map(|g| g.x_advance).sum::<f32>().max(0.01);
+                    let scale_x = (b.width() / (raw_width * font_size)).clamp(0.05, 20.0);
+                    Matrix::new(font_size * scale_x, 0.0, 0.0, -font_size, b.x0, baseline_y)
+                        .concat(to_pdf)
+                };
                 emit_tm(&mut out, tm);
                 let mut current_ref: Option<ObjRef> = None;
                 let mut buf = Vec::new();
@@ -255,12 +293,18 @@ pub(super) fn build_ocr_content_stream<T: Target + ?Sized>(
                     let slice = word_text
                         .get(sg.cluster..cluster_end.min(word_text.len()))
                         .unwrap_or("");
+                    let adv_em = if is_vertical {
+                        let v = font.advance(sg.glyph, WritingMode::Vertical);
+                        if v > 0.0 { v } else { 1.0 }
+                    } else {
+                        sg.x_advance
+                    };
                     let enc = fonts.record_font_glyph(
                         target,
                         font,
                         line.writing_mode,
                         sg.glyph,
-                        sg.x_advance,
+                        adv_em,
                         slice,
                     )?;
                     if current_ref != Some(enc.font_ref) {
@@ -280,6 +324,34 @@ pub(super) fn build_ocr_content_stream<T: Target + ?Sized>(
                 }
                 if !buf.is_empty() {
                     print_string(&mut out, &PdfString::new_hex(&buf));
+                    out.extend_from_slice(b" Tj\n");
+                }
+                emitted_any = true;
+            } else if is_vertical {
+                // Fontless vertical OCR: place each glyph down the column from `b.y0` to `b.y1`.
+                let chars: Vec<char> = word_text.chars().collect();
+                let count = chars.len().max(1) as f32;
+                let step_y = b.height() / count;
+                let scale_x = (b.width() / (0.5 * font_size).max(0.01)).clamp(0.05, 20.0);
+                for (char_idx, ch) in chars.into_iter().enumerate() {
+                    let (fref, code) = fonts.record_ocr_char(target, ch)?;
+                    let name = register_ocr_font(&mut local_res, &mut bindings, fref);
+                    if active_font.as_deref() != Some(&name) {
+                        let _ = writeln!(out, "/{name} 1 Tf");
+                        active_font = Some(name);
+                    }
+                    let char_y = b.y0 + (char_idx as f32 + 0.82) * step_y;
+                    let tm = Matrix::new(
+                        font_size * scale_x,
+                        0.0,
+                        0.0,
+                        -step_y.max(1.0),
+                        b.x0,
+                        char_y,
+                    )
+                    .concat(to_pdf);
+                    emit_tm(&mut out, tm);
+                    print_string(&mut out, &PdfString::new_hex([code]));
                     out.extend_from_slice(b" Tj\n");
                 }
                 emitted_any = true;
@@ -348,9 +420,46 @@ fn shape_ocr_word(
     writing_mode: WritingMode,
     language: Option<Arc<str>>,
 ) -> TextSpan {
+    let shaped = shape(font, word_text, &ShapeOptions::default());
+    if writing_mode == WritingMode::Vertical {
+        let font_size = bounds.width().max(1.0);
+        let center_x = baseline.unwrap_or(bounds.x0 + bounds.width() * 0.5);
+        let raw_height: f32 = shaped
+            .iter()
+            .map(|g| {
+                let adv = font.advance(g.glyph, WritingMode::Vertical);
+                if adv > 0.0 { adv } else { 1.0 }
+            })
+            .sum::<f32>()
+            .max(0.01);
+        let scale_y = (bounds.height() / (raw_height * font_size)).clamp(0.05, 20.0);
+        let matrix = Matrix::new(font_size, 0.0, 0.0, -font_size * scale_y, 0.0, 0.0);
+        let mut span = TextSpan::new(TextFont::Font(font.clone()), matrix, writing_mode);
+        span.language = language;
+        let mut y = bounds.y0;
+        for (i, sg) in shaped.iter().enumerate() {
+            let end = shaped
+                .get(i + 1)
+                .map_or(word_text.len(), |next| next.cluster.max(sg.cluster));
+            let slice = word_text
+                .get(sg.cluster..end.min(word_text.len()))
+                .unwrap_or("");
+            let v_adv = {
+                let adv = font.advance(sg.glyph, WritingMode::Vertical);
+                if adv > 0.0 { adv } else { 1.0 }
+            };
+            let origin = Point::new(
+                center_x + sg.x_offset * font_size,
+                y - sg.y_offset * font_size * scale_y,
+            );
+            span.push(Some(sg.glyph), origin, v_adv, sg.glyph.0, slice);
+            y += v_adv * font_size * scale_y;
+        }
+        return span;
+    }
+
     let font_size = bounds.height().max(1.0);
     let baseline_y = baseline.unwrap_or(bounds.y0 + bounds.height() * 0.82);
-    let shaped = shape(font, word_text, &ShapeOptions::default());
     let raw_width: f32 = shaped.iter().map(|g| g.x_advance).sum::<f32>().max(0.01);
     let scale_x = (bounds.width() / (raw_width * font_size)).clamp(0.05, 20.0);
     let matrix = Matrix::new(font_size * scale_x, 0.0, 0.0, -font_size, 0.0, 0.0);

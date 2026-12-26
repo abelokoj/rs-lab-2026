@@ -6,6 +6,8 @@ use std::io::Write;
 use std::sync::Arc;
 
 use rupdf::{Document, OpenOptions as DocOpenOptions, OutlineItem};
+use rupdf_display::LinkTarget;
+use rupdf_pdf::interactive::{FieldKind, FieldValue, Form};
 use rupdf_pdf::syntax::{File, Object, OpenOptions};
 use serde_json::{Value, json};
 
@@ -14,8 +16,13 @@ use crate::error::CliResult;
 use crate::output_fmt::{RunIo, apply_parsed_resource_dirs, write_output_bytes};
 use crate::pdf_fmt::{FormatStyle, format_dict, format_object, object_to_json, resolve_selector};
 
-const SHOW_SHORT: &str = "p:o:beg";
-const SHOW_LONG: &[LongFlag] = &[LongFlag::value("font-dir"), LongFlag::value("cmap-dir")];
+const SHOW_SHORT: &str = "p:o:begrL";
+const SHOW_LONG: &[LongFlag] = &[
+    LongFlag::value("password"),
+    LongFlag::value("output"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
+];
 
 /// Runs the `show` command.
 ///
@@ -37,22 +44,28 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     }
 
     let input_path = &parsed.positionals()[0];
+    let binary_mode = parsed.has('b');
+    let raw_stream = parsed.has('e') || parsed.has('r');
+    let grep_mode = parsed.has('g');
+    let list_lengths_only = parsed.has('L');
+    let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
+
     let selectors: Vec<String> = if parsed.positionals().len() > 1 {
         parsed.positionals()[1..].to_vec()
+    } else if list_lengths_only {
+        vec!["xref".to_owned()]
     } else {
         vec!["trailer".to_owned()]
     };
-
-    let binary_mode = parsed.has('b');
-    let raw_stream = parsed.has('e');
-    let grep_mode = parsed.has('g');
-    let output_path = parsed.value('o');
 
     let raw: Arc<[u8]> = fs::read(input_path)?.into();
     let file = File::open(
         Arc::clone(&raw),
         &OpenOptions {
-            password: parsed.value('p').map(str::to_owned),
+            password: parsed
+                .value('p')
+                .or_else(|| parsed.long_value("password"))
+                .map(str::to_owned),
             ..OpenOptions::default()
         },
     )?;
@@ -78,16 +91,28 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             }
             "xref" => {
                 let ids = file.object_ids();
-                writeln!(out_bytes, "xref ({} objects):", ids.len())?;
+                if !list_lengths_only {
+                    writeln!(out_bytes, "xref ({} objects):", ids.len())?;
+                }
                 let mut entries = Vec::with_capacity(ids.len());
                 for id in ids {
                     let obj = file.object(id);
                     let kind = object_kind(&obj);
-                    writeln!(out_bytes, "{:6} {:5} {}", id.number, id.generation, kind)?;
+                    let byte_len = object_byte_length(&file, &obj, raw_stream);
+                    if list_lengths_only {
+                        writeln!(
+                            out_bytes,
+                            "{:6} {:5} {:7} {} bytes",
+                            id.number, id.generation, kind, byte_len
+                        )?;
+                    } else {
+                        writeln!(out_bytes, "{:6} {:5} {}", id.number, id.generation, kind)?;
+                    }
                     entries.push(json!({
                         "number": id.number,
                         "generation": id.generation,
                         "kind": kind,
+                        "length": byte_len,
                     }));
                 }
                 json_results.push(json!({
@@ -153,6 +178,92 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     "items": outline_to_json(&outline),
                 }));
             }
+            "form" => {
+                let form = Form::new(&file);
+                let has_form = form.has_form();
+                let has_xfa = form.has_xfa();
+                let need_appearances = form.need_appearances();
+                let fields = form.fields();
+                if !has_form && fields.is_empty() {
+                    writeln!(out_bytes, "form: none")?;
+                } else {
+                    writeln!(
+                        out_bytes,
+                        "form ({} fields, need_appearances={}, xfa={}):",
+                        fields.len(),
+                        need_appearances,
+                        has_xfa
+                    )?;
+                    for field in &fields {
+                        let kind = field.kind().map_or("group", FieldKind::js_name);
+                        let id_label = field.id().map_or_else(
+                            || "direct".to_owned(),
+                            |id| format!("{} {} R", id.number, id.generation),
+                        );
+                        let page_num = field
+                            .widgets()
+                            .first()
+                            .and_then(|w| {
+                                w.page()
+                                    .or_else(|| w.id().and_then(|wid| form.widget_page(wid)))
+                            })
+                            .map(|p| p + 1);
+                        let val_display =
+                            format_field_value(field.kind(), &field.value(), field.is_signed());
+                        let mut attrs = Vec::new();
+                        if let Some(p) = page_num {
+                            attrs.push(format!("page {p}"));
+                        }
+                        if field.is_read_only() {
+                            attrs.push("readonly".to_owned());
+                        }
+                        if field.is_required() {
+                            attrs.push("required".to_owned());
+                        }
+                        let attr_suffix = if attrs.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", {}", attrs.join(", "))
+                        };
+                        writeln!(
+                            out_bytes,
+                            "  [{kind}] {} ({id_label}{attr_suffix}) = {val_display}",
+                            field.full_name()
+                        )?;
+                    }
+                }
+                let fields_json: Vec<Value> = fields
+                    .iter()
+                    .map(|field| {
+                        let page_num = field
+                            .widgets()
+                            .first()
+                            .and_then(|w| {
+                                w.page()
+                                    .or_else(|| w.id().and_then(|wid| form.widget_page(wid)))
+                            })
+                            .map(|p| p + 1);
+                        json!({
+                            "name": field.full_name(),
+                            "partial_name": field.partial_name(),
+                            "type": field.kind().map_or("group", FieldKind::js_name),
+                            "object": field.id().map(|id| id.number),
+                            "page": page_num,
+                            "value": field.value().to_plain_string(),
+                            "read_only": field.is_read_only(),
+                            "required": field.is_required(),
+                            "signed": field.is_signed(),
+                        })
+                    })
+                    .collect();
+                json_results.push(json!({
+                    "selector": "form",
+                    "has_form": has_form,
+                    "need_appearances": need_appearances,
+                    "has_xfa": has_xfa,
+                    "fields": fields_json,
+                }));
+            }
             "js" => {
                 let scripts = collect_document_js(&file);
                 for (source_label, code) in &scripts {
@@ -169,7 +280,18 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             }
             path_sel => {
                 let (obj_id, obj) = resolve_selector(&file, path_sel)?;
-                if binary_mode {
+                let byte_len = object_byte_length(&file, &obj, raw_stream);
+                if list_lengths_only {
+                    let label = obj_id.map_or_else(
+                        || path_sel.to_owned(),
+                        |id| format!("{} {} R", id.number, id.generation),
+                    );
+                    writeln!(
+                        out_bytes,
+                        "{label}: {} ({byte_len} bytes)",
+                        object_kind(&obj)
+                    )?;
+                } else if binary_mode {
                     match &obj {
                         Object::Stream(stream) => {
                             let data = if raw_stream {
@@ -210,6 +332,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 json_results.push(json!({
                     "selector": path_sel,
                     "object": obj_id.map(|id| id.number),
+                    "length": byte_len,
                     "value": object_to_json(&obj),
                 }));
             }
@@ -253,10 +376,76 @@ const fn object_kind(obj: &Object) -> &'static str {
     }
 }
 
+fn object_byte_length(file: &File, obj: &Object, raw_stream: bool) -> usize {
+    match obj {
+        Object::Stream(stream) => {
+            if raw_stream {
+                file.stream_raw(stream).len()
+            } else {
+                file.stream_bytes(stream).data.len()
+            }
+        }
+        Object::String(s) => s.as_bytes().len(),
+        other => format_object(other, FormatStyle::Grep, false).len(),
+    }
+}
+
+fn format_field_value(kind: Option<FieldKind>, val: &FieldValue, is_signed: bool) -> String {
+    if kind == Some(FieldKind::Signature) {
+        return if is_signed {
+            "<signed>".to_owned()
+        } else {
+            "<unsigned>".to_owned()
+        };
+    }
+    match val {
+        FieldValue::None => "<empty>".to_owned(),
+        FieldValue::Text(s) => format!("{s:?}"),
+        FieldValue::Button(state) => format!("/{state}"),
+        FieldValue::Choices(items) => format!("{items:?}"),
+    }
+}
+
+fn format_link_target(target: &LinkTarget) -> String {
+    match target {
+        LinkTarget::Internal(dest) => format!("page {}", dest.page + 1),
+        LinkTarget::Uri(uri) => uri.clone(),
+        LinkTarget::Named(name) => format!("#{name}"),
+        LinkTarget::File { path, destination } => match destination {
+            Some(sub) => format!("{path} ({})", format_link_target(sub)),
+            None => path.clone(),
+        },
+        LinkTarget::Attachment { name, destination } => match destination {
+            Some(sub) => format!("attachment:{name} ({})", format_link_target(sub)),
+            None => format!("attachment:{name}"),
+        },
+        LinkTarget::Command(cmd) => format!("command:{cmd}"),
+        LinkTarget::Launch(app) => format!("launch:{app}"),
+        LinkTarget::Script(_) => "javascript".to_owned(),
+        _ => "destination".to_owned(),
+    }
+}
+
 fn write_outline_text(out: &mut Vec<u8>, items: &[OutlineItem], depth: usize) -> CliResult<()> {
+    if items.is_empty() && depth == 0 {
+        writeln!(out, "outline: none")?;
+        return Ok(());
+    }
     let indent = "  ".repeat(depth);
     for item in items {
-        writeln!(out, "{indent}| \"{}\" {:?}", item.title, item.target)?;
+        match &item.target {
+            Some(target) => {
+                writeln!(
+                    out,
+                    "{indent}{} -> {}",
+                    item.title,
+                    format_link_target(target)
+                )?;
+            }
+            None => {
+                writeln!(out, "{indent}{}", item.title)?;
+            }
+        }
         write_outline_text(out, &item.children, depth + 1)?;
     }
     Ok(())
@@ -266,10 +455,15 @@ fn outline_to_json(items: &[OutlineItem]) -> Vec<Value> {
     items
         .iter()
         .map(|item| {
+            let page = item.target.as_ref().and_then(|t| match t {
+                LinkTarget::Internal(dest) => Some(dest.page + 1),
+                _ => None,
+            });
             json!({
                 "title": item.title,
                 "open": item.open,
-                "target": item.target.as_ref().map(|t| format!("{t:?}")),
+                "page": page,
+                "target": item.target.as_ref().map(format_link_target),
                 "children": outline_to_json(&item.children),
             })
         })
@@ -304,14 +498,15 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
         io.stdout,
         "Usage: {} show [options] <file.pdf> [selectors...]\n\
          \n\
-         Inspect PDF internals by keyword (trailer, xref, pages, grep, outline, js) or\n\
+         Inspect PDF internals by keyword (trailer, xref, pages, grep, outline, form, js) or\n\
          object/path selector (e.g. trailer/Root/Pages/Kids/0 or 12/Resources/Font).\n\
          \n\
          Options:\n\
            -p <password>  Password for encrypted PDFs\n\
            -o <path>      Write output to file\n\
            -b             Output raw binary stream/string bytes without PDF headers\n\
-           -e             Show raw compressed/undecoded stream bytes\n\
+           -e / -r        Show raw compressed/undecoded stream bytes\n\
+           -L             List only object numbers, types, and byte lengths\n\
            -g             Print dictionaries in single-line grep-friendly format\n\
            --json         Emit JSON object structure",
         io.program

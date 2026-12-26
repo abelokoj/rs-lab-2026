@@ -10,4 +10,4 @@ pub mod html;
 mod options;
 
 pub use error::ReflowError;
-pub use options::OpenOptions;
+pub use options::{OfficeOptions, OpenOptions, TrackedChanges};

@@ -14,9 +14,9 @@ use crate::{OpenOptions, ReflowError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LineMode {
     /// Blank lines separate paragraphs; single line breaks within a paragraph wrap naturally.
-    #[default]
     Paragraphs,
     /// Every line break and indentation is preserved verbatim, wrapping only at the page edge.
+    #[default]
     PreserveLines,
 }
 
@@ -26,14 +26,14 @@ p { margin: 0 0 0.8em 0; }
 pre.text-lines { font-family: monospace; white-space: pre-wrap; margin: 0; line-height: 1.35; }
 div.page-break { break-before: page; }";
 
-/// Opens a plain text document in [`LineMode::Paragraphs`] mode.
+/// Opens a plain text document using `options.text_line_mode` (default [`LineMode::PreserveLines`]).
 ///
 /// # Errors
 ///
 /// Returns [`ReflowError::LimitExceeded`] if `data` is larger than
 /// [`Limits::max_decoded_stream`](rupdf_core::Limits::max_decoded_stream).
 pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocument>, ReflowError> {
-    open_with(data, LineMode::Paragraphs, options)
+    open_with(data, options.text_line_mode, options)
 }
 
 /// Opens a plain text document with an explicit [`LineMode`].

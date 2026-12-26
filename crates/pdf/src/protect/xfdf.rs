@@ -158,12 +158,21 @@ pub fn import_xfdf(
         ExchangeScope::All | ExchangeScope::AnnotationsOnly
     ) && let Some(annots_node) = root.child("annots")
     {
+        let mut pending_replies: Vec<(ObjRef, usize, String)> = Vec::new();
         for elem in annots_node.elements() {
-            if let Some((page_index, dict)) = parse_xfdf_annot(elem)
+            if let Some((page_index, dict, in_reply_to)) = parse_xfdf_annot(elem)
                 && page_index < edit.file().page_count()
             {
-                add_or_replace_annot(&mut edit, page_index, dict)?;
+                let annot_id = add_or_replace_annot(&mut edit, page_index, dict)?;
+                if let Some(target_nm) = in_reply_to.filter(|s| !s.is_empty()) {
+                    pending_replies.push((annot_id, page_index, target_nm));
+                }
                 report.annotations_imported += 1;
+            }
+        }
+        for (annot_id, page_index, target_nm) in pending_replies {
+            if let Some(target_id) = find_annot_by_nm(edit.file(), page_index, &target_nm) {
+                let _ = edit.update_dict(annot_id, |d| d.set("IRT", target_id));
             }
         }
     }
@@ -313,7 +322,7 @@ pub fn import_fdf(
                 clean.insert(k.clone(), parsed.resolve_deep(v, 0));
             }
             clean.set("Type", Object::name("Annot"));
-            add_or_replace_annot(&mut edit, page_num, clean)?;
+            let _ = add_or_replace_annot(&mut edit, page_num, clean)?;
             report.annotations_imported += 1;
         }
     }
@@ -429,6 +438,7 @@ fn apply_field_values(edit: &mut Edit, values: &BTreeMap<String, Vec<String>>) -
     }
     let fields = read_fields(edit.file());
     let mut updated = 0;
+    let mut needs_appearances = false;
 
     for field in fields {
         if field.is("Sig") {
@@ -441,10 +451,11 @@ fn apply_field_values(edit: &mut Edit, values: &BTreeMap<String, Vec<String>>) -
             continue;
         };
         let is_btn = field.is("Btn");
+        let chosen = vals.first().map_or("Off", String::as_str);
         let new_value: Object = if vals.is_empty() {
             Object::Null
         } else if is_btn {
-            Object::name(&vals[0])
+            Object::name(chosen)
         } else if vals.len() == 1 {
             PdfString::from_text(&vals[0]).into()
         } else {
@@ -456,26 +467,74 @@ fn apply_field_values(edit: &mut Edit, values: &BTreeMap<String, Vec<String>>) -
         if edit
             .update_dict(field_id, |dict| {
                 dict.set("V", new_value);
-                if is_btn && let Some(state) = vals.first() {
-                    dict.set("AS", Object::name(state));
-                }
             })
             .is_ok()
         {
-            if is_btn && let Some(state) = vals.first() {
-                for (wid, _) in &field.widgets {
-                    if let Some(wid) = wid
-                        && *wid != field_id
-                    {
-                        let _ = edit.update_dict(*wid, |d| d.set("AS", Object::name(state)));
+            if is_btn {
+                let snap = edit.file().clone();
+                let ff = snap.get(&field.dict, "Ff").as_int().unwrap_or(0);
+                let is_radio = (ff & (1 << 15)) != 0;
+                let unison = (ff & (1 << 25)) != 0;
+                let opt_exports: Vec<String> = snap
+                    .get(&field.dict, "Opt")
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|it| match snap.resolve(it) {
+                                Object::String(s) => Some(s.to_text()),
+                                Object::Name(n) => Some(n.to_text().into_owned()),
+                                Object::Array(pair) => pair.first().and_then(|o| {
+                                    snap.resolve(o).as_string().map(PdfString::to_text)
+                                }),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut matched_one = false;
+                for (w_idx, (wid, wdict)) in field.widgets.iter().enumerate() {
+                    let Some(wid) = *wid else {
+                        continue;
+                    };
+                    let ap_states = snap
+                        .get(wdict, "AP")
+                        .as_dict()
+                        .and_then(|ap| snap.get(ap, "N").as_dict().cloned());
+                    let on_state = ap_states
+                        .as_ref()
+                        .and_then(|n_dict| {
+                            n_dict
+                                .iter()
+                                .map(|(k, _)| k.to_text().into_owned())
+                                .find(|s| s != "Off")
+                        })
+                        .or_else(|| opt_exports.get(w_idx).cloned())
+                        .unwrap_or_else(|| "Yes".to_owned());
+                    let export_match = opt_exports.get(w_idx).is_some_and(|exp| exp == chosen);
+                    let is_match = chosen != "Off" && (on_state == chosen || export_match);
+                    let active = is_match && (!is_radio || unison || !matched_one);
+                    if active {
+                        matched_one = true;
                     }
+                    let target_as = if active { on_state.as_str() } else { "Off" };
+                    let has_ap_stream = ap_states
+                        .as_ref()
+                        .and_then(|n_dict| n_dict.get(target_as))
+                        .is_some_and(|o| snap.resolve(o).as_stream().is_some());
+                    if !has_ap_stream {
+                        needs_appearances = true;
+                    }
+                    let _ = edit.update_dict(wid, |d| d.set("AS", Object::name(target_as)));
                 }
+            } else {
+                needs_appearances = true;
             }
             updated += 1;
         }
     }
 
-    if updated > 0 {
+    if updated > 0 && needs_appearances {
         let mut acro = form(edit.file());
         if !acro.is_empty() {
             acro.set("NeedAppearances", true);
@@ -696,9 +755,10 @@ fn write_annot_xfdf(file: &File, page: usize, subtype: &str, dict: &Dict, out: &
     }
 }
 
-fn parse_xfdf_annot(elem: Node<'_>) -> Option<(usize, Dict)> {
+fn parse_xfdf_annot(elem: Node<'_>) -> Option<(usize, Dict, Option<String>)> {
     let subtype = xml_tag_to_subtype(elem.local_name())?;
     let page = elem.attr("page")?.trim().parse::<usize>().ok()?;
+    let in_reply_to = elem.attr("inreplyto").map(str::to_owned);
     let mut dict = Dict::new();
     dict.set("Type", Object::name("Annot"));
     dict.set("Subtype", Object::name(subtype));
@@ -788,7 +848,8 @@ fn parse_xfdf_annot(elem: Node<'_>) -> Option<(usize, Dict)> {
         dict.set("Contents", PdfString::from_text(&contents.text()));
     }
     if let Some(rc) = elem.child("contents-richtext") {
-        dict.set("RC", PdfString::from_text(&rc.text()));
+        let rich = extract_richtext_xml(rc);
+        dict.set("RC", PdfString::from_text(&rich));
     }
     if let Some(da) = elem.child("defaultappearance") {
         dict.set("DA", PdfString::from_text(&da.text()));
@@ -813,14 +874,53 @@ fn parse_xfdf_annot(elem: Node<'_>) -> Option<(usize, Dict)> {
         }
     }
 
-    Some((page, dict))
+    Some((page, dict, in_reply_to))
+}
+
+fn extract_richtext_xml(rc: Node<'_>) -> String {
+    use rupdf_core::xml::NodeKind;
+    if rc.elements().next().is_some() {
+        let mut out = String::new();
+        for child in rc.children() {
+            match child.kind() {
+                NodeKind::Element => out.push_str(&child.to_xml()),
+                NodeKind::Text => out.push_str(&escape_text(&child.text())),
+                _ => {}
+            }
+        }
+        out.trim().to_owned()
+    } else {
+        rc.text()
+    }
+}
+
+fn find_annot_by_nm(file: &File, preferred_page: usize, target_nm: &str) -> Option<ObjRef> {
+    let check_page = |p_idx: usize| -> Option<ObjRef> {
+        let page = file.page(p_idx).ok()?;
+        for item in read::array(file, page.dict(), "Annots") {
+            let id = item.as_reference()?;
+            let resolved = file.resolve(&item);
+            if let Some(d) = resolved.as_dict()
+                && read::text(file, d, "NM").as_deref() == Some(target_nm)
+            {
+                return Some(id);
+            }
+        }
+        None
+    };
+    if let Some(id) = check_page(preferred_page) {
+        return Some(id);
+    }
+    (0..file.page_count())
+        .filter(|&p| p != preferred_page)
+        .find_map(check_page)
 }
 
 fn add_or_replace_annot(
     edit: &mut Edit,
     page_index: usize,
     mut annot_dict: Dict,
-) -> Result<(), ProtectError> {
+) -> Result<ObjRef, ProtectError> {
     let snap = edit.file().clone();
     let page = snap.page(page_index)?;
     let Some(page_id) = page.id() else {
@@ -840,11 +940,12 @@ fn add_or_replace_annot(
             {
                 if let Some(id) = item.as_reference() {
                     edit.set(id, annot_dict);
-                } else {
-                    *item = edit.add(annot_dict).into();
-                    edit.update_dict(page_id, |d| d.set("Annots", annots))?;
+                    return Ok(id);
                 }
-                return Ok(());
+                let id = edit.add(annot_dict);
+                *item = id.into();
+                edit.update_dict(page_id, |d| d.set("Annots", annots))?;
+                return Ok(id);
             }
         }
     }
@@ -852,7 +953,7 @@ fn add_or_replace_annot(
     let annot_ref = edit.add(annot_dict);
     annots.push(annot_ref.into());
     edit.update_dict(page_id, |d| d.set("Annots", annots))?;
-    Ok(())
+    Ok(annot_ref)
 }
 
 // =========================================================================
@@ -1295,5 +1396,91 @@ mod tests {
         assert!(!dict.contains_key("IC"));
         assert!(!dict.contains_key("CA"));
         assert!(!dict.contains_key("BS"));
+    }
+
+    #[test]
+    fn xfdf_imports_inreplyto_irt_nested_richtext_in_place_nm_updates_and_radio_as() {
+        let objects = "\
+            5 0 obj<</Type/Annot/Subtype/Text/Rect[10 10 30 30]/NM(note-root)/Contents(Initial)>>endobj \
+            6 0 obj<</FT/Btn/Ff 32768/T(choice)/V/Off/Kids[7 0 R 8 0 R]>>endobj \
+            7 0 obj<</Type/Annot/Subtype/Widget/Parent 6 0 R/Rect[10 40 30 60]/AS/Off/AP<</N<</OptA 9 0 R/Off 10 0 R>>>>>>endobj \
+            8 0 obj<</Type/Annot/Subtype/Widget/Parent 6 0 R/Rect[40 40 60 60]/AS/Off/AP<</N<</OptB 9 0 R/Off 10 0 R>>>>>>endobj \
+            9 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 20 20]/Length 0>>stream\n\nendstream\nendobj \
+            10 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 20 20]/Length 0>>stream\n\nendstream\nendobj";
+        let base = page_file_with(
+            "/AcroForm<</Fields[6 0 R]>>",
+            "/Annots[5 0 R 7 0 R 8 0 R]",
+            "",
+            objects,
+        );
+
+        let xfdf = br#"<?xml version="1.0" encoding="UTF-8"?>
+<xfdf xmlns="http://ns.adobe.com/xfdf/">
+  <fields>
+    <field name="choice"><value>OptB</value></field>
+  </fields>
+  <annots>
+    <text page="0" rect="12,12,32,32" name="reply-1" inreplyto="note-root" replyType="R">
+      <contents>Reply text</contents>
+      <contents-richtext><body xmlns="http://www.w3.org/1999/xhtml"><p>Reply <b>bold</b></p></body></contents-richtext>
+    </text>
+    <text page="0" rect="10,10,30,30" name="note-root">
+      <contents>Updated in place</contents>
+    </text>
+  </annots>
+</xfdf>"#;
+
+        let (imported, rep) = import_xfdf(&base, xfdf, &ImportOptions::default()).expect("imports");
+        assert_eq!(rep.fields_updated, 1);
+        assert_eq!(rep.annotations_imported, 2);
+
+        // Existing note-root updated in place (3 Existing + 1 Reply = 4 annots, no duplicate!).
+        let annots = read::array(&imported, imported.page(0).expect("p0").dict(), "Annots");
+        assert_eq!(annots.len(), 4);
+
+        let root_dict = imported
+            .object(ObjRef::new(5, 0))
+            .as_dict()
+            .cloned()
+            .expect("note-root");
+        assert_eq!(
+            read::text(&imported, &root_dict, "Contents").as_deref(),
+            Some("Updated in place")
+        );
+
+        let reply_dict = imported
+            .resolve(&annots[3])
+            .as_dict()
+            .cloned()
+            .expect("reply-1");
+        assert_eq!(
+            reply_dict.get("IRT").and_then(Object::as_reference),
+            Some(ObjRef::new(5, 0))
+        );
+        let rc = read::text(&imported, &reply_dict, "RC").expect("RC");
+        assert!(
+            rc.contains("<body") && rc.contains("<b>bold</b>"),
+            "expected nested XHTML in /RC, got {rc:?}"
+        );
+
+        // Radio widgets: OptA widget stays /Off, OptB widget becomes /OptB, parent field has no /AS.
+        let parent_f = imported
+            .object(ObjRef::new(6, 0))
+            .as_dict()
+            .cloned()
+            .expect("f6");
+        assert!(!parent_f.contains_key("AS"));
+        let w_a = imported
+            .object(ObjRef::new(7, 0))
+            .as_dict()
+            .cloned()
+            .expect("w7");
+        let w_b = imported
+            .object(ObjRef::new(8, 0))
+            .as_dict()
+            .cloned()
+            .expect("w8");
+        assert_eq!(read::name(&imported, &w_a, "AS").as_deref(), Some("Off"));
+        assert_eq!(read::name(&imported, &w_b, "AS").as_deref(), Some("OptB"));
     }
 }

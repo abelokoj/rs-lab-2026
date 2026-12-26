@@ -1710,4 +1710,407 @@ mod tests {
             "color glyph A must keep searchable invisible text (3 Tr), got invisible={invisible_text:?}"
         );
     }
+
+    #[test]
+    fn builder_from_edit_merges_layers_structure_output_intents_and_checks_conformance() {
+        let font = make_test_font("MergeArchival", " FirstSecondPage");
+        let opts_init = PdfWriteOptions {
+            conformance: Some(Conformance::pdf_a(PdfALevel::A2b)),
+            metadata: DocumentMetadata {
+                title: Some("Incremental Tagged PDF".to_owned()),
+                language: Some("en".to_owned()),
+                ..DocumentMetadata::default()
+            },
+            ..PdfWriteOptions::default()
+        };
+        let mut b1 = PdfBuilder::with_options(opts_init.clone()).expect("starts b1");
+        let f1 = b1.add_font(font.clone());
+        b1.add_page(Rect::new(0.0, 0.0, 300.0, 200.0), |p| {
+            p.begin_layer("LayerOne");
+            p.begin_tag(
+                Some(StructureRole::H1),
+                "H1",
+                StructureAttributes::default(),
+            );
+            p.draw_text(f1, 14.0, Point::new(20.0, 40.0), "First", &Paint::gray(0.0))?;
+            p.end_tag();
+            p.end_layer();
+            Ok(())
+        })
+        .expect("page 1");
+        let file1 = open_file(b1.finish_bytes().expect("writes file1"));
+
+        // Append a second page via PdfBuilder::from_edit with a new layer and new tag without
+        // clobbering LayerOne, StructTreeRoot, or OutputIntents.
+        let mut b2 = PdfBuilder::from_edit(Edit::new(&file1), opts_init).expect("starts b2");
+        let f2 = b2.add_font(font);
+        b2.add_page(Rect::new(0.0, 0.0, 300.0, 200.0), |p| {
+            p.begin_layer("LayerTwo");
+            p.begin_tag(
+                Some(StructureRole::Paragraph),
+                "P",
+                StructureAttributes::default(),
+            );
+            p.draw_text(
+                f2,
+                12.0,
+                Point::new(20.0, 40.0),
+                "Second Page",
+                &Paint::gray(0.0),
+            )?;
+            p.end_tag();
+            p.end_layer();
+            Ok(())
+        })
+        .expect("page 2");
+        let file2 = open_file(b2.finish_bytes().expect("writes file2"));
+        assert_eq!(file2.page_count(), 2);
+
+        let root = file2.root();
+        let ocp = file2
+            .get(&root, "OCProperties")
+            .as_dict()
+            .cloned()
+            .expect("OCProperties");
+        assert_eq!(
+            file2.get(&ocp, "OCGs").as_array().map(<[Object]>::len),
+            Some(2),
+            "both LayerOne and LayerTwo must remain in /OCProperties"
+        );
+        let report = check_conformance(&file2, Conformance::pdf_a(PdfALevel::A2b));
+        assert!(report.is_conformant(), "merged builder PDF/A-2b: {report}");
+
+        // Adding an unembedded Standard 14 font to file2 and requesting Strict PDF/A-2b in
+        // PdfBuilder::from_edit must fail check_conformance in commit().
+        let mut bad = PdfBuilder::from_edit(
+            Edit::new(&file2),
+            PdfWriteOptions {
+                conformance: Some(Conformance::pdf_a(PdfALevel::A2b)),
+                ..PdfWriteOptions::default()
+            },
+        )
+        .expect("starts bad");
+        let helv = bad
+            .add_standard_font(StandardFont::Helvetica)
+            .expect("helv");
+        bad.add_page(Rect::new(0.0, 0.0, 200.0, 100.0), |p| {
+            p.draw_text(helv, 12.0, Point::new(10.0, 30.0), "Hi", &Paint::gray(0.0))
+        })
+        .expect("p3");
+        assert!(matches!(
+            bad.finish_bytes(),
+            Err(WritePdfError::Conformance(_))
+        ));
+    }
+
+    #[test]
+    fn pdfa4_rejects_embedded_files_while_pdfa4f_allows_af_attachments_and_conformance_walks_substreams()
+     {
+        let make_a4_with_attachment = |level: PdfALevel| -> Result<Vec<u8>, WritePdfError> {
+            let mut w = PdfWriter::to_vec(PdfWriteOptions {
+                conformance: Some(Conformance::pdf_a(level)),
+                metadata: DocumentMetadata {
+                    title: Some("Attachment Test".to_owned()),
+                    ..DocumentMetadata::default()
+                },
+                ..PdfWriteOptions::default()
+            })?;
+            {
+                let dev = w.begin_page(Rect::new(0.0, 0.0, 200.0, 200.0))?;
+                let mut r = Path::new();
+                r.rect(Rect::new(10.0, 10.0, 50.0, 50.0));
+                dev.event(&Event::FillPath {
+                    path: Arc::new(r),
+                    rule: FillRule::NonZero,
+                    transform: Matrix::IDENTITY,
+                    paint: Paint::gray(0.0),
+                })?;
+            }
+            let mut spec = FileSpec::default();
+            spec.name = "payload.xml".to_owned();
+            spec.mime_type = Some("text/xml".to_owned());
+            spec.relationship = Some(Name::new("Data"));
+            w.add_attachment(spec, b"<root/>".to_vec());
+            w.finish()
+        };
+
+        // Plain PDF/A-4 must reject embedded files!
+        assert!(matches!(
+            make_a4_with_attachment(PdfALevel::A4),
+            Err(WritePdfError::Conformance(_))
+        ));
+
+        // PDF/A-4f must accept embedded files with /AF + /AFRelationship + MIME /Subtype!
+        let a4f_bytes = make_a4_with_attachment(PdfALevel::A4f).expect("PDF/A-4f succeeds");
+        let a4f_file = open_file(a4f_bytes);
+        let a4f_rep = check_conformance(&a4f_file, Conformance::pdf_a(PdfALevel::A4f));
+        assert!(a4f_rep.is_conformant(), "a4f report: {a4f_rep}");
+        assert!(
+            !check_conformance(&a4f_file, Conformance::pdf_a(PdfALevel::A4)).is_conformant(),
+            "plain PDF/A-4 check must reject embedded files"
+        );
+
+        // WRT-05: DeviceCMYK hidden inside a Form XObject (and cyclic reference) must be caught!
+        let mut edit = Edit::new(&a4f_file);
+        let form_id = edit.allocate();
+        let mut sub_xobj = crate::syntax::Dict::new();
+        sub_xobj.set("Self", form_id);
+        let mut sub_res = crate::syntax::Dict::new();
+        sub_res.set("XObject", sub_xobj);
+        let mut form_dict = crate::syntax::Dict::new();
+        form_dict.set("Type", Object::name("XObject"));
+        form_dict.set("Subtype", Object::name("Form"));
+        form_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(50),
+                Object::Int(50),
+            ],
+        );
+        form_dict.set("Resources", sub_res);
+        edit.set(
+            form_id,
+            crate::syntax::Stream::new(form_dict, b"0.1 0.2 0.3 0.4 k 0 0 10 10 re f".to_vec()),
+        );
+        let page_id = edit.file().page(0).expect("p0").id().expect("id");
+        let page_res = edit
+            .file()
+            .page(0)
+            .expect("p0")
+            .attribute("Resources")
+            .and_then(|o| edit.file().resolve(o).as_dict().cloned())
+            .unwrap_or_default();
+        let mut updated_res = page_res;
+        let mut xdict = crate::syntax::Dict::new();
+        xdict.set("FmCmyk", form_id);
+        updated_res.set("XObject", xdict);
+        edit.update_dict(page_id, |d| d.set("Resources", updated_res))
+            .expect("updates page res");
+        let with_cmyk_form = edit.commit();
+        let cmyk_rep = check_conformance(&with_cmyk_form, Conformance::pdf_a(PdfALevel::A4f));
+        assert!(
+            cmyk_rep
+                .violations
+                .iter()
+                .any(|v| v.message.contains("DeviceCMYK")),
+            "expected nested Form XObject DeviceCMYK violation, got {cmyk_rep}"
+        );
+    }
+
+    #[test]
+    fn tagged_content_inside_transparency_group_and_mid_page_default_color_space_isolation() {
+        use rupdf_color::DefaultColorSpaces;
+        use rupdf_core::Diagnostics;
+
+        let font = make_test_font("GroupTagFont", " Grouped");
+        let diag = Diagnostics::new();
+        let opts = PdfWriteOptions {
+            diagnostics: diag.clone(),
+            ..PdfWriteOptions::default()
+        };
+        let mut builder = PdfBuilder::with_options(opts).expect("builder");
+        let fh = builder.add_font(font);
+        builder
+            .add_page(Rect::new(0.0, 0.0, 300.0, 200.0), |page| {
+                // Draw before SetDefaultColorSpaces, then change DefaultRGB mid-page (WRT-10).
+                let mut r = Path::new();
+                r.rect(Rect::new(10.0, 10.0, 40.0, 40.0));
+                page.push_event(Event::FillPath {
+                    path: Arc::new(r),
+                    rule: FillRule::NonZero,
+                    transform: Matrix::IDENTITY,
+                    paint: Paint::rgb(0.2, 0.3, 0.4),
+                });
+                let cal_rgb = ColorSpace::srgb();
+                page.push_event(Event::SetDefaultColorSpaces(DefaultColorSpaces {
+                    gray: None,
+                    rgb: Some(cal_rgb),
+                    cmyk: None,
+                }));
+
+                // Open transparency group and emit structure tags inside it (WRT-09).
+                page.push_event(Event::BeginGroup(Group {
+                    area: Rect::new(0.0, 0.0, 300.0, 200.0),
+                    transform: Matrix::IDENTITY,
+                    space: None,
+                    isolated: true,
+                    knockout: false,
+                    blend_mode: BlendMode::Normal,
+                    alpha: 0.9,
+                }));
+                page.begin_tag(
+                    Some(StructureRole::H1),
+                    "H1",
+                    StructureAttributes::default(),
+                );
+                page.draw_text(
+                    fh,
+                    16.0,
+                    Point::new(20.0, 80.0),
+                    "Grouped",
+                    &Paint::rgb(0.1, 0.1, 0.1),
+                )?;
+                page.end_tag();
+                page.push_event(Event::EndGroup);
+                Ok(())
+            })
+            .expect("page");
+
+        let file = open_file(builder.finish_bytes().expect("finishes"));
+        assert!(
+            !diag.take().is_empty(),
+            "mid-stream SetDefaultColorSpaces must emit diagnostic warning"
+        );
+
+        let doc = open_doc(file);
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("replays");
+        let saw_h1 = list.events().iter().any(|ev| {
+            matches!(
+                ev,
+                Event::BeginStructure {
+                    role: Some(StructureRole::H1),
+                    ..
+                }
+            )
+        });
+        assert!(
+            saw_h1,
+            "tagged H1 inside transparency group must survive round-trip"
+        );
+    }
+
+    #[test]
+    fn remote_gotor_preserves_xyz_zoom_and_ocr_isolates_unbalanced_ctm_and_vertical_mode() {
+        // 1. Remote GoToR link with explicit /XYZ coordinates and zoom (WRT-12).
+        let mut list_b = DisplayList::builder(Rect::new(0.0, 0.0, 200.0, 200.0));
+        let mut box_path = Path::new();
+        box_path.rect(Rect::new(10.0, 10.0, 50.0, 50.0));
+        list_b.push(Event::FillPath {
+            path: Arc::new(box_path),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.5),
+        });
+        let link = Link {
+            areas: vec![Quad::from_rect(Rect::new(10.0, 10.0, 80.0, 30.0))],
+            target: LinkTarget::File {
+                path: "other.pdf".to_owned(),
+                destination: Some(Box::new(LinkTarget::Internal(Destination {
+                    page: 3,
+                    view: DestinationView::Position {
+                        x: Some(25.0),
+                        y: Some(140.0),
+                        zoom: Some(2.5),
+                    },
+                }))),
+            },
+            description: Some("Remote zoom link".to_owned()),
+        };
+        let mut w = PdfWriter::to_vec(PdfWriteOptions::default()).expect("starts");
+        w.add_page_with(&list_b.finish(), &[link]).expect("page");
+        let link_file = open_file(w.finish().expect("finishes"));
+        let annots = link_file
+            .get(link_file.page(0).expect("p0").dict(), "Annots")
+            .as_array()
+            .expect("annots")
+            .to_vec();
+        let adict = link_file
+            .resolve(&annots[0])
+            .as_dict()
+            .cloned()
+            .expect("link annot");
+        let action = link_file
+            .get(&adict, "A")
+            .as_dict()
+            .cloned()
+            .expect("GoToR action");
+        let d_arr = link_file
+            .get(&action, "D")
+            .as_array()
+            .expect("D array")
+            .to_vec();
+        assert_eq!(
+            d_arr.len(),
+            5,
+            "expected [page /XYZ x y zoom], got {d_arr:?}"
+        );
+        assert_eq!(d_arr[0].as_int(), Some(3));
+        assert_eq!(d_arr[1].as_name().map(Name::as_bytes), Some(&b"XYZ"[..]));
+        assert_eq!(d_arr[4].as_f64(), Some(2.5));
+
+        // 2. Unbalanced page CTM + vertical WritingMode::Vertical OCR overlay (WRT-14).
+        let mut edit = Edit::new(&File::empty());
+        let unbalanced_stream = edit.add(crate::syntax::Stream::new(
+            crate::syntax::Dict::new(),
+            b"0.1 0 0 0.1 500 500 cm".to_vec(),
+        ));
+        let mut pdict = crate::syntax::Dict::new();
+        pdict.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(300),
+            ],
+        );
+        pdict.set("Contents", unbalanced_stream);
+        edit.insert_page(0, pdict).expect("inserts page");
+
+        let v_ocr = OcrPage {
+            bounds: Rect::new(0.0, 0.0, 200.0, 300.0),
+            language: Some("ja".to_owned()),
+            lines: vec![OcrLine {
+                bounds: Rect::new(80.0, 20.0, 104.0, 140.0),
+                language: None,
+                writing_mode: WritingMode::Vertical,
+                words: vec![OcrWord {
+                    text: "VERTICAL".to_owned(),
+                    bounds: Rect::new(80.0, 20.0, 104.0, 140.0),
+                    baseline: None,
+                    confidence: Some(0.99),
+                }],
+            }],
+        };
+        add_ocr_layer_to_page(&mut edit, 0, &v_ocr, &OcrLayerOptions::new())
+            .expect("adds vertical OCR");
+        let ocr_file = edit.commit();
+        let contents_arr = ocr_file
+            .get(ocr_file.page(0).expect("p0").dict(), "Contents")
+            .as_array()
+            .expect("wrapped Contents array")
+            .to_vec();
+        assert_eq!(
+            contents_arr.len(),
+            4,
+            "expected [q, original, Q, overlay] streams"
+        );
+        let doc = open_doc(ocr_file);
+        let replayed = doc
+            .display_list(0, &PageOptions::default())
+            .expect("replays vertical OCR");
+        let mut text_out = String::new();
+        let mut origins_x = Vec::new();
+        for ev in replayed.events() {
+            if let Event::IgnoreText { text, transform } = ev {
+                for span in &text.spans {
+                    text_out.push_str(span.text());
+                    for g in span.glyphs() {
+                        origins_x.push(transform.transform_point(g.origin).x);
+                    }
+                }
+            }
+        }
+        assert!(text_out.contains("VERTICAL"), "got {text_out:?}");
+        // Because original unbalanced `0.1 ... 500 500 cm` was isolated in `q ... Q`, glyph x
+        // positions must stay near x=80, NOT shifted to 500+!
+        assert!(
+            origins_x.iter().all(|&x| (70.0..=120.0).contains(&x)),
+            "unbalanced CTM leaked into OCR positions: {origins_x:?}"
+        );
+    }
 }

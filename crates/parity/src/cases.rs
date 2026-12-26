@@ -188,9 +188,20 @@ pub(crate) fn read_cases(root: &Path, phase: u8) -> Result<Vec<Case>, String> {
 pub(crate) struct CorpusFile {
     pub(crate) file: String,
     /// Empty for files that `corpus make` creates, because they can differ from run to run.
-    sha256: String,
-    /// Where to get it: a web address, a path on this computer, or the command that makes it.
+    pub(crate) sha256: String,
+    /// Where to get it: a web address, a `local:` path in the repository, or the command that makes it.
     pub(crate) url: String,
+}
+
+/// One row of `parity/external_corpus.tsv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalCorpusEntry {
+    pub(crate) id: String,
+    pub(crate) suite: String,
+    pub(crate) license: String,
+    pub(crate) sha256: String,
+    pub(crate) url: String,
+    pub(crate) rel_path: String,
 }
 
 pub(crate) fn read_corpus(root: &Path) -> Result<Vec<CorpusFile>, String> {
@@ -202,9 +213,98 @@ pub(crate) fn read_corpus(root: &Path) -> Result<Vec<CorpusFile>, String> {
         .collect())
 }
 
+/// Reads and validates `parity/external_corpus.tsv`.
+pub(crate) fn read_external_corpus(root: &Path) -> Result<Vec<ExternalCorpusEntry>, String> {
+    let path = root.join("parity/external_corpus.tsv");
+    let raw = fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut entries = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    for (index, raw_line) in raw.lines().enumerate() {
+        let line_no = index + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = raw_line.split('\t').map(str::trim).collect();
+        if entries.is_empty()
+            && cols.as_slice() == ["id", "suite", "license", "sha256", "url", "rel_path"]
+        {
+            continue;
+        }
+        let [id, suite, license, digest, url, rel_path] = cols.as_slice() else {
+            return Err(format!(
+                "parity/external_corpus.tsv:{line_no}: expected 6 columns, found {}",
+                cols.len()
+            ));
+        };
+        if id.is_empty() || suite.is_empty() || license.is_empty() {
+            return Err(format!(
+                "parity/external_corpus.tsv:{line_no}: id, suite, and license must be non-empty"
+            ));
+        }
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "parity/external_corpus.tsv:{line_no}: invalid SHA-256 '{digest}'"
+            ));
+        }
+        if !url.starts_with("https://") {
+            return Err(format!(
+                "parity/external_corpus.tsv:{line_no}: URL must start with https:// ('{url}')"
+            ));
+        }
+        if rel_path.is_empty()
+            || rel_path.starts_with('/')
+            || rel_path.contains('\\')
+            || rel_path.contains(':')
+            || rel_path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(format!(
+                "parity/external_corpus.tsv:{line_no}: invalid rel_path '{rel_path}'"
+            ));
+        }
+        if !seen_ids.insert((*id).to_owned()) {
+            return Err(format!(
+                "parity/external_corpus.tsv:{line_no}: duplicate id '{id}'"
+            ));
+        }
+        if !seen_paths.insert((*rel_path).to_owned()) {
+            return Err(format!(
+                "parity/external_corpus.tsv:{line_no}: duplicate rel_path '{rel_path}'"
+            ));
+        }
+        entries.push(ExternalCorpusEntry {
+            id: (*id).to_owned(),
+            suite: (*suite).to_owned(),
+            license: (*license).to_owned(),
+            sha256: digest.to_ascii_lowercase(),
+            url: (*url).to_owned(),
+            rel_path: (*rel_path).to_owned(),
+        });
+    }
+    Ok(entries)
+}
+
+/// Returns whether `row` is already cached in `parity/files/` or has an existing local source.
+pub(crate) fn is_corpus_row_available(root: &Path, row: &CorpusFile) -> bool {
+    if root.join(FILES).join(&row.file).is_file() {
+        return true;
+    }
+    if let Some(rel) = row.url.strip_prefix("local:") {
+        return root.join(rel).is_file();
+    }
+    let source = Path::new(&row.url);
+    source.is_absolute() && source.is_file()
+}
+
 /// Makes sure that corpus files are present and unchanged.
 ///
-/// A missing file is copied if its `url` is a path on this computer. Nothing is downloaded.
+/// A missing file is copied if its `url` starts with `local:` or is an absolute path on this
+/// computer. Remote `https://` files are expected to be fetched beforehand by
+/// `cargo xtask fetch-corpus`.
 ///
 /// # Errors
 ///
@@ -238,17 +338,27 @@ pub(crate) fn prepare<'a>(
     }
 }
 
-fn prepare_file(root: &Path, row: &CorpusFile) -> Result<(), String> {
+pub(crate) fn prepare_file(root: &Path, row: &CorpusFile) -> Result<(), String> {
     let target = root.join(FILES).join(&row.file);
     if !target.is_file() {
-        let source = Path::new(&row.url);
-        if !(source.is_absolute() && source.is_file()) {
-            return Err(format!("missing; get it from {}", row.url));
+        if let Some(rel) = row.url.strip_prefix("local:") {
+            let source = root.join(rel);
+            if !source.is_file() {
+                return Err(format!("missing; get it from {}", row.url));
+            }
+            copy_into_cache(&source, &target)?;
+        } else if row.url.starts_with("https://") {
+            return Err(format!(
+                "missing; run `cargo xtask fetch-corpus` or get it from {}",
+                row.url
+            ));
+        } else {
+            let source = Path::new(&row.url);
+            if !(source.is_absolute() && source.is_file()) {
+                return Err(format!("missing; get it from {}", row.url));
+            }
+            copy_into_cache(source, &target)?;
         }
-        if let Some(folder) = target.parent() {
-            fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-        }
-        fs::copy(source, &target).map_err(|error| format!("cannot copy it: {error}"))?;
     }
     if row.sha256.is_empty() {
         return Ok(());
@@ -257,8 +367,17 @@ fn prepare_file(root: &Path, row: &CorpusFile) -> Result<(), String> {
     if actual == row.sha256 {
         Ok(())
     } else {
-        Err(format!("changed: its SHA-256 is {actual}"))
+        Err(format!("changed: expected {}, got {actual}", row.sha256))
     }
+}
+
+fn copy_into_cache(source: &Path, target: &Path) -> Result<(), String> {
+    if let Some(folder) = target.parent() {
+        fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    }
+    fs::copy(source, target)
+        .map(|_| ())
+        .map_err(|error| format!("cannot copy it: {error}"))
 }
 
 /// The SHA-256 digest as lowercase hexadecimal.
@@ -391,16 +510,71 @@ mod tests {
     #[test]
     fn the_tables_in_the_repository_are_well_formed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let known: BTreeSet<String> = read_corpus(&root)
-            .unwrap()
+        let corpus_rows = read_corpus(&root).unwrap();
+        let corpus_by_file: BTreeMap<String, CorpusFile> = corpus_rows
             .into_iter()
-            .map(|row| row.file)
+            .map(|row| (row.file.clone(), row))
             .collect();
         for case in read_cases(&root, u8::MAX).unwrap() {
             for file in case.files() {
-                assert!(known.contains(file), "{}: {file}", case.id);
+                assert!(corpus_by_file.contains_key(file), "{}: {file}", case.id);
             }
         }
+        let external = read_external_corpus(&root).unwrap();
+        assert!(
+            external.len() >= 42,
+            "expected at least 42 external corpus entries, found {}",
+            external.len()
+        );
+        for entry in &external {
+            let registered = corpus_by_file.get(&entry.rel_path).unwrap_or_else(|| {
+                panic!(
+                    "external corpus entry '{}' ({}) missing from parity/corpus.tsv",
+                    entry.id, entry.rel_path
+                )
+            });
+            assert_eq!(registered.sha256, entry.sha256, "{}", entry.id);
+            assert_eq!(registered.url, entry.url, "{}", entry.id);
+        }
         read_verdicts(&root).unwrap();
+    }
+
+    #[test]
+    fn prepare_file_resolves_local_and_https_sources() {
+        let dir = std::env::temp_dir().join(format!("rupdf-cases-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tests/corpus")).unwrap();
+        let payload = b"%PDF-1.4\n%%EOF\n";
+        let digest = sha256(payload);
+        fs::write(dir.join("tests/corpus/sample.pdf"), payload).unwrap();
+
+        let local_row = CorpusFile {
+            file: "sample.pdf".to_owned(),
+            sha256: digest.clone(),
+            url: "local:tests/corpus/sample.pdf".to_owned(),
+        };
+        assert!(is_corpus_row_available(&dir, &local_row));
+        prepare_file(&dir, &local_row).unwrap();
+        assert!(dir.join("parity/files/sample.pdf").is_file());
+
+        let https_missing = CorpusFile {
+            file: "remote/missing.pdf".to_owned(),
+            sha256: digest.clone(),
+            url: "https://example.com/missing.pdf".to_owned(),
+        };
+        assert!(!is_corpus_row_available(&dir, &https_missing));
+        assert!(prepare_file(&dir, &https_missing).is_err());
+
+        fs::create_dir_all(dir.join("parity/files/remote")).unwrap();
+        fs::write(dir.join("parity/files/remote/cached.pdf"), payload).unwrap();
+        let https_cached = CorpusFile {
+            file: "remote/cached.pdf".to_owned(),
+            sha256: digest,
+            url: "https://example.com/cached.pdf".to_owned(),
+        };
+        assert!(is_corpus_row_available(&dir, &https_cached));
+        prepare_file(&dir, &https_cached).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

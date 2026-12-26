@@ -14,9 +14,10 @@ use rupdf_pdf::PdfDocument;
 use rupdf_pdf::interactive::InteractiveAppearances;
 use rupdf_pdf::resource::LoaderOptions;
 use rupdf_pdf::syntax::{Available, File as PdfFile, OpenOptions as PdfOpenOptions, SyntaxError};
+use rupdf_reflow::books::text::LineMode;
 use rupdf_reflow::fixed::svg::Rasterizer;
 use rupdf_reflow::fixed::{comics, gunzip, images, is_gzip, svg, xps};
-use rupdf_reflow::{OpenOptions as ReflowOpenOptions, books, html};
+use rupdf_reflow::{OfficeOptions, OpenOptions as ReflowOpenOptions, books, html};
 use rupdf_render::SvgGlyphs;
 
 use crate::document::{Backend, Document, LockedPdf, PdfBackend};
@@ -51,6 +52,10 @@ pub struct OpenOptions {
     pub diagnostics: Diagnostics,
     /// Initial page size, font size, and CSS configuration for reflowable formats.
     pub layout: Layout,
+    /// Line-break handling when opening plain-text documents.
+    pub text_line_mode: LineMode,
+    /// Slide notes, tracked changes, comments, and hidden-content policy for Office documents.
+    pub office: OfficeOptions,
     /// Font library used for fallback and substitution; `None` shares the lazily initialized
     /// bundled and system font library.
     pub fonts: Option<Arc<FontLibrary>>,
@@ -96,6 +101,20 @@ impl OpenOptions {
     #[must_use]
     pub fn with_layout(mut self, layout: Layout) -> Self {
         self.layout = layout;
+        self
+    }
+
+    /// Sets line-break handling for plain-text documents.
+    #[must_use]
+    pub const fn with_text_line_mode(mut self, mode: LineMode) -> Self {
+        self.text_line_mode = mode;
+        self
+    }
+
+    /// Sets Office document conversion options (notes, tracked changes, comments, hidden content).
+    #[must_use]
+    pub const fn with_office(mut self, office: OfficeOptions) -> Self {
+        self.office = office;
         self
     }
 
@@ -150,6 +169,8 @@ impl OpenOptions {
         options.fonts = fonts;
         options.resources = self.resources.clone();
         options.layout = self.layout.clone();
+        options.text_line_mode = self.text_line_mode;
+        options.office = self.office;
         options.diagnostics = self.diagnostics.clone();
         options.rasterizer = Some(rasterizer);
         options
@@ -172,6 +193,8 @@ impl fmt::Debug for OpenOptions {
             .field("has_password", &self.password.is_some())
             .field("limits", &self.limits)
             .field("layout", &self.layout)
+            .field("text_line_mode", &self.text_line_mode)
+            .field("office", &self.office)
             .field("has_fonts", &self.fonts.is_some())
             .field("has_cmaps", &self.cmaps.is_some())
             .field("has_resources", &self.resources.is_some())

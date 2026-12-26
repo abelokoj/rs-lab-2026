@@ -1,13 +1,13 @@
 //! Parallel multi-page document OCR and all 7 Phase 12 OCR output formats.
 //!
 //! Supported formats ([`OcrOutputFormat`]):
-//! - `ocr.txt` — plain extracted text
-//! - `ocr.html` — positioned HTML
-//! - `ocr.xhtml` — semantic XHTML
-//! - `ocr.stext` — structured text XML
-//! - `ocr.stext.json` — structured text JSON
-//! - `ocr.trace` — XML display-event trace including emitted `ignore_text` OCR events
-//! - `ocr.pdf` — searchable PDF with aligned invisible (`3 Tr`) OCR text layer
+//! - `ocr.txt` -- plain extracted text
+//! - `ocr.html` -- positioned HTML
+//! - `ocr.xhtml` -- semantic XHTML
+//! - `ocr.stext` -- structured text XML
+//! - `ocr.stext.json` -- structured text JSON
+//! - `ocr.trace` -- XML display-event trace including emitted `ignore_text` OCR events
+//! - `ocr.pdf` -- searchable PDF with aligned invisible (`3 Tr`) OCR text layer
 
 use std::fmt;
 use std::io::Write;
@@ -16,19 +16,20 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use rupdf_core::Rect;
 use rupdf_core::number::format_real_f32;
 use rupdf_display::{Device, DisplayList, PageOptions, PagedDocument, ReplayOptions, TraceDevice};
 use rupdf_font::Font;
 use rupdf_pdf::writer::{OcrLayerOptions, PdfWriteOptions, PdfWriter};
 use rupdf_stext::{
-    OutputFormat as StextOutputFormat, OutputOptions as StextOutputOptions, StextOptions, TextPage,
-    TextWriter,
+    OutputFormat as StextOutputFormat, OutputOptions as StextOutputOptions, StextOptions, Style,
+    TextPage, TextWriter,
 };
 
 use crate::OcrError;
 use crate::device::{emit_ocr_result, run_ocr_for_decision};
 use crate::engine::{OcrEngine, OcrOptions, OcrResult};
-use crate::selective::{PageOcrDecision, analyze_display_list};
+use crate::selective::{InvisibleTextPolicy, OcrScope, PageOcrDecision, analyze_display_list};
 
 /// All seven Phase 12 OCR output formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -227,7 +228,14 @@ pub fn ocr_display_list(
 ) -> Result<OcrDocumentPage, OcrError> {
     options.cancel.check()?;
     let analysis = analyze_display_list(&list, &options.selective, &options.cancel)?;
-    let result = run_ocr_for_decision(&list, &analysis.decision, engine, options)?;
+    let mut result = run_ocr_for_decision(&list, &analysis.decision, engine, options)?;
+
+    if options.selective.scope != OcrScope::AllPages
+        && options.selective.invisible_text == InvisibleTextPolicy::CountAsExisting
+        && let Some(ref mut res) = result
+    {
+        filter_existing_text_overlaps(&list, res, &options.cancel)?;
+    }
 
     let ocr_display_list = if let Some(ref res) = result {
         let mut builder = DisplayList::builder(list.bounds());
@@ -249,6 +257,66 @@ pub fn ocr_display_list(
         result,
         decision: analysis.decision,
     })
+}
+
+/// Drops recognized OCR words whose bounding boxes are already covered by existing searchable text
+/// on hybrid pages so captions or overlaid labels are never emitted twice.
+fn filter_existing_text_overlaps(
+    list: &DisplayList,
+    res: &mut OcrResult,
+    cancel: &rupdf_core::CancelToken,
+) -> Result<(), OcrError> {
+    let stext_opts = StextOptions {
+        clip: true,
+        ..StextOptions::default()
+    };
+    let text_page = TextPage::from_display_list(list, &stext_opts, cancel)?;
+    let existing_boxes: Vec<Rect> = text_page
+        .chars()
+        .iter()
+        .filter(|ch| {
+            !ch.c.is_whitespace() && ch.c != '\u{FFFD}' && !ch.style.contains(Style::INVISIBLE)
+        })
+        .map(|ch| ch.quad.bounds())
+        .filter(|r| r.is_valid() && !r.is_empty())
+        .collect();
+    if existing_boxes.is_empty() {
+        return Ok(());
+    }
+    for block in &mut res.blocks {
+        for line in &mut block.lines {
+            line.words.retain(|word| {
+                let word_area = (word.bounds.width() * word.bounds.height()).max(1e-3);
+                let covered: f32 = existing_boxes
+                    .iter()
+                    .map(|eb| {
+                        let inter = word.bounds.intersect(*eb);
+                        if inter.is_empty() {
+                            0.0
+                        } else {
+                            inter.width() * inter.height()
+                        }
+                    })
+                    .sum();
+                (covered / word_area) < 0.45
+            });
+            if !line.words.is_empty() {
+                line.bounds = line
+                    .words
+                    .iter()
+                    .fold(Rect::INVALID, |acc, w| acc.enclose(w.bounds));
+            }
+        }
+        block.lines.retain(|l| !l.words.is_empty());
+        if !block.lines.is_empty() {
+            block.bounds = block
+                .lines
+                .iter()
+                .fold(Rect::INVALID, |acc, l| acc.enclose(l.bounds));
+        }
+    }
+    res.blocks.retain(|b| !b.lines.is_empty());
+    Ok(())
 }
 
 /// Runs OCR across selected pages (or all pages when `pages` is `None`) of any [`PagedDocument`]

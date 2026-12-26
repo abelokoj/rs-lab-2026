@@ -1311,100 +1311,183 @@ impl ModelStore {
         language: &LanguageSpec,
         limits: &Limits,
     ) -> Result<LoadedModelBundle, OcrError> {
-        let candidates = manifest_candidates(language);
-        let max_weights = limits.max_decoded_stream.max(64 * 1024 * 1024);
-
-        for source in &self.sources {
-            for (manifest_path, prefix) in &candidates {
-                let Some(manifest_bytes) = source.read_asset(manifest_path, MAX_MANIFEST_BYTES)?
-                else {
-                    continue;
-                };
-                let manifest = ModelManifest::from_json_bytes(&manifest_bytes)?;
-                if manifest_path == "manifest.json"
-                    && !manifest_supports_language(&manifest, language)
-                {
-                    continue;
-                }
-                let detector_weights = match &manifest.detector {
-                    Some(det) => Some(load_part_weights(
-                        source.as_ref(),
-                        prefix,
-                        det,
-                        max_weights,
-                        self.checksum_policy,
-                    )?),
-                    None => None,
-                };
-                let recognizer_weights = load_part_weights(
-                    source.as_ref(),
-                    prefix,
-                    &manifest.recognizer,
-                    max_weights,
-                    self.checksum_policy,
-                )?;
-                return Ok(LoadedModelBundle {
-                    manifest,
-                    detector_weights,
-                    recognizer_weights,
-                });
-            }
+        let mut bundles = self.load_bundles(language, limits)?;
+        if !bundles.is_empty() {
+            return Ok(bundles.swap_remove(0).1);
         }
-
         Err(OcrError::ModelNotInstalled {
             language: language.canonical_string(),
             search_paths: self.search_paths(),
         })
     }
+
+    /// Loads and verifies all model bundles needed to evaluate `language` (such as `eng+deu`).
+    ///
+    /// If a combined multi-language bundle explicitly covering every requested language exists,
+    /// returns that single bundle; otherwise loads an individual bundle for each language in
+    /// `language.languages()`, returning [`OcrError::ModelNotInstalled`] naming any missing
+    /// language rather than silently dropping it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OcrError::ModelNotInstalled`] if any requested language lacks an installed bundle,
+    /// [`OcrError::ChecksumMismatch`] on SHA-256 mismatch, or [`OcrError::InvalidModelFormat`] on
+    /// corrupt manifests or weights.
+    pub fn load_bundles(
+        &self,
+        language: &LanguageSpec,
+        limits: &Limits,
+    ) -> Result<Vec<(crate::lang::LanguageCode, LoadedModelBundle)>, OcrError> {
+        let langs = language.languages();
+        if langs.len() <= 1 {
+            let single = self.load_single_language_bundle(language.primary(), limits)?;
+            return Ok(vec![(language.primary(), single)]);
+        }
+
+        let max_weights = limits.max_decoded_stream.max(64 * 1024 * 1024);
+        let combined = language.canonical_string();
+        let combined_candidates = [
+            (format!("{combined}.manifest.json"), String::new()),
+            (format!("{combined}/manifest.json"), format!("{combined}/")),
+            ("manifest.json".to_owned(), String::new()),
+        ];
+
+        for source in &self.sources {
+            for (manifest_path, prefix) in &combined_candidates {
+                let Some(manifest_bytes) = source.read_asset(manifest_path, MAX_MANIFEST_BYTES)?
+                else {
+                    continue;
+                };
+                let manifest = ModelManifest::from_json_bytes(&manifest_bytes)?;
+                if !manifest_supports_all_languages(&manifest, language) {
+                    continue;
+                }
+                let bundle =
+                    self.instantiate_bundle(source.as_ref(), prefix, manifest, max_weights)?;
+                return Ok(vec![(language.primary(), bundle)]);
+            }
+        }
+
+        let mut loaded = Vec::with_capacity(langs.len());
+        for &lang_code in langs {
+            let bundle = self.load_single_language_bundle(lang_code, limits)?;
+            loaded.push((lang_code, bundle));
+        }
+        Ok(loaded)
+    }
+
+    fn load_single_language_bundle(
+        &self,
+        lang: crate::lang::LanguageCode,
+        limits: &Limits,
+    ) -> Result<LoadedModelBundle, OcrError> {
+        let candidates = single_language_manifest_candidates(lang);
+        let max_weights = limits.max_decoded_stream.max(64 * 1024 * 1024);
+
+        for source in &self.sources {
+            for (manifest_path, prefix, check_lang) in &candidates {
+                let Some(manifest_bytes) = source.read_asset(manifest_path, MAX_MANIFEST_BYTES)?
+                else {
+                    continue;
+                };
+                let manifest = ModelManifest::from_json_bytes(&manifest_bytes)?;
+                if *check_lang && !manifest_supports_single_language(&manifest, lang) {
+                    continue;
+                }
+                return self.instantiate_bundle(source.as_ref(), prefix, manifest, max_weights);
+            }
+        }
+
+        Err(OcrError::ModelNotInstalled {
+            language: lang.canonical().to_owned(),
+            search_paths: self.search_paths(),
+        })
+    }
+
+    fn instantiate_bundle(
+        &self,
+        source: &dyn ModelSource,
+        prefix: &str,
+        manifest: ModelManifest,
+        max_weights: usize,
+    ) -> Result<LoadedModelBundle, OcrError> {
+        let detector_weights = match &manifest.detector {
+            Some(det) => Some(load_part_weights(
+                source,
+                prefix,
+                det,
+                max_weights,
+                self.checksum_policy,
+            )?),
+            None => None,
+        };
+        let recognizer_weights = load_part_weights(
+            source,
+            prefix,
+            &manifest.recognizer,
+            max_weights,
+            self.checksum_policy,
+        )?;
+        Ok(LoadedModelBundle {
+            manifest,
+            detector_weights,
+            recognizer_weights,
+        })
+    }
 }
 
-fn manifest_candidates(language: &LanguageSpec) -> Vec<(String, String)> {
-    let mut keys: Vec<String> = Vec::new();
-    let combined = language.canonical_string();
-    keys.push(combined);
-    for lang in language.languages() {
-        let code = lang.canonical().to_owned();
-        if !keys.contains(&code) {
-            keys.push(code);
-        }
-        let family = lang.script().model_family().to_owned();
-        if !keys.contains(&family) {
-            keys.push(family);
-        }
+fn single_language_manifest_candidates(
+    lang: crate::lang::LanguageCode,
+) -> Vec<(String, String, bool)> {
+    let code = lang.canonical();
+    let family = lang.script().model_family();
+    let mut out = vec![
+        (format!("{code}.manifest.json"), String::new(), false),
+        (format!("{code}/manifest.json"), format!("{code}/"), false),
+    ];
+    if family != code {
+        out.push((format!("{family}.manifest.json"), String::new(), true));
+        out.push((
+            format!("{family}/manifest.json"),
+            format!("{family}/"),
+            true,
+        ));
     }
-    let mut out = Vec::with_capacity(keys.len() * 2 + 1);
-    for key in keys {
-        out.push((format!("{key}.manifest.json"), String::new()));
-        out.push((format!("{key}/manifest.json"), format!("{key}/")));
-    }
-    out.push(("manifest.json".to_owned(), String::new()));
+    out.push(("manifest.json".to_owned(), String::new(), true));
     out
 }
 
-fn manifest_supports_language(manifest: &ModelManifest, language: &LanguageSpec) -> bool {
+fn manifest_supports_single_language(
+    manifest: &ModelManifest,
+    req_lang: crate::lang::LanguageCode,
+) -> bool {
     if manifest.languages.is_empty() {
         return true;
     }
-    for req_lang in language.languages() {
-        let canonical = req_lang.canonical();
-        let bcp47 = req_lang.bcp47();
-        let family = req_lang.script().model_family();
-        let matched = manifest.languages.iter().any(|entry| {
-            entry.eq_ignore_ascii_case(canonical)
-                || entry.eq_ignore_ascii_case(bcp47)
-                || entry.eq_ignore_ascii_case(family)
-                || LanguageSpec::parse(entry).is_ok_and(|parsed| {
-                    parsed
-                        .languages()
-                        .iter()
-                        .any(|p| p.canonical() == canonical || p.script() == req_lang.script())
-                })
-        });
-        if matched {
-            return true;
-        }
+    let canonical = req_lang.canonical();
+    let bcp47 = req_lang.bcp47();
+    let family = req_lang.script().model_family();
+    manifest.languages.iter().any(|entry| {
+        entry.eq_ignore_ascii_case(canonical)
+            || entry.eq_ignore_ascii_case(bcp47)
+            || entry.eq_ignore_ascii_case(family)
+            || LanguageSpec::parse(entry).is_ok_and(|parsed| {
+                parsed
+                    .languages()
+                    .iter()
+                    .any(|p| p.canonical() == canonical)
+            })
+    })
+}
+
+fn manifest_supports_all_languages(manifest: &ModelManifest, language: &LanguageSpec) -> bool {
+    if manifest.languages.is_empty() {
+        return true;
     }
-    false
+    language
+        .languages()
+        .iter()
+        .all(|&req| manifest_supports_single_language(manifest, req))
 }
 
 fn load_part_weights(

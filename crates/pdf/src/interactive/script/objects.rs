@@ -2217,12 +2217,33 @@ fn parse_submit_args(scope: &mut Scope<'_>, args: &[Value]) -> Result<SubmitArgs
                 url = u;
             }
             if let Value::String(fmt) = scope.get(opts, "cSubmitAs")? {
-                format = match fmt.as_str() {
-                    "HTML" => SubmitFormat::UrlEncoded,
-                    "XFDF" => SubmitFormat::Xfdf,
-                    "JSON" => SubmitFormat::Json,
-                    _ => SubmitFormat::Fdf,
-                };
+                match fmt.as_str() {
+                    "PDF" => {
+                        format = SubmitFormat::Pdf;
+                        flags = flags.with(SubmitFlags::SUBMIT_PDF);
+                    }
+                    "HTML" => {
+                        format = SubmitFormat::UrlEncoded;
+                        flags = flags.with(SubmitFlags::EXPORT_FORMAT);
+                    }
+                    "XFDF" => {
+                        format = SubmitFormat::Xfdf;
+                        flags = flags.with(SubmitFlags::XFDF);
+                    }
+                    "JSON" => {
+                        format = SubmitFormat::Json;
+                    }
+                    _ => {
+                        format = SubmitFormat::Fdf;
+                    }
+                }
+            }
+            if scope.get(opts, "bPDF")?.is_truthy() {
+                format = SubmitFormat::Pdf;
+                flags = flags.with(SubmitFlags::SUBMIT_PDF);
+            }
+            if scope.get(opts, "bGET")?.is_truthy() {
+                flags = flags.with(SubmitFlags::GET_METHOD);
             }
             if scope.get(opts, "bEmpty")?.is_truthy() {
                 flags = flags.with(SubmitFlags::INCLUDE_NO_VALUE_FIELDS);
@@ -2241,8 +2262,15 @@ fn parse_submit_args(scope: &mut Scope<'_>, args: &[Value]) -> Result<SubmitArgs
             {
                 url = scope.to_text(first)?;
             }
-            if args.get(1).is_some_and(Value::is_truthy) {
-                format = SubmitFormat::Fdf;
+            match args.get(1) {
+                Some(Value::Bool(false)) => {
+                    format = SubmitFormat::UrlEncoded;
+                    flags = flags.with(SubmitFlags::EXPORT_FORMAT);
+                }
+                Some(v) if v.is_truthy() => {
+                    format = SubmitFormat::Fdf;
+                }
+                _ => {}
             }
             if args.get(2).is_some_and(Value::is_truthy) {
                 flags = flags.with(SubmitFlags::INCLUDE_NO_VALUE_FIELDS);
@@ -2253,6 +2281,13 @@ fn parse_submit_args(scope: &mut Scope<'_>, args: &[Value]) -> Result<SubmitArgs
                     names.push(scope.to_text(item)?);
                 }
                 fields = Some(names);
+            }
+            if args.get(4).is_some_and(Value::is_truthy) {
+                flags = flags.with(SubmitFlags::GET_METHOD);
+            }
+            if args.get(8).is_some_and(Value::is_truthy) {
+                format = SubmitFormat::Pdf;
+                flags = flags.with(SubmitFlags::SUBMIT_PDF);
             }
         }
     }

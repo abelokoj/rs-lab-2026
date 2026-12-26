@@ -38,6 +38,8 @@ pub(super) struct EngineState {
     pub(super) calc_depth: usize,
     /// Non-mutating effects accumulated during the current operation.
     pub(super) effects: Vec<ActionEffect>,
+    /// Non-fatal script execution errors captured as warnings during event triggers.
+    pub(super) warnings: Vec<String>,
     /// Whether a script requested `calculateNow()` or triggered recalculation.
     pub(super) pending_recalc: bool,
     /// Fields whose raw value was mutated directly by script (`field.value = ...`).
@@ -59,6 +61,7 @@ impl EngineState {
             current_page: 0,
             calc_depth: 0,
             effects: Vec::new(),
+            warnings: Vec::new(),
             pending_recalc: false,
             script_changed_fields: Vec::new(),
         }
@@ -114,6 +117,10 @@ impl EngineState {
 
     pub(super) fn take_effects(&mut self) -> Vec<ActionEffect> {
         std::mem::take(&mut self.effects)
+    }
+
+    pub(super) fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
     }
 }
 

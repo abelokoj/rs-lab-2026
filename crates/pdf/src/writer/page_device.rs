@@ -197,6 +197,10 @@ enum FrameKind {
 
 struct StreamFrame {
     kind: FrameKind,
+    form_ref: Option<ObjRef>,
+    struct_key: Option<i64>,
+    next_mcid: i64,
+    had_inner_marks: bool,
     content: Vec<u8>,
     resources: LocalResources,
     /// Maps page space (or glyph em-space for Type 3) into this stream's coordinate system.
@@ -216,6 +220,10 @@ impl StreamFrame {
     fn new(kind: FrameKind, to_stream: Matrix) -> Self {
         Self {
             kind,
+            form_ref: None,
+            struct_key: None,
+            next_mcid: 0,
+            had_inner_marks: false,
             content: Vec::new(),
             resources: LocalResources::default(),
             to_stream,
@@ -224,6 +232,13 @@ impl StreamFrame {
             open_mcid: None,
             metatext_depth: 0,
             artifact_depth: 0,
+        }
+    }
+
+    fn new_group(group: Arc<Group>, to_stream: Matrix, form_ref: ObjRef) -> Self {
+        Self {
+            form_ref: Some(form_ref),
+            ..Self::new(FrameKind::Group(group), to_stream)
         }
     }
 
@@ -277,8 +292,6 @@ pub(super) struct PageDevice<'a, T: Target + ?Sized> {
     structure: &'a mut StructureBuilder,
     page_ref: ObjRef,
     page_bounds: Rect,
-    page_struct_key: Option<i64>,
-    next_mcid: i64,
     frames: Vec<StreamFrame>,
     /// True while emitting inside a Type 3 glyph or muted context (no tagging).
     muted: bool,
@@ -303,8 +316,6 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
             structure,
             page_ref,
             page_bounds: bounds,
-            page_struct_key: None,
-            next_mcid: 0,
             frames: vec![StreamFrame::new(FrameKind::Page, to_pdf)],
             muted: false,
             used_transparency: false,
@@ -331,8 +342,6 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
             structure,
             page_ref,
             page_bounds: Rect::new(0.0, 0.0, 1000.0, 1000.0),
-            page_struct_key: None,
-            next_mcid: 0,
             frames: vec![root],
             muted: true,
             used_transparency: false,
@@ -381,6 +390,17 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
         self.finish_page()
     }
 
+    /// Returns whether marked-content structure tags (`BDC`/`EMC`) may be emitted in the current
+    /// frame stack (allowed on the root page and inside transparency groups, muted inside soft
+    /// masks, tiling patterns, and Type 3 glyph streams).
+    fn can_tag(&self) -> bool {
+        !self.muted
+            && self
+                .frames
+                .iter()
+                .all(|f| matches!(f.kind, FrameKind::Page | FrameKind::Group(_)))
+    }
+
     /// Opens an explicit tagged structure element with full [`StructureAttributes`] at the current
     /// point in the content stream (used by [`PageBuilder`](super::PageBuilder)).
     pub(super) fn begin_tagged_element(
@@ -389,7 +409,7 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
         name: &str,
         attrs: StructureAttributes,
     ) {
-        if self.muted || self.frames.len() > 1 {
+        if !self.can_tag() {
             return;
         }
         self.frame_mut().close_mcid();
@@ -399,7 +419,7 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
 
     /// Closes the most recently opened tagged structure element.
     pub(super) fn end_tagged_element(&mut self) {
-        if self.muted || self.frames.len() > 1 {
+        if !self.can_tag() {
             return;
         }
         self.frame_mut().close_mcid();
@@ -490,7 +510,7 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
         Ok(FinishedPage {
             content: root.content,
             resources: root.resources.to_dict(),
-            struct_parents: self.page_struct_key,
+            struct_parents: root.struct_key,
             used_transparency: self.used_transparency,
         })
     }
@@ -510,10 +530,11 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
     /// Ensures the current drawing operation sits inside the active structure element's MCID
     /// (or marks untagged content for PDF/UA diagnostics).
     fn ensure_marked_for_draw(&mut self) {
-        if self.muted || self.frames.len() > 1 {
+        if !self.can_tag() {
             return;
         }
         if self.frame().artifact_depth > 0 {
+            self.frame_mut().had_inner_marks = true;
             return;
         }
         let Some(elem_idx) = self.structure.current() else {
@@ -524,17 +545,27 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
             return;
         }
         self.frame_mut().close_mcid();
-        let page_key = *self
-            .page_struct_key
-            .get_or_insert_with(|| self.structure.alloc_page_key());
-        let mcid = self.next_mcid;
-        self.next_mcid += 1;
-        if let Some(tag_name) = self.structure.add_mcid(page_key, self.page_ref, mcid) {
+        let stream_key = match self.frame().struct_key {
+            Some(k) => k,
+            None => {
+                let k = self.structure.alloc_page_key();
+                self.frame_mut().struct_key = Some(k);
+                k
+            }
+        };
+        let stm_ref = self.frame().form_ref;
+        let mcid = self.frame().next_mcid;
+        self.frame_mut().next_mcid += 1;
+        if let Some(tag_name) =
+            self.structure
+                .add_mcid_in_stream(stream_key, self.page_ref, stm_ref, mcid)
+        {
             let tag = Name::new(tag_name);
             let frame = self.frame_mut();
             print_name(&mut frame.content, &tag);
             let _ = writeln!(frame.content, " << /MCID {mcid} >> BDC");
             frame.open_mcid = Some(elem_idx);
+            frame.had_inner_marks = true;
         }
     }
 
@@ -633,10 +664,13 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                 Ok(())
             }
             Event::BeginGroup(group) => {
+                self.frame_mut().close_mcid();
                 let to_stream = self.frame().to_stream;
-                self.frames.push(StreamFrame::new(
-                    FrameKind::Group(Arc::clone(group)),
+                let form_ref = self.target.allocate()?;
+                self.frames.push(StreamFrame::new_group(
+                    Arc::clone(group),
                     to_stream,
+                    form_ref,
                 ));
                 Ok(())
             }
@@ -670,17 +704,67 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
             }
             Event::SetHints(_) => Ok(()),
             Event::SetDefaultColorSpaces(defaults) => {
-                if let Some(gray) = &defaults.gray {
-                    let cs = self.resources.color_space(self.target, gray)?;
-                    self.frame_mut().resources.default_gray = Some(cs.to_object());
+                let new_gray = match &defaults.gray {
+                    Some(gray) => Some(self.resources.color_space(self.target, gray)?.to_object()),
+                    None => None,
+                };
+                let new_rgb = match &defaults.rgb {
+                    Some(rgb) => Some(self.resources.color_space(self.target, rgb)?.to_object()),
+                    None => None,
+                };
+                let new_cmyk = match &defaults.cmyk {
+                    Some(cmyk) => Some(self.resources.color_space(self.target, cmyk)?.to_object()),
+                    None => None,
+                };
+
+                let changes_existing = (new_gray.is_some()
+                    && new_gray != self.frame().resources.default_gray)
+                    || (new_rgb.is_some() && new_rgb != self.frame().resources.default_rgb)
+                    || (new_cmyk.is_some() && new_cmyk != self.frame().resources.default_cmyk);
+
+                if !self.frame().content.is_empty() && changes_existing {
+                    self.resources.diagnostics().warn(
+                        "default color space changed mid-stream; isolating earlier stream operations",
+                    );
+                    let can_isolate = self.frame().states.len() == 1
+                        && self.frame().clip_depth == 0
+                        && self.frame().open_mcid.is_none()
+                        && self.frame().metatext_depth == 0
+                        && self.frame().artifact_depth == 0
+                        && self.frame().struct_key.is_none();
+                    if can_isolate {
+                        let bbox = self.frame().to_stream.transform_rect(self.page_bounds);
+                        let prev_default_gray = self.frame().resources.default_gray.clone();
+                        let prev_default_rgb = self.frame().resources.default_rgb.clone();
+                        let prev_default_cmyk = self.frame().resources.default_cmyk.clone();
+                        let old_res = std::mem::take(&mut self.frame_mut().resources).to_dict();
+                        let old_content = std::mem::take(&mut self.frame_mut().content);
+                        let mut form_dict = Dict::new();
+                        form_dict.set("Type", Object::name("XObject"));
+                        form_dict.set("Subtype", Object::name("Form"));
+                        form_dict.set("BBox", rect_array(bbox));
+                        form_dict.set("Resources", old_res);
+                        let form_ref = self.target.add(pack(form_dict, old_content))?;
+                        let frame = self.frame_mut();
+                        frame.resources.default_gray = prev_default_gray;
+                        frame.resources.default_rgb = prev_default_rgb;
+                        frame.resources.default_cmyk = prev_default_cmyk;
+                        let xname = frame.resources.xobject(form_ref);
+                        let _ = writeln!(frame.content, "/{xname} Do");
+                    }
+                    let state = self.frame_mut().state_mut();
+                    state.fill_cs = None;
+                    state.stroke_cs = None;
                 }
-                if let Some(rgb) = &defaults.rgb {
-                    let cs = self.resources.color_space(self.target, rgb)?;
-                    self.frame_mut().resources.default_rgb = Some(cs.to_object());
+
+                if let Some(cs) = new_gray {
+                    self.frame_mut().resources.default_gray = Some(cs);
                 }
-                if let Some(cmyk) = &defaults.cmyk {
-                    let cs = self.resources.color_space(self.target, cmyk)?;
-                    self.frame_mut().resources.default_cmyk = Some(cs.to_object());
+                if let Some(cs) = new_rgb {
+                    self.frame_mut().resources.default_rgb = Some(cs);
+                }
+                if let Some(cs) = new_cmyk {
+                    self.frame_mut().resources.default_cmyk = Some(cs);
                 }
                 Ok(())
             }
@@ -697,12 +781,13 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                 Ok(())
             }
             Event::BeginStructure { role, name, .. } => {
-                if self.muted || self.frames.len() > 1 {
+                if !self.can_tag() {
                     return Ok(());
                 }
                 self.frame_mut().close_mcid();
                 if *role == Some(StructureRole::Artifact) || name.as_ref() == "Artifact" {
                     self.frame_mut().artifact_depth += 1;
+                    self.frame_mut().had_inner_marks = true;
                     self.frame_mut()
                         .content
                         .extend_from_slice(b"/Artifact BMC\n");
@@ -717,7 +802,7 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                 Ok(())
             }
             Event::EndStructure => {
-                if self.muted || self.frames.len() > 1 {
+                if !self.can_tag() {
                     return Ok(());
                 }
                 self.frame_mut().close_mcid();
@@ -730,7 +815,7 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                 Ok(())
             }
             Event::BeginMetatext { kind, text } => {
-                if self.muted || self.frames.len() > 1 {
+                if !self.can_tag() {
                     return Ok(());
                 }
                 self.structure.set_metatext(*kind, text);
@@ -747,10 +832,11 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                 print_dict(&mut frame.content, &props);
                 frame.content.extend_from_slice(b" BDC\n");
                 frame.metatext_depth += 1;
+                frame.had_inner_marks = true;
                 Ok(())
             }
             Event::EndMetatext => {
-                if self.muted || self.frames.len() > 1 {
+                if !self.can_tag() {
                     return Ok(());
                 }
                 if self.frame().metatext_depth > 0 {
@@ -1809,9 +1895,19 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
         group: Arc<Group>,
     ) -> Result<(), WritePdfError> {
         frame.close_mcid();
+        while frame.metatext_depth > 0 {
+            frame.content.extend_from_slice(b"EMC\n");
+            frame.metatext_depth -= 1;
+        }
+        while frame.artifact_depth > 0 {
+            frame.content.extend_from_slice(b"EMC\n");
+            frame.artifact_depth -= 1;
+        }
         while frame.states.len() > 1 {
             frame.pop_q();
         }
+        let had_inner_marks = frame.had_inner_marks;
+        let content_empty = frame.content.is_empty();
         let bbox = effective_bbox(
             group.area,
             group.transform.concat(frame.to_stream),
@@ -1839,12 +1935,26 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
         form_dict.set("BBox", rect_array(bbox));
         form_dict.set("Group", grp);
         form_dict.set("Resources", frame.resources.to_dict());
-        let form_ref = self.target.add(pack(form_dict, frame.content))?;
+        if let Some(sk) = frame.struct_key {
+            form_dict.set("StructParents", sk);
+        }
+        let packed = pack(form_dict, frame.content);
+        let form_ref = match frame.form_ref {
+            Some(pre) => {
+                self.target.put(pre, packed.into())?;
+                pre
+            }
+            None => self.target.add(packed)?,
+        };
 
         self.resources.conformance.uses_transparency = true;
         self.used_transparency = true;
         self.frame_mut().push_q();
-        self.ensure_marked_for_draw();
+        if had_inner_marks {
+            self.frame_mut().had_inner_marks = true;
+        } else if !content_empty {
+            self.ensure_marked_for_draw();
+        }
         let alpha_bits = ExtGStateSpec::quantize(group.alpha);
         let need_bm = group.blend_mode != self.frame().state().blend_mode;
         let need_ca = alpha_bits != self.frame().state().fill_alpha;

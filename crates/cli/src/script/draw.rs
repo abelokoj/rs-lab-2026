@@ -1282,10 +1282,7 @@ fn register_text(runtime: &mut Runtime) -> Result<(), ScriptError> {
             } else {
                 WritingMode::Horizontal
             };
-            // Glyph space has y-up while page/display space has y-down; if the caller passed
-            // positive scale (e.g. Matrix.scale(12, 12)), flip glyph y automatically when d > 0
-            // unless caller already negated d. Wait: MuPDF's Text.showString uses caller's trm
-            // directly, so respect trm as given!
+            // Pass the caller's text rendering matrix directly into the span.
             let span_trm = Matrix::new(trm.a, trm.b, trm.c, trm.d, 0.0, 0.0);
             let mut span = TextSpan::new(TextFont::Font(font.clone()), span_trm, wmode);
             let mut buf = [0_u8; 4];
@@ -2425,7 +2422,7 @@ fn build_begin_tile(scope: &mut Scope<'_>, args: &[Value]) -> Result<Event, Scri
     })))
 }
 
-/// Parses MuPDF-style `toStructuredText(options)` comma string into [`StextOptions`].
+/// Parses `MuPDF`-style `toStructuredText(options)` comma string into [`StextOptions`].
 pub(crate) fn parse_stext_options(
     scope: &mut Scope<'_>,
     v: &Value,
@@ -2442,6 +2439,7 @@ pub(crate) fn parse_stext_options(
             "dehyphenate" => opts.dehyphenate = true,
             "mediabox-clip" => opts.clip = true,
             "segment" => opts.segment = true,
+            "recover-text" => opts.recover_text = true,
             _ => {}
         }
     }

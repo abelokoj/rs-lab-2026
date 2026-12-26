@@ -16,6 +16,7 @@ pub(super) const MAX_ANNOTATIONS: usize = 100_000;
 const INVISIBLE: i64 = 1;
 const HIDDEN: i64 = 1 << 1;
 const PRINT: i64 = 1 << 2;
+const NO_ZOOM: i64 = 1 << 3;
 const NO_ROTATE: i64 = 1 << 4;
 const NO_VIEW: i64 = 1 << 5;
 
@@ -123,27 +124,43 @@ pub(super) fn normal_appearance(file: &File, annotation: &Dict) -> Option<Arc<St
     }
 }
 
-/// Returns the matrix that fits an appearance to the rectangle of its annotation. It applies
-/// after the `Matrix` of the form.
-pub(super) fn fit(file: &File, appearance: &Stream, rect: Rect) -> Option<Matrix> {
+/// Returns the matrix that places an appearance into its annotation rectangle. When `no_zoom` is
+/// set, keeps the appearance at its natural 1:1 point dimensions (independent of `rect` stretching
+/// and `user_unit` scaling) anchored to the upper-left corner `(rect.x0, rect.y1)`.
+pub(super) fn fit_with_flags(
+    file: &File,
+    appearance: &Stream,
+    rect: Rect,
+    no_zoom: bool,
+    user_unit: f32,
+) -> Option<Matrix> {
     let bbox = read::rect(file, &appearance.dict, "BBox")?;
     let matrix = read::matrix(file, &appearance.dict, "Matrix").unwrap_or_default();
     let shown = matrix.transform_rect(bbox);
-    let scale = |wanted: f32, own: f32| if own > 0.0 { wanted / own } else { 1.0 };
-    let (sx, sy) = (
-        scale(rect.width(), shown.width()),
-        scale(rect.height(), shown.height()),
-    );
-    let fitted = Matrix::translate(-shown.x0, -shown.y0)
-        .concat(Matrix::scale(sx, sy))
-        .concat(Matrix::translate(rect.x0, rect.y0));
+    let fitted = if no_zoom {
+        let s = if user_unit > 0.0 && (user_unit - 1.0).abs() > 1e-6 {
+            1.0 / user_unit
+        } else {
+            1.0
+        };
+        Matrix::translate(-shown.x0, -shown.y1)
+            .concat(Matrix::scale(s, s))
+            .concat(Matrix::translate(rect.x0, rect.y1))
+    } else {
+        let scale = |wanted: f32, own: f32| if own > 0.0 { wanted / own } else { 1.0 };
+        let (sx, sy) = (
+            scale(rect.width(), shown.width()),
+            scale(rect.height(), shown.height()),
+        );
+        Matrix::translate(-shown.x0, -shown.y0)
+            .concat(Matrix::scale(sx, sy))
+            .concat(Matrix::translate(rect.x0, rect.y0))
+    };
     fitted.is_finite().then_some(fitted)
 }
 
 impl Interpreter<'_> {
     /// Draws the annotations of a page. `to_page` maps the default user space to page space.
-    ///
-    /// The flag `NoZoom` has no effect, because a display list does not know its magnification.
     pub(super) fn draw_annotations(
         &mut self,
         page: &Page,
@@ -153,7 +170,9 @@ impl Interpreter<'_> {
         builder: Option<&dyn AppearanceBuilder>,
     ) {
         let file = self.file();
-        let rotation = page.geometry(file).rotation();
+        let geometry = page.geometry(file);
+        let rotation = geometry.rotation();
+        let user_unit = geometry.user_unit();
         for (id, annotation) in annotations(file, page) {
             if self.stopped.is_some() {
                 return;
@@ -181,11 +200,13 @@ impl Interpreter<'_> {
                 self.warn("an annotation has no rectangle");
                 continue;
             };
-            let Some(mut placement) = fit(file, &appearance, rect) else {
+            let flags = file.get(&annotation, "F").as_int().unwrap_or(0);
+            let no_zoom = flags & NO_ZOOM != 0;
+            let Some(mut placement) = fit_with_flags(file, &appearance, rect, no_zoom, user_unit)
+            else {
                 self.warn("the appearance of an annotation has no usable bounding box");
                 continue;
             };
-            let flags = file.get(&annotation, "F").as_int().unwrap_or(0);
             if flags & NO_ROTATE != 0 && rotation != 0 {
                 // The upper left corner stays, and the page turns under the annotation.
                 placement = placement

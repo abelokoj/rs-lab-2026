@@ -282,7 +282,17 @@ impl<W: Write> PdfWriter<W> {
                 ocr_opts,
             )?;
             if !ocr_bytes.is_empty() {
-                finished.content.extend_from_slice(&ocr_bytes);
+                if !finished.content.is_empty() {
+                    let mut wrapped =
+                        Vec::with_capacity(finished.content.len() + ocr_bytes.len() + 8);
+                    wrapped.extend_from_slice(b"q\n");
+                    wrapped.extend_from_slice(&finished.content);
+                    wrapped.extend_from_slice(b"\nQ\n");
+                    wrapped.extend_from_slice(&ocr_bytes);
+                    finished.content = wrapped;
+                } else {
+                    finished.content.extend_from_slice(&ocr_bytes);
+                }
                 let mut font_dict = finished
                     .resources
                     .get("Font")

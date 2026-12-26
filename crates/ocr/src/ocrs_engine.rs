@@ -15,7 +15,7 @@ use crate::engine::{
     DeskewMode, OcrBlock, OcrChar, OcrEngine, OcrLine, OcrOptions, OcrResult, OcrWord,
     OrientationMode, map_deskewed_rect_to_original, pixel_rect_to_points,
 };
-use crate::lang::{LanguageSpec, detect_script};
+use crate::lang::{LanguageCode, LanguageSpec, WritingDirection, detect_script};
 use crate::layout::{Orientation, detect_orientation};
 use crate::preprocess::{GrayBuffer, binarize, estimate_skew};
 
@@ -30,6 +30,7 @@ pub const DEFAULT_RECOGNITION_MODEL_FILE: &str = "text-recognition.rten";
 /// recognition entirely in safe Rust with zero C/C++ FFI and zero runtime downloads.
 pub struct OcrsEngine {
     engine: ocrs::OcrEngine,
+    extra_engines: Vec<(LanguageCode, ocrs::OcrEngine)>,
     label: String,
 }
 
@@ -112,6 +113,55 @@ impl OcrsEngine {
     pub fn from_dir(dir: impl AsRef<Path>, language: &LanguageSpec) -> Result<Self, OcrError> {
         let dir = dir.as_ref();
         let det_path = find_model_in_dir(dir, language, ModelRole::Detection);
+        let langs = language.languages();
+        if langs.len() > 1 {
+            let shared_rec = dir.join(DEFAULT_RECOGNITION_MODEL_FILE);
+            if !shared_rec.is_file() {
+                let mut rec_paths = Vec::with_capacity(langs.len());
+                let mut missing = Vec::new();
+                if det_path.is_none() {
+                    let primary = language.primary().canonical();
+                    missing.push(format!("{primary}-detection.rten"));
+                    missing.push(DEFAULT_DETECTION_MODEL_FILE.to_owned());
+                }
+                for &lang in langs {
+                    if let Some(p) =
+                        find_single_lang_model_in_dir(dir, lang, ModelRole::Recognition)
+                    {
+                        rec_paths.push((lang, p));
+                    } else {
+                        missing.push(format!("{}-recognition.rten", lang.canonical()));
+                    }
+                }
+                if !missing.is_empty() {
+                    return Err(OcrError::ModelNotFound {
+                        directory: dir.to_path_buf(),
+                        expected_files: missing,
+                    });
+                }
+                let det_file = det_path.as_deref().expect("checked det_path.is_some()");
+                let det = load_rten_model_file(det_file, "detection")?;
+                let (_, first_rec_path) = &rec_paths[0];
+                let first_rec = load_rten_model_file(first_rec_path, "recognition")?;
+                let mut primary_engine = Self::from_rten_models(
+                    det,
+                    first_rec,
+                    format!("rupdf-ocrs({})", language.canonical_string()),
+                )?;
+                for (extra_lang, extra_rec_path) in rec_paths.into_iter().skip(1) {
+                    let det_dup = load_rten_model_file(det_file, "detection")?;
+                    let rec_dup = load_rten_model_file(&extra_rec_path, "recognition")?;
+                    let extra = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
+                        detection_model: Some(det_dup),
+                        recognition_model: Some(rec_dup),
+                        ..ocrs::OcrEngineParams::default()
+                    })
+                    .map_err(map_ocrs_error)?;
+                    primary_engine.extra_engines.push((extra_lang, extra));
+                }
+                return Ok(primary_engine);
+            }
+        }
         let rec_path = find_model_in_dir(dir, language, ModelRole::Recognition);
 
         if det_path.is_none() || rec_path.is_none() {
@@ -177,7 +227,11 @@ impl OcrsEngine {
             ..ocrs::OcrEngineParams::default()
         };
         let engine = ocrs::OcrEngine::new(params).map_err(map_ocrs_error)?;
-        Ok(Self { engine, label })
+        Ok(Self {
+            engine,
+            extra_engines: Vec::new(),
+            label,
+        })
     }
 }
 
@@ -206,13 +260,14 @@ impl OcrEngine for OcrsEngine {
         };
 
         options.cancel.check()?;
+        let writing_mode = options.language.primary().direction().writing_mode();
         let orientation = match options.orientation {
-            OrientationMode::Auto => {
+            OrientationMode::Auto if writing_mode != WritingMode::Vertical => {
                 let mut bin = binarize(&deskewed, options.binarize);
                 bin.normalize_polarity();
                 detect_orientation(&bin).0
             }
-            OrientationMode::Keep => Orientation::Deg0,
+            OrientationMode::Auto | OrientationMode::Keep => Orientation::Deg0,
         };
         let upright_gray = orientation.straighten_gray(&deskewed);
         let (up_w, up_h) = (upright_gray.width(), upright_gray.height());
@@ -265,10 +320,23 @@ impl OcrEngine for OcrsEngine {
         let line_rects = self.engine.find_text_lines(&ocr_input, &word_rects);
 
         options.cancel.check()?;
-        let recognized_lines = self
+        let mut recognized_lines = self
             .engine
             .recognize_text(&ocr_input, &line_rects)
             .map_err(map_ocrs_error)?;
+        for (_lang, extra_engine) in &self.extra_engines {
+            options.cancel.check()?;
+            let alt_lines = extra_engine
+                .recognize_text(&ocr_input, &line_rects)
+                .map_err(map_ocrs_error)?;
+            for (slot, alt) in recognized_lines.iter_mut().zip(alt_lines) {
+                let cur_len = slot.as_ref().map_or(0, |l| l.to_string().chars().count());
+                let alt_len = alt.as_ref().map_or(0, |l| l.to_string().chars().count());
+                if alt_len > cur_len {
+                    *slot = alt;
+                }
+            }
+        }
 
         options.cancel.check()?;
         let up_w_f = up_w as f32;
@@ -339,6 +407,27 @@ impl ModelRole {
             Self::Recognition => DEFAULT_RECOGNITION_MODEL_FILE,
         }
     }
+}
+
+fn find_single_lang_model_in_dir(
+    dir: &Path,
+    lang: LanguageCode,
+    role: ModelRole,
+) -> Option<PathBuf> {
+    let suffix = role.suffix();
+    let default_name = role.default_filename();
+    let canonical = lang.canonical();
+    let mut candidates = vec![dir.join(format!("{canonical}-{suffix}"))];
+    let bcp47 = lang.bcp47();
+    if bcp47 != canonical {
+        candidates.push(dir.join(format!("{bcp47}-{suffix}")));
+    }
+    let family = lang.script().model_family();
+    if family != canonical {
+        candidates.push(dir.join(format!("{family}-{suffix}")));
+    }
+    candidates.push(dir.join(canonical).join(default_name));
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn find_model_in_dir(dir: &Path, language: &LanguageSpec, role: ModelRole) -> Option<PathBuf> {
@@ -485,13 +574,19 @@ fn assemble_ocr_result(
         }
 
         if !ocr_words.is_empty() {
+            let line_str_probe: String = ocr_words.iter().map(|w| w.text.as_str()).collect();
+            let script = detect_script(&line_str_probe);
+            if writing_mode == WritingMode::Horizontal
+                && (options.language.primary().direction() == WritingDirection::RightToLeft
+                    || script.direction() == WritingDirection::RightToLeft)
+            {
+                ocr_words.sort_by(|a, b| b.bounds.x1.total_cmp(&a.bounds.x1));
+            }
             let line_bounds = ocr_words
                 .iter()
                 .fold(Rect::INVALID, |acc, w| enclose_rect(acc, w.bounds));
             let line_conf =
                 ocr_words.iter().map(|w| w.confidence).sum::<f32>() / ocr_words.len() as f32;
-            let line_str: String = ocr_words.iter().map(|w| w.text.as_str()).collect();
-            let script = detect_script(&line_str);
             let baseline = line_bounds.y0 + line_bounds.height() * 0.82;
             ocr_lines.push(OcrLine {
                 words: ocr_words,

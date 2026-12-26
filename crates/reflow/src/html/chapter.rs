@@ -6,13 +6,13 @@ use std::sync::{Arc, LazyLock};
 use rupdf_core::{CancelToken, Cancelled, Matrix, Rect};
 use rupdf_display::{DisplayList, Layout};
 
-use super::boxes::{self, BoxTree};
+use super::boxes::{self, BoxTree, Resume};
 use super::counters::CounterStyle;
 use super::css::cascade::Origin;
 use super::css::page::PageSize;
 use super::css::{
-    Break, Cascade, Content, ContentItem, MarginBox, MediaContext, PageQuery, PageStyle, Sides,
-    Style, Styler, Stylesheet, VerticalAlign, WritingMode,
+    Break, Cascade, Content, ContentItem, MarginBox, MediaContext, PIXEL, PageQuery, PageStyle,
+    Sides, Style, Styler, Stylesheet, VerticalAlign, WritingMode,
 };
 use super::dom::{Dom, NodeId};
 use super::layout::{self, Fragment, Room, Strip};
@@ -82,6 +82,7 @@ pub(super) struct Document {
     pub(super) dom: Dom,
     pub(super) base: String,
     page: PageSizing,
+    viewport: (Option<f32>, Option<f32>),
     sheets: Vec<LoadedSheet>,
 }
 
@@ -120,11 +121,21 @@ impl Document {
                 }
             }
         }
+        let viewport = parse_viewport(&dom);
         Self {
             sheets: loader.sheets,
             dom,
             base: source.base.clone(),
             page: source.page,
+            viewport,
+        }
+    }
+
+    fn effective_viewport(&self, uses_document: bool) -> (Option<f32>, Option<f32>) {
+        if self.page == PageSizing::Document && uses_document {
+            self.viewport
+        } else {
+            (None, None)
         }
     }
 
@@ -135,11 +146,13 @@ impl Document {
         uses_document: bool,
         context: MediaContext,
     ) -> impl Iterator<Item = (Origin, &'s Stylesheet)> {
-        let default = if matches!(self.page, PageSizing::Fixed { .. }) {
-            &*FIXED_SHEET
-        } else {
-            &*DEFAULT_SHEET
-        };
+        let (vw, vh) = self.effective_viewport(uses_document);
+        let default =
+            if matches!(self.page, PageSizing::Fixed { .. }) || (vw.is_some() && vh.is_some()) {
+                &*FIXED_SHEET
+            } else {
+                &*DEFAULT_SHEET
+            };
         let own = self.sheets.iter().filter(move |_| uses_document);
         let own = own.map(|sheet| (Origin::Document, sheet));
         let reader = reader.iter().map(|sheet| (Origin::Reader, sheet));
@@ -209,7 +222,7 @@ impl Document {
     pub(super) fn meta(&self, name: &str) -> Option<String> {
         let dom = &self.dom;
         let node = dom.descendants(dom.root()).find(|&node| {
-            dom.is_html(node, "meta")
+            (dom.is_html(node, "meta") || dom.name(node) == Some("meta"))
                 && dom
                     .attribute(node, "name")
                     .is_some_and(|own| own.eq_ignore_ascii_case(name))
@@ -237,6 +250,80 @@ fn is_stylesheet(dom: &Dom, node: NodeId) -> bool {
             .any(|own| own.eq_ignore_ascii_case(word))
     };
     has("stylesheet") && !has("alternate")
+}
+
+/// Parses explicit `<meta name="viewport" content="width=..., height=...">` dimensions in points.
+fn parse_viewport(dom: &Dom) -> (Option<f32>, Option<f32>) {
+    let node = dom.descendants(dom.root()).find(|&node| {
+        (dom.is_html(node, "meta") || dom.name(node) == Some("meta"))
+            && dom
+                .attribute(node, "name")
+                .is_some_and(|own| own.eq_ignore_ascii_case("viewport"))
+    });
+    let Some(content) = node.and_then(|node| dom.attribute(node, "content")) else {
+        return (None, None);
+    };
+    let mut width = None;
+    let mut height = None;
+    for chunk in content.split([',', ';']) {
+        let chunk = chunk.trim();
+        if chunk.is_empty() {
+            continue;
+        }
+        let eq_count = chunk.bytes().filter(|&b| b == b'=').count();
+        if eq_count > 1 {
+            for part in chunk.split_ascii_whitespace() {
+                if let Some((key, value)) = part.split_once('=') {
+                    assign_viewport_side(key, value, &mut width, &mut height);
+                }
+            }
+        } else if let Some((key, value)) = chunk.split_once('=') {
+            assign_viewport_side(key, value, &mut width, &mut height);
+        }
+    }
+    (width, height)
+}
+
+fn assign_viewport_side(key: &str, value: &str, width: &mut Option<f32>, height: &mut Option<f32>) {
+    let key = key.trim();
+    if key.eq_ignore_ascii_case("width") {
+        if let Some(points) = parse_viewport_length(value) {
+            *width = Some(points);
+        }
+    } else if key.eq_ignore_ascii_case("height")
+        && let Some(points) = parse_viewport_length(value)
+    {
+        *height = Some(points);
+    }
+}
+
+fn parse_viewport_length(raw: &str) -> Option<f32> {
+    let token = raw.split_ascii_whitespace().next()?.trim();
+    if token.is_empty() || token.ends_with('%') {
+        return None;
+    }
+    let lower = token.to_ascii_lowercase();
+    if matches!(lower.as_str(), "device-width" | "device-height" | "auto") {
+        return None;
+    }
+    let split_at = lower
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-')))
+        .unwrap_or(lower.len());
+    let number: f32 = lower[..split_at]
+        .parse()
+        .ok()
+        .filter(|value: &f32| value.is_finite() && *value > 0.0)?;
+    let factor = match lower[split_at..].trim() {
+        "" | "px" => PIXEL,
+        "pt" => 1.0,
+        "in" => 72.0,
+        "cm" => 72.0 / 2.54,
+        "mm" => 72.0 / 25.4,
+        "q" => 72.0 / 101.6,
+        "pc" => 12.0,
+        _ => return None,
+    };
+    Some(number * factor)
 }
 
 struct SheetLoader<'r> {
@@ -297,16 +384,17 @@ impl<'d> Rules<'d> {
     /// `reader` holds the sheets of the reader; `content` is the size of the usual page.
     fn new(document: &'d Document, reader: &'d [LoadedSheet], layout: &Layout) -> Self {
         let size = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
+        let uses_document = layout.document_css;
+        let (vw, vh) = document.effective_viewport(uses_document);
         let (width, height) = match document.page {
             PageSizing::Fixed { width, height } => (width, height),
-            _ => (layout.width, layout.height),
+            _ => (vw.unwrap_or(layout.width), vh.unwrap_or(layout.height)),
         };
         let context = MediaContext {
             width: size(width, 420.0).max(1.0),
             height: size(height, 0.0).max(0.0),
             font_size: size(layout.font_size, 12.0).clamp(1.0, 1000.0),
         };
-        let uses_document = layout.document_css;
         let sheets = || document.sheets(reader, uses_document, context);
         let fonts = sheets()
             .filter(|(_, sheet)| sheet.applies(&context))
@@ -323,7 +411,7 @@ impl<'d> Rules<'d> {
     fn boxes(
         &self,
         resources: &Resources,
-        from: Option<(NodeId, usize)>,
+        from: Option<&Resume>,
         cancel: &CancelToken,
     ) -> Result<BoxTree, Cancelled> {
         let Document { dom, base, .. } = self.document;
@@ -365,7 +453,7 @@ impl Column {
         document: &Document,
         reader: &ReaderCss,
         layout: &Layout,
-        from: Option<(NodeId, usize)>,
+        from: Option<&Resume>,
         resources: &Arc<Resources>,
         cancel: &CancelToken,
     ) -> Result<Self, Cancelled> {
@@ -405,7 +493,12 @@ struct PageSetup {
 }
 
 impl PageSetup {
-    fn new(style: PageStyle, sizing: PageSizing, layout: &Layout) -> Self {
+    fn new(
+        style: PageStyle,
+        sizing: PageSizing,
+        viewport: (Option<f32>, Option<f32>),
+        layout: &Layout,
+    ) -> Self {
         let clamp = |side: f32, fallback: f32| {
             if side.is_finite() {
                 side.clamp(SIDES.0, SIDES.1)
@@ -415,6 +508,15 @@ impl PageSetup {
         };
         let mut is_endless = layout.height.is_nan() || layout.height <= 0.0;
         let mut size = (clamp(layout.width, 420.0), clamp(layout.height, 595.0));
+        if sizing == PageSizing::Document {
+            if let Some(vw) = viewport.0 {
+                size.0 = clamp(vw, size.0);
+            }
+            if let Some(vh) = viewport.1 {
+                size.1 = clamp(vh, size.1);
+                is_endless = false;
+            }
+        }
         match (sizing, style.size) {
             (PageSizing::Fixed { width, height }, _) => {
                 size = (clamp(width, size.0), clamp(height, size.1));
@@ -422,6 +524,7 @@ impl PageSetup {
             }
             (PageSizing::Document, Some(PageSize::Fixed(width, height))) => {
                 size = (clamp(width, size.0), clamp(height, size.1));
+                is_endless = false;
             }
             (PageSizing::Document, Some(PageSize::Portrait)) if !is_endless => {
                 size = (size.0.min(size.1), size.0.max(size.1));
@@ -584,6 +687,7 @@ impl ChapterLayout {
             cascade: &rules.cascade,
             root: &root,
             sizing: document.page,
+            viewport: document.effective_viewport(layout.document_css),
             layout,
             known: Vec::new(),
         };
@@ -827,6 +931,7 @@ struct Setups<'s> {
     cascade: &'s Cascade<'s>,
     root: &'s Arc<Style>,
     sizing: PageSizing,
+    viewport: (Option<f32>, Option<f32>),
     layout: &'s Layout,
     known: Vec<(String, [bool; 3], Arc<PageSetup>)>,
 }
@@ -842,7 +947,12 @@ impl Setups<'_> {
             return Arc::clone(setup);
         }
         let style = self.cascade.page_style(&query, self.root);
-        let setup = Arc::new(PageSetup::new(style, self.sizing, self.layout));
+        let setup = Arc::new(PageSetup::new(
+            style,
+            self.sizing,
+            self.viewport,
+            self.layout,
+        ));
         self.known
             .push((query.name.to_owned(), flags, Arc::clone(&setup)));
         setup

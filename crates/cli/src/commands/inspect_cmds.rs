@@ -32,14 +32,26 @@ const TRACE_LONG: &[LongFlag] = &[
     LongFlag::value("cmap-dir"),
 ];
 
-const GREP_SHORT: &str = "p:iIrESwclnP:T:";
+const GREP_SHORT: &str = "p:iIrESwclnoHm:qO:P:T:";
 const GREP_LONG: &[LongFlag] = &[
     LongFlag::switch("whole-words"),
     LongFlag::switch("regex"),
     LongFlag::switch("exact"),
     LongFlag::switch("ignore-case"),
+    LongFlag::switch("case-sensitive"),
     LongFlag::switch("ignore-diacritics"),
+    LongFlag::switch("count"),
+    LongFlag::switch("files-with-matches"),
+    LongFlag::switch("page-number"),
+    LongFlag::switch("line-number"),
+    LongFlag::switch("only-matching"),
+    LongFlag::switch("with-filename"),
+    LongFlag::switch("no-filename"),
+    LongFlag::value("max-count"),
+    LongFlag::switch("quiet"),
+    LongFlag::value("stext-options"),
     LongFlag::value("pages"),
+    LongFlag::value("threads"),
     LongFlag::value("password"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
@@ -323,9 +335,30 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let pattern = &parsed.positionals()[0];
     let files = &parsed.positionals()[1..];
-    let count_only = parsed.has('c');
-    let files_only = parsed.has('l');
-    let show_page_numbers = parsed.has('n') || !count_only;
+    let count_only = parsed.has('c') || parsed.has_long("count");
+    let files_only = parsed.has('l') || parsed.has_long("files-with-matches");
+    let only_matching = parsed.has('o') || parsed.has_long("only-matching");
+    let quiet = parsed.has('q') || parsed.has_long("quiet");
+    let show_page_numbers = parsed.has('n')
+        || parsed.has_long("page-number")
+        || parsed.has_long("line-number")
+        || !count_only;
+    let max_count = match parsed.value('m').or_else(|| parsed.long_value("max-count")) {
+        Some(s) => Some(
+            s.parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| CliError::usage(format!("invalid --max-count {s:?}")))?,
+        ),
+        None => None,
+    };
+    let stext_opts = match parsed
+        .value('O')
+        .or_else(|| parsed.long_value("stext-options"))
+    {
+        Some(raw) => StextOptions::parse(raw)?.0,
+        None => StextOptions::default(),
+    };
     let password = parsed
         .value('p')
         .or_else(|| parsed.long_value("password"))
@@ -337,7 +370,7 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let use_regex = parsed.has('r') || parsed.has_long("regex");
     let use_exact = parsed.has('E') || parsed.has_long("exact");
-    let ignore_case = if parsed.has('I') {
+    let ignore_case = if parsed.has('I') || parsed.has_long("case-sensitive") {
         false
     } else if parsed.has('i') || parsed.has_long("ignore-case") {
         true
@@ -368,7 +401,13 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let searcher = Searcher::new([pattern.as_str()], &search_opts)
         .map_err(|err| CliError::usage(format!("invalid search pattern {pattern:?}: {err}")))?;
 
-    let threads = parsed.parse_u32('T')?.map(|n| n as usize);
+    let threads = match parsed.value('T').or_else(|| parsed.long_value("threads")) {
+        Some(s) => Some(
+            s.parse::<usize>()
+                .map_err(|_| CliError::usage(format!("invalid thread count {s:?}")))?,
+        ),
+        None => None,
+    };
 
     let mut base_open_opts = OpenOptions::default();
     if let Some(ref pw) = password {
@@ -389,7 +428,6 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             None => (0..page_count).collect(),
         };
         let cancel = CancelToken::new();
-        let stext_opts = StextOptions::default();
 
         let per_page: Vec<Vec<GrepMatch>> = selected
             .par_iter()
@@ -426,9 +464,13 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             })
             .collect::<CliResult<Vec<_>>>()?;
 
+        let mut matches: Vec<GrepMatch> = per_page.into_iter().flatten().collect();
+        if let Some(limit) = max_count {
+            matches.truncate(limit);
+        }
         Ok(FileGrepResult {
             file: file_path.clone(),
-            matches: per_page.into_iter().flatten().collect(),
+            matches,
         })
     };
 
@@ -456,7 +498,13 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     };
 
     let total_matches: usize = results.iter().map(|r| r.matches.len()).sum();
-    let multi_file = files.len() > 1;
+    let show_filename = if parsed.has_long("no-filename") {
+        false
+    } else if parsed.has('H') || parsed.has_long("with-filename") {
+        true
+    } else {
+        files.len() > 1
+    };
 
     if json_mode {
         let files_json: Vec<Value> = results
@@ -491,6 +539,8 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "total_matches": total_matches,
             "files": files_json,
         }))?;
+    } else if quiet {
+        // Quiet mode suppresses standard match output.
     } else if files_only {
         for res in &results {
             if !res.matches.is_empty() {
@@ -499,7 +549,7 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         }
     } else if count_only {
         for res in &results {
-            if multi_file {
+            if show_filename {
                 writeln!(io.stdout, "{}:{}", res.file, res.matches.len())?;
             } else {
                 writeln!(io.stdout, "{}", res.matches.len())?;
@@ -508,12 +558,12 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     } else {
         for res in &results {
             for hit in &res.matches {
-                let text = if hit.line_text.is_empty() {
+                let text = if only_matching || hit.line_text.is_empty() {
                     &hit.matched
                 } else {
                     &hit.line_text
                 };
-                match (multi_file, show_page_numbers) {
+                match (show_filename, show_page_numbers) {
                     (true, true) => writeln!(io.stdout, "{}:{}:{}", res.file, hit.page, text)?,
                     (true, false) => writeln!(io.stdout, "{}:{}", res.file, text)?,
                     (false, true) => writeln!(io.stdout, "{}:{}", hit.page, text)?,
@@ -534,19 +584,25 @@ fn write_grep_help(io: &mut RunIo<'_>) -> CliResult<()> {
          Search text or regular expressions across pages and multiple documents in parallel.\n\
          \n\
          Options:\n\
-           -p <password>  Password for encrypted PDFs\n\
-           -i             Ignore case (default for plain text)\n\
-           -I             Case-sensitive search\n\
-           -r             Regular expression search (alias: --regex)\n\
-           -E             Exact literal match (alias: --exact)\n\
-           -S             Ignore diacritics / accents (alias: --ignore-diacritics)\n\
-           -w             Whole words only (alias: --whole-words)\n\
-           -c             Print match count per file\n\
-           -l             Print only matching file paths\n\
-           -n             Prefix output with 1-based page numbers\n\
-           -P <pages>     Restrict search to page range (alias: --pages)\n\
-           -T <threads>   Worker threads for parallel search\n\
-           --json         Emit JSON match report",
+           -p / --password <pw>       Password for encrypted PDFs\n\
+           -i / --ignore-case         Ignore case (default for plain text)\n\
+           -I / --case-sensitive      Case-sensitive search\n\
+           -r / --regex               Regular expression search\n\
+           -E / --exact               Exact literal match\n\
+           -S / --ignore-diacritics   Ignore diacritics / accents\n\
+           -w / --whole-words         Whole words only\n\
+           -c / --count               Print match count per file\n\
+           -l / --files-with-matches  Print only matching file paths\n\
+           -n / --page-number         Prefix output with 1-based page numbers\n\
+           -o / --only-matching       Print only the matched substring\n\
+           -H / --with-filename       Always prefix output lines with filename\n\
+           --no-filename              Never prefix output lines with filename\n\
+           -m / --max-count <N>       Stop after N matches per file\n\
+           -q / --quiet               Suppress normal match output\n\
+           -O / --stext-options <o>   Structured-text options (e.g. recover-text,dehyphenate)\n\
+           -P / --pages <pages>       Restrict search to page range\n\
+           -T / --threads <threads>   Worker threads for parallel search\n\
+           --json                     Emit JSON match report",
         io.program
     )?;
     Ok(())

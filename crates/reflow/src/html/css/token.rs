@@ -1,5 +1,8 @@
 //! Splitting style sheets into tokens (CSS Syntax Module Level 3).
 
+/// Highest Unicode scalar value accepted in `unicode-range`.
+const MAX_CODE_POINT: u32 = 0x10_FFFF;
+
 /// A token. Names keep their case; compare them with [`str::eq_ignore_ascii_case`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Token {
@@ -14,6 +17,8 @@ pub(crate) enum Token {
     /// 100 stands for 100%.
     Percent(f32),
     Dimension(f32, Box<str>),
+    /// An inclusive `<urange>` (`U+start-end` or `U+prefix??`) inside a `unicode-range` value.
+    UnicodeRange(u32, u32),
     Delim(char),
     Whitespace,
     Colon,
@@ -35,7 +40,12 @@ impl Token {
 }
 
 pub(crate) fn tokenize(text: &str) -> Vec<Token> {
-    let mut lexer = Lexer { text, at: 0 };
+    let mut lexer = Lexer {
+        text,
+        at: 0,
+        saw_unicode_range_ident: false,
+        in_unicode_range: false,
+    };
     let mut tokens = Vec::new();
     while let Some(token) = lexer.next_token() {
         let is_repeated_space =
@@ -127,6 +137,8 @@ struct Lexer<'src> {
     text: &'src str,
     /// Always on a character boundary.
     at: usize,
+    saw_unicode_range_ident: bool,
+    in_unicode_range: bool,
 }
 
 const fn is_name_start(c: char) -> bool {
@@ -171,34 +183,136 @@ impl<'src> Lexer<'src> {
             self.skip_while(is_space);
             return Some(Token::Whitespace);
         }
+        if self.in_unicode_range && matches!(c, 'U' | 'u') && self.peek(1) == Some('+') {
+            return Some(self.unicode_range());
+        }
         if self.starts_number() {
+            self.saw_unicode_range_ident = false;
             return Some(self.number());
         }
         if self.starts_ident(0) {
-            return Some(self.ident_like());
+            let tok = self.ident_like();
+            self.saw_unicode_range_ident = !self.in_unicode_range && tok.is_ident("unicode-range");
+            return Some(tok);
         }
         self.bump();
-        Some(match c {
+        let tok = match c {
             '"' | '\'' => self.string(c),
             '#' if self.peek(0).is_some_and(|c| is_name(c) || c == '\\') => {
                 Token::Hash(self.name().into())
             }
             '@' if self.starts_ident(0) => Token::AtKeyword(self.name().into()),
-            ':' => Token::Colon,
-            ';' => Token::Semicolon,
+            ':' => {
+                if self.saw_unicode_range_ident {
+                    self.in_unicode_range = true;
+                }
+                Token::Colon
+            }
+            ';' => {
+                self.in_unicode_range = false;
+                Token::Semicolon
+            }
             ',' => Token::Comma,
-            '(' | '[' | '{' => Token::Open(c),
-            ')' | ']' | '}' => Token::Close(c),
+            '(' | '[' | '{' => {
+                if c == '{' {
+                    self.in_unicode_range = false;
+                }
+                Token::Open(c)
+            }
+            ')' | ']' | '}' => {
+                if c == '}' {
+                    self.in_unicode_range = false;
+                }
+                Token::Close(c)
+            }
             '<' if self.rest().starts_with("!--") => {
                 self.at += 3;
-                Token::Whitespace
+                return Some(Token::Whitespace);
             }
             '-' if self.rest().starts_with("->") => {
                 self.at += 2;
-                Token::Whitespace
+                return Some(Token::Whitespace);
             }
             _ => Token::Delim(c),
-        })
+        };
+        self.saw_unicode_range_ident = false;
+        Some(tok)
+    }
+
+    /// Reads a `<urange>` after `U+` / `u+` per CSS Fonts Module Level 4 section 4.5.
+    fn unicode_range(&mut self) -> Token {
+        self.at += 2;
+        let hex_start = self.at;
+        while self.at - hex_start < 6 && self.peek(0).is_some_and(|c| c.is_ascii_hexdigit()) {
+            self.at += 1;
+        }
+        let hex1 = &self.text[hex_start..self.at];
+        let mut wildcards = 0_usize;
+        while hex1.len() + wildcards < 6 && self.peek(0) == Some('?') {
+            self.at += 1;
+            wildcards += 1;
+        }
+        // Reject trailing extra hex digits or `?` beyond 6 positions.
+        if self
+            .peek(0)
+            .is_some_and(|c| c.is_ascii_hexdigit() || c == '?')
+        {
+            self.skip_while(|c| c.is_ascii_hexdigit() || c == '?' || c == '-');
+            return Token::Bad;
+        }
+        if wildcards > 0 {
+            if self.peek(0) == Some('-') {
+                self.skip_while(|c| c.is_ascii_hexdigit() || c == '?' || c == '-');
+                return Token::Bad;
+            }
+            let base = if hex1.is_empty() {
+                0
+            } else {
+                let Ok(v) = u32::from_str_radix(hex1, 16) else {
+                    return Token::Bad;
+                };
+                v
+            };
+            let shift = (wildcards as u32) * 4;
+            let low = base << shift;
+            let high = low | ((1_u32 << shift) - 1);
+            if low > MAX_CODE_POINT {
+                return Token::Bad;
+            }
+            return Token::UnicodeRange(low, high.min(MAX_CODE_POINT));
+        }
+        if hex1.is_empty() {
+            return Token::Bad;
+        }
+        let Ok(start) = u32::from_str_radix(hex1, 16) else {
+            return Token::Bad;
+        };
+        let end = if self.peek(0) == Some('-')
+            && self.peek(1).is_some_and(|c| c.is_ascii_hexdigit())
+        {
+            self.at += 1;
+            let end_start = self.at;
+            while self.at - end_start < 6 && self.peek(0).is_some_and(|c| c.is_ascii_hexdigit()) {
+                self.at += 1;
+            }
+            if self
+                .peek(0)
+                .is_some_and(|c| c.is_ascii_hexdigit() || c == '?')
+            {
+                self.skip_while(|c| c.is_ascii_hexdigit() || c == '?');
+                return Token::Bad;
+            }
+            let Ok(v) = u32::from_str_radix(&self.text[end_start..self.at], 16) else {
+                return Token::Bad;
+            };
+            v
+        } else {
+            start
+        };
+        if start > end || end > MAX_CODE_POINT {
+            return Token::Bad;
+        }
+        Token::UnicodeRange(start, end)
     }
 
     fn starts_number(&self) -> bool {
@@ -371,6 +485,33 @@ mod tests {
                 Token::Dimension(5.0, "px".into()),
                 Token::Whitespace,
                 Token::Dimension(1.0, "e".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unicode_ranges_tokenize_only_in_descriptor_values() {
+        assert_eq!(
+            tokenize("unicode-range: U+4E00-9FFF, u+00??, U+26; u+a {}"),
+            [
+                Token::Ident("unicode-range".into()),
+                Token::Colon,
+                Token::Whitespace,
+                Token::UnicodeRange(0x4E00, 0x9FFF),
+                Token::Comma,
+                Token::Whitespace,
+                Token::UnicodeRange(0x0000, 0x00FF),
+                Token::Comma,
+                Token::Whitespace,
+                Token::UnicodeRange(0x0026, 0x0026),
+                Token::Semicolon,
+                Token::Whitespace,
+                Token::Ident("u".into()),
+                Token::Delim('+'),
+                Token::Ident("a".into()),
+                Token::Whitespace,
+                Token::Open('{'),
+                Token::Close('}'),
             ]
         );
     }

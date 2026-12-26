@@ -2,9 +2,10 @@
 //! script heuristics.
 
 use rupdf_core::{CancelToken, IntRect, Rect};
+use rupdf_font::WritingMode;
 
 use crate::OcrError;
-use crate::lang::Script;
+use crate::lang::{Script, WritingDirection};
 use crate::preprocess::{BinaryImage, GrayBuffer};
 
 /// Maximum connected components extracted from one image before bounding noise floods.
@@ -384,6 +385,30 @@ pub fn xy_cut_blocks(
     max_depth: usize,
     cancel: &CancelToken,
 ) -> Result<Vec<IntRect>, OcrError> {
+    xy_cut_blocks_with_direction(
+        binary,
+        min_h_gap,
+        min_v_gap,
+        max_depth,
+        WritingDirection::LeftToRight,
+        cancel,
+    )
+}
+
+/// Direction-aware variant of [`xy_cut_blocks`] that orders vertical column splits right-to-left
+/// for [`WritingDirection::RightToLeft`] and [`WritingDirection::TopToBottomVertical`].
+///
+/// # Errors
+///
+/// Returns [`OcrError::Cancelled`] if cancelled.
+pub fn xy_cut_blocks_with_direction(
+    binary: &BinaryImage,
+    min_h_gap: u32,
+    min_v_gap: u32,
+    max_depth: usize,
+    direction: WritingDirection,
+    cancel: &CancelToken,
+) -> Result<Vec<IntRect>, OcrError> {
     let full = IntRect::new(0, 0, binary.width() as i32, binary.height() as i32);
     let mut blocks = Vec::new();
     let Some(tight) = tight_ink_bounds(binary, full) else {
@@ -393,6 +418,7 @@ pub fn xy_cut_blocks(
         min_h_gap: min_h_gap.max(2),
         min_v_gap: min_v_gap.max(2),
         max_depth: max_depth.min(24),
+        rtl_columns: direction != WritingDirection::LeftToRight,
     };
     xy_cut_recurse(binary, tight, params, 0, &mut blocks, cancel)?;
     Ok(blocks)
@@ -403,6 +429,7 @@ struct XyCutParams {
     min_h_gap: u32,
     min_v_gap: u32,
     max_depth: usize,
+    rtl_columns: bool,
 }
 
 fn xy_cut_recurse(
@@ -426,7 +453,10 @@ fn xy_cut_recurse(
 
     // Prefer wide vertical column gutters first when the page has clear multi-column valleys,
     // otherwise split along wide horizontal paragraph/section gaps.
-    let v_splits = find_projection_cuts(binary, region, CutAxis::Vertical, params.min_v_gap);
+    let mut v_splits = find_projection_cuts(binary, region, CutAxis::Vertical, params.min_v_gap);
+    if params.rtl_columns && v_splits.len() > 1 {
+        v_splits.reverse();
+    }
     let h_splits = find_projection_cuts(binary, region, CutAxis::Horizontal, params.min_h_gap);
 
     let chosen = match (v_splits.len() > 1, h_splits.len() > 1) {
@@ -812,7 +842,29 @@ pub fn classify_region_script(binary: &BinaryImage, components: &[ConnectedCompo
 ///
 /// Returns [`OcrError::Cancelled`] or [`OcrError::LimitExceeded`] on cancellation or overflow.
 pub fn segment_page(binary: &BinaryImage, cancel: &CancelToken) -> Result<PageLayout, OcrError> {
-    let (orientation, orientation_confidence) = detect_orientation(binary);
+    segment_page_with_direction(binary, WritingDirection::LeftToRight, cancel)
+}
+
+/// Segments an upright [`BinaryImage`] into reading-order blocks, lines/columns, words, and
+/// character boxes honoring `direction` (horizontal LTR, horizontal RTL, or vertical CJK
+/// right-to-left columns).
+///
+/// # Errors
+///
+/// Returns [`OcrError::Cancelled`] or [`OcrError::LimitExceeded`] on cancellation or overflow.
+pub fn segment_page_with_direction(
+    binary: &BinaryImage,
+    direction: WritingDirection,
+    cancel: &CancelToken,
+) -> Result<PageLayout, OcrError> {
+    let (orientation, orientation_confidence) = if direction.writing_mode() == WritingMode::Vertical
+    {
+        // Vertical CJK columns have strong vertical projection anisotropy by design; do not
+        // misclassify them as 90-degree rotated horizontal lines.
+        (Orientation::Deg0, 1.0)
+    } else {
+        detect_orientation(binary)
+    };
     let components = find_connected_components(binary, Connectivity::Eight, cancel)?;
     let glyph_comps: Vec<ConnectedComponent> = filter_text_components(&components, binary);
     if glyph_comps.is_empty() {
@@ -823,10 +875,16 @@ pub fn segment_page(binary: &BinaryImage, cancel: &CancelToken) -> Result<PageLa
         });
     }
 
-    let median_h = median_height(&glyph_comps).max(6);
-    let min_v_gap = (median_h * 2).max(16);
-    let min_h_gap = (median_h * 3 / 2).max(12);
-    let mut block_rects = xy_cut_blocks(binary, min_h_gap, min_v_gap, 12, cancel)?;
+    let (min_h_gap, min_v_gap) = if direction.writing_mode() == WritingMode::Vertical {
+        let med_w = median_width(&glyph_comps).max(6);
+        let med_h = median_height(&glyph_comps).max(6);
+        ((med_h * 2).max(16), (med_w * 3 / 2).max(12))
+    } else {
+        let median_h = median_height(&glyph_comps).max(6);
+        ((median_h * 3 / 2).max(12), (median_h * 2).max(16))
+    };
+    let mut block_rects =
+        xy_cut_blocks_with_direction(binary, min_h_gap, min_v_gap, 12, direction, cancel)?;
     if block_rects.is_empty() {
         block_rects.push(IntRect::new(
             0,
@@ -852,7 +910,18 @@ pub fn segment_page(binary: &BinaryImage, cancel: &CancelToken) -> Result<PageLa
             continue;
         }
         let script_hint = classify_region_script(binary, &local);
-        let lines = group_components_into_lines(&local);
+        let lines = if direction.writing_mode() == WritingMode::Vertical {
+            group_components_into_vertical_lines(&local)
+        } else {
+            let effective_dir = if direction == WritingDirection::RightToLeft
+                || script_hint.direction() == WritingDirection::RightToLeft
+            {
+                WritingDirection::RightToLeft
+            } else {
+                WritingDirection::LeftToRight
+            };
+            group_components_into_lines_with_direction(&local, effective_dir)
+        };
         if lines.is_empty() {
             continue;
         }
@@ -908,10 +977,40 @@ fn median_height(comps: &[ConnectedComponent]) -> u32 {
     heights[heights.len() / 2]
 }
 
+fn median_width(comps: &[ConnectedComponent]) -> u32 {
+    let mut widths: Vec<u32> = comps
+        .iter()
+        .map(|c| c.bounds.width())
+        .filter(|&w| w >= 4)
+        .collect();
+    if widths.is_empty() {
+        return 12;
+    }
+    widths.sort_unstable();
+    widths[widths.len() / 2]
+}
+
 /// Groups connected components within one block into top-to-bottom baseline-aligned lines,
 /// merges vertically stacked sub-components (dots on `i`/`j`, `:`/`;`/`!`/`?`, accents), and
 /// splits each line into words with dynamic gap estimation.
 pub(crate) fn group_components_into_lines(comps: &[ConnectedComponent]) -> Vec<LayoutLine> {
+    group_components_into_lines_with_direction(comps, WritingDirection::LeftToRight)
+}
+
+pub(crate) fn group_components_into_lines_with_direction(
+    comps: &[ConnectedComponent],
+    direction: WritingDirection,
+) -> Vec<LayoutLine> {
+    let mut lines = group_components_into_horizontal_lines(comps);
+    if direction == WritingDirection::RightToLeft {
+        for line in &mut lines {
+            line.words.sort_by(|a, b| b.bounds.x1.cmp(&a.bounds.x1));
+        }
+    }
+    lines
+}
+
+fn group_components_into_horizontal_lines(comps: &[ConnectedComponent]) -> Vec<LayoutLine> {
     if comps.is_empty() {
         return Vec::new();
     }
@@ -1089,6 +1188,333 @@ fn split_line_into_words(char_boxes: &[IntRect], line_height: f32) -> Vec<Layout
     words
 }
 
+/// Groups connected components into vertical CJK columns ordered right-to-left (`x1` descending)
+/// and top-to-bottom (`y0` ascending) within each column.
+pub(crate) fn group_components_into_vertical_lines(
+    comps: &[ConnectedComponent],
+) -> Vec<LayoutLine> {
+    if comps.is_empty() {
+        return Vec::new();
+    }
+    let median_w = median_width(comps).max(6) as f32;
+    let body_min_w = median_w * 0.55;
+    let mut body_comps = Vec::with_capacity(comps.len());
+    let mut small_comps = Vec::new();
+    for &comp in comps {
+        if (comp.bounds.width() as f32) >= body_min_w {
+            body_comps.push(comp);
+        } else {
+            small_comps.push(comp);
+        }
+    }
+    body_comps.sort_by(|a, b| {
+        b.bounds
+            .x1
+            .cmp(&a.bounds.x1)
+            .then(a.bounds.y0.cmp(&b.bounds.y0))
+    });
+    small_comps.sort_by(|a, b| {
+        b.bounds
+            .x1
+            .cmp(&a.bounds.x1)
+            .then(a.bounds.y0.cmp(&b.bounds.y0))
+    });
+
+    struct ColumnBucket {
+        bounds: IntRect,
+        comps: Vec<ConnectedComponent>,
+    }
+
+    let mut buckets: Vec<ColumnBucket> = Vec::new();
+    for comp in body_comps.into_iter().chain(small_comps) {
+        let cx = (comp.bounds.x0 + comp.bounds.x1) as f32 * 0.5;
+        let cw = comp.bounds.width().max(1) as f32;
+        let best_idx = buckets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let bx0 = b.bounds.x0 as f32;
+                let bx1 = b.bounds.x1 as f32;
+                let bw = b.bounds.width().max(1) as f32;
+                let overlap_x =
+                    (bx1.min(comp.bounds.x1 as f32) - bx0.max(comp.bounds.x0 as f32)).max(0.0);
+                let min_w = bw.min(cw);
+                let b_mid = (bx0 + bx1) * 0.5;
+                let dist = (cx - b_mid).abs();
+                let is_punctuation = cw.min(bw) < body_min_w && dist <= median_w * 0.95;
+                let is_same_col =
+                    overlap_x >= min_w * 0.35 || dist <= median_w * 0.52 || is_punctuation;
+                is_same_col.then_some((i, dist))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i);
+
+        if let Some(idx) = best_idx {
+            buckets[idx].bounds = buckets[idx].bounds.union(comp.bounds);
+            buckets[idx].comps.push(comp);
+        } else {
+            buckets.push(ColumnBucket {
+                bounds: comp.bounds,
+                comps: vec![comp],
+            });
+        }
+    }
+
+    // Order vertical columns right-to-left.
+    buckets.sort_by(|a, b| {
+        b.bounds
+            .x1
+            .cmp(&a.bounds.x1)
+            .then(a.bounds.y0.cmp(&b.bounds.y0))
+    });
+
+    let mut columns = Vec::with_capacity(buckets.len());
+    for bucket in buckets {
+        let mut char_boxes = merge_vertical_character_parts(&bucket.comps, median_w);
+        if char_boxes.is_empty() {
+            continue;
+        }
+        char_boxes.sort_by_key(|r| (r.y0, r.x0));
+        let words =
+            split_vertical_line_into_words(&char_boxes, bucket.bounds.width().max(6) as f32);
+        let bounds = words
+            .iter()
+            .fold(IntRect::default(), |acc, w| acc.union(w.bounds));
+        if !bounds.is_empty() {
+            columns.push(LayoutLine {
+                bounds,
+                baseline_y: bounds.y1 as f32,
+                words,
+            });
+        }
+    }
+    columns
+}
+
+/// Merges horizontally adjacent radicals belonging to the same CJK glyph within a vertical column.
+fn merge_vertical_character_parts(comps: &[ConnectedComponent], median_w: f32) -> Vec<IntRect> {
+    let mut rects: Vec<IntRect> = comps.iter().map(|c| c.bounds).collect();
+    rects.sort_by_key(|r| (r.y0, r.x0));
+    let mut merged: Vec<IntRect> = Vec::with_capacity(rects.len());
+
+    for r in rects {
+        if let Some(prev) = merged.last_mut() {
+            let y_overlap = prev.y1.min(r.y1) - prev.y0.max(r.y0);
+            let min_h = prev.height().min(r.height()).max(1) as i32;
+            let combined = prev.union(r);
+            let should_merge = y_overlap > 0
+                && y_overlap * 2 >= min_h
+                && (combined.width() as f32) <= median_w * 1.75;
+            if should_merge {
+                *prev = combined;
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    merged
+}
+
+fn split_vertical_line_into_words(char_boxes: &[IntRect], col_width: f32) -> Vec<LayoutWord> {
+    if char_boxes.is_empty() {
+        return Vec::new();
+    }
+    let mut heights: Vec<f32> = char_boxes.iter().map(|r| r.height() as f32).collect();
+    heights.sort_by(f32::total_cmp);
+    let median_h = heights[heights.len() / 2].max(2.0);
+    let space_thresh = (col_width * 0.75).max(median_h * 0.75).max(4.0);
+
+    let mut words = Vec::new();
+    let mut cur = vec![char_boxes[0]];
+    for pair in char_boxes.windows(2) {
+        let gap = (pair[1].y0 - pair[0].y1) as f32;
+        if gap >= space_thresh {
+            let bounds = cur.iter().fold(IntRect::default(), |acc, &r| acc.union(r));
+            words.push(LayoutWord {
+                bounds,
+                char_boxes: std::mem::take(&mut cur),
+            });
+        }
+        cur.push(pair[1]);
+    }
+    if !cur.is_empty() {
+        let bounds = cur.iter().fold(IntRect::default(), |acc, &r| acc.union(r));
+        words.push(LayoutWord {
+            bounds,
+            char_boxes: cur,
+        });
+    }
+    words
+}
+
+/// Orders detector line/column bounding boxes into logical reading order using column-aware
+/// segmentation rather than flat top-edge `(y0, x0)` sorting.
+///
+/// - For [`WritingDirection::TopToBottomVertical`], clusters boxes into vertical columns ordered
+///   right-to-left (`x1` descending) and sorts top-to-bottom (`y0` ascending) within each column.
+/// - For horizontal scripts (`LeftToRight` and `RightToLeft`), separates spanning headers/footers
+///   and multi-column gutters recursively so an entire column is read top-to-bottom before moving
+///   to the next column (left-to-right for LTR, right-to-left for RTL).
+pub fn sort_line_boxes_reading_order(boxes: &mut [IntRect], direction: WritingDirection) {
+    if boxes.len() <= 1 {
+        return;
+    }
+    if direction.writing_mode() == WritingMode::Vertical {
+        sort_vertical_column_boxes(boxes);
+    } else {
+        let mut sorted = Vec::with_capacity(boxes.len());
+        sort_horizontal_boxes_xy(boxes, direction, 0, &mut sorted);
+        boxes.copy_from_slice(&sorted);
+    }
+}
+
+fn sort_vertical_column_boxes(boxes: &mut [IntRect]) {
+    let mut widths: Vec<u32> = boxes.iter().map(|b| b.width().max(1)).collect();
+    widths.sort_unstable();
+    let median_w = widths[widths.len() / 2].max(4) as f32;
+
+    let mut ordered = boxes.to_vec();
+    ordered.sort_by(|a, b| b.x1.cmp(&a.x1).then(a.y0.cmp(&b.y0)));
+
+    let mut columns: Vec<(IntRect, Vec<IntRect>)> = Vec::new();
+    for rect in ordered {
+        let cx = (rect.x0 + rect.x1) as f32 * 0.5;
+        let rw = rect.width().max(1) as f32;
+        let hit = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (col_b, _))| {
+                let overlap_x = (col_b.x1.min(rect.x1) - col_b.x0.max(rect.x0)).max(0) as f32;
+                let min_w = (col_b.width().max(1) as f32).min(rw);
+                let col_cx = (col_b.x0 + col_b.x1) as f32 * 0.5;
+                let dist = (cx - col_cx).abs();
+                (overlap_x >= min_w * 0.35 || dist <= median_w * 0.55).then_some((i, dist))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i);
+
+        if let Some(idx) = hit {
+            columns[idx].0 = columns[idx].0.union(rect);
+            columns[idx].1.push(rect);
+        } else {
+            columns.push((rect, vec![rect]));
+        }
+    }
+
+    columns.sort_by(|a, b| b.0.x1.cmp(&a.0.x1).then(a.0.y0.cmp(&b.0.y0)));
+    let mut out = Vec::with_capacity(boxes.len());
+    for (_, mut col_boxes) in columns {
+        col_boxes.sort_by_key(|b| (b.y0, -b.x1));
+        out.extend(col_boxes);
+    }
+    boxes.copy_from_slice(&out);
+}
+
+fn sort_horizontal_boxes_xy(
+    boxes: &[IntRect],
+    direction: WritingDirection,
+    depth: usize,
+    out: &mut Vec<IntRect>,
+) {
+    if boxes.len() <= 1 || depth >= 16 {
+        out.extend_from_slice(boxes);
+        return;
+    }
+
+    let mut heights: Vec<u32> = boxes.iter().map(|b| b.height().max(1)).collect();
+    heights.sort_unstable();
+    let median_h = heights[heights.len() / 2].max(4) as i32;
+    let min_gutter = (median_h * 3 / 5).max(6);
+
+    // 1. Check for a clean vertical column gutter partitioning `boxes` into 2+ disjoint columns.
+    let mut by_x = boxes.to_vec();
+    by_x.sort_by_key(|b| (b.x0, b.x1));
+    let mut v_groups: Vec<Vec<IntRect>> = Vec::new();
+    let mut cur_group = vec![by_x[0]];
+    let mut max_x1 = by_x[0].x1;
+    for &b in &by_x[1..] {
+        if b.x0 - max_x1 >= min_gutter {
+            v_groups.push(std::mem::take(&mut cur_group));
+        }
+        max_x1 = max_x1.max(b.x1);
+        cur_group.push(b);
+    }
+    if !cur_group.is_empty() {
+        v_groups.push(cur_group);
+    }
+    if v_groups.len() > 1 {
+        if direction == WritingDirection::RightToLeft {
+            v_groups.reverse();
+        }
+        for group in v_groups {
+            sort_horizontal_boxes_xy(&group, direction, depth + 1, out);
+        }
+        return;
+    }
+
+    // 2. Check for a spanning header/footer or wide section gap that separates horizontal bands
+    //    so multi-column regions underneath a full-width title can still split into columns.
+    let total_bounds = boxes
+        .iter()
+        .fold(IntRect::default(), |acc, &b| acc.union(b));
+    let span_threshold = (total_bounds.width() as i32 * 65 / 100).max(1);
+    let mut by_y = boxes.to_vec();
+    by_y.sort_by_key(|b| (b.y0, b.y1));
+
+    let mut prefix_max_y1 = vec![0_i32; by_y.len()];
+    let mut run_max = i32::MIN;
+    for (i, b) in by_y.iter().enumerate() {
+        run_max = run_max.max(b.y1);
+        prefix_max_y1[i] = run_max;
+    }
+
+    let mut split_at: Option<usize> = None;
+    let mut best_gap = i32::MIN;
+    for i in 0..by_y.len() - 1 {
+        let gap = by_y[i + 1].y0 - prefix_max_y1[i];
+        if gap < 0 {
+            continue;
+        }
+        let upper_has_span = by_y[..=i]
+            .iter()
+            .any(|b| b.width() as i32 >= span_threshold);
+        let lower_has_span = by_y[i + 1..]
+            .iter()
+            .any(|b| b.width() as i32 >= span_threshold);
+        let is_section_break = gap >= median_h * 2;
+        if ((upper_has_span != lower_has_span)
+            || (by_y[i].width() as i32 >= span_threshold)
+            || is_section_break)
+            && gap > best_gap
+        {
+            best_gap = gap;
+            split_at = Some(i + 1);
+        }
+    }
+
+    if let Some(mid) = split_at {
+        sort_horizontal_boxes_xy(&by_y[..mid], direction, depth + 1, out);
+        sort_horizontal_boxes_xy(&by_y[mid..], direction, depth + 1, out);
+        return;
+    }
+
+    // 3. Base single-column ordering: top-to-bottom, breaking same-row boxes by reading direction.
+    let mut local = boxes.to_vec();
+    local.sort_by(|a, b| {
+        let same_row = (a.y0 - b.y0).abs() <= median_h / 2;
+        if same_row {
+            if direction == WritingDirection::RightToLeft {
+                b.x1.cmp(&a.x1)
+            } else {
+                a.x0.cmp(&b.x0)
+            }
+        } else {
+            a.y0.cmp(&b.y0)
+        }
+    });
+    out.extend(local);
+}
+
 #[cfg(test)]
 mod tests {
     use rupdf_core::Limits;
@@ -1170,5 +1596,78 @@ mod tests {
         let blocks = rlsa_blocks(&bin, 8, 4, &cancel).expect("rlsa");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0], IntRect::new(4, 10, 28, 20));
+    }
+
+    #[test]
+    fn vertical_cjk_orders_columns_right_to_left_and_skips_horizontal_rotation() {
+        let limits = Limits::default();
+        let cancel = CancelToken::new();
+        let mut bin = BinaryImage::new(200, 180, &limits).expect("bin");
+        // Rightmost column (Column 1 in Japanese/Chinese tategaki) at x=150..168
+        draw_rect(&mut bin, 150, 20, 168, 38);
+        draw_rect(&mut bin, 150, 48, 168, 66);
+        draw_rect(&mut bin, 150, 76, 168, 94);
+        // Middle column (Column 2) at x=95..113
+        draw_rect(&mut bin, 95, 20, 113, 38);
+        draw_rect(&mut bin, 95, 48, 113, 66);
+        // Leftmost column (Column 3) at x=35..53
+        draw_rect(&mut bin, 35, 20, 53, 38);
+        draw_rect(&mut bin, 35, 48, 53, 66);
+
+        let layout =
+            segment_page_with_direction(&bin, WritingDirection::TopToBottomVertical, &cancel)
+                .expect("vertical layout");
+        assert_eq!(layout.orientation, Orientation::Deg0);
+        let cols: Vec<IntRect> = layout
+            .blocks
+            .iter()
+            .flat_map(|b| b.lines.iter().map(|l| l.bounds))
+            .collect();
+        assert_eq!(cols.len(), 3);
+        assert!(cols[0].x0 >= 148, "cols={cols:?}");
+        assert!(cols[1].x0 >= 93 && cols[1].x1 <= 115, "cols={cols:?}");
+        assert!(cols[2].x1 <= 55, "cols={cols:?}");
+    }
+
+    #[test]
+    fn rtl_direction_orders_words_right_to_left_along_line() {
+        let limits = Limits::default();
+        let cancel = CancelToken::new();
+        let mut bin = BinaryImage::new(240, 80, &limits).expect("bin");
+        // Left word at x=20..60, middle word at x=95..135, right word at x=170..210
+        draw_rect(&mut bin, 20, 24, 38, 44);
+        draw_rect(&mut bin, 41, 24, 59, 44);
+        draw_rect(&mut bin, 95, 24, 113, 44);
+        draw_rect(&mut bin, 116, 24, 134, 44);
+        draw_rect(&mut bin, 170, 24, 188, 44);
+        draw_rect(&mut bin, 191, 24, 209, 44);
+
+        let layout = segment_page_with_direction(&bin, WritingDirection::RightToLeft, &cancel)
+            .expect("rtl layout");
+        assert_eq!(layout.blocks.len(), 1);
+        assert_eq!(layout.blocks[0].lines.len(), 1);
+        let words = &layout.blocks[0].lines[0].words;
+        assert_eq!(words.len(), 3);
+        assert!(words[0].bounds.x0 >= 170);
+        assert!(words[1].bounds.x0 >= 95 && words[1].bounds.x1 <= 135);
+        assert!(words[2].bounds.x1 <= 60);
+    }
+
+    #[test]
+    fn detector_box_sorting_groups_two_columns_under_spanning_title() {
+        let title = IntRect::new(30, 20, 530, 48);
+        let col1_l1 = IntRect::new(30, 80, 240, 98);
+        let col2_l1 = IntRect::new(310, 81, 530, 99);
+        let col1_l2 = IntRect::new(30, 110, 240, 128);
+        let col2_l2 = IntRect::new(310, 112, 530, 130);
+        let col1_l3 = IntRect::new(30, 140, 240, 158);
+        let col2_l3 = IntRect::new(310, 141, 530, 159);
+
+        let mut boxes = vec![col2_l2, col1_l1, col2_l1, title, col1_l3, col1_l2, col2_l3];
+        sort_line_boxes_reading_order(&mut boxes, WritingDirection::LeftToRight);
+        assert_eq!(
+            boxes,
+            vec![title, col1_l1, col1_l2, col1_l3, col2_l1, col2_l2, col2_l3,]
+        );
     }
 }

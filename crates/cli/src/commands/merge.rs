@@ -4,14 +4,19 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use rupdf_pdf::syntax::write::{Garbage, StreamMode, WriteOptions, save};
+use rupdf_core::CancelToken;
+use rupdf_pdf::content::{Sanitizer, rewrite_pages};
+use rupdf_pdf::protect::{DeduplicateOptions, ResubsetOptions, deduplicate, resubset_fonts};
+use rupdf_pdf::resource::Loader;
+use rupdf_pdf::syntax::write::{Garbage, StreamMode, save};
 use rupdf_pdf::syntax::{Edit, File, Graft, OpenOptions};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::RunIo;
+use crate::output_fmt::{RunIo, build_loader_options};
 use crate::pages::parse_page_range;
+use crate::pdf_fmt::parse_pdf_write_options;
 
 const MERGE_SHORT: &str = "o:O:p:gzlS";
 const MERGE_LONG: &[LongFlag] = &[
@@ -42,6 +47,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     }
 
     let output_path = parsed.value('o').unwrap_or("out.pdf");
+    let parsed_write = parse_pdf_write_options(parsed.values('O'))?;
     let password = parsed.value('p').map(str::to_owned);
     let sources = group_input_specs(parsed.positionals());
 
@@ -66,7 +72,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             None => (0..src_count).collect(),
         };
         let mut graft = Graft::new(&src_file);
-        graft.pages(&mut edit, &selected, total_pages)?;
+        graft.merge_pages(&mut edit, &selected, total_pages)?;
         total_pages += selected.len();
         source_reports.push(json!({
             "input": path,
@@ -75,27 +81,59 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         }));
     }
 
-    let file = edit.commit();
-    let garbage = match parsed.count('g') {
+    let mut file = edit.commit();
+    let cancel = CancelToken::new();
+
+    if parsed_write.sanitize {
+        let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+        let all_pages: Vec<usize> = (0..file.page_count()).collect();
+        let mut clean_edit = Edit::new(&file);
+        let mut sanitizer = Sanitizer::new();
+        rewrite_pages(
+            &mut clean_edit,
+            &loader,
+            &all_pages,
+            &mut sanitizer,
+            &cancel,
+        )?;
+        file = clean_edit.commit();
+    }
+    if parsed_write.subset_fonts {
+        let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+        let (resub, _) = resubset_fonts(&file, &loader, &ResubsetOptions::default(), &cancel)?;
+        file = resub;
+    }
+    if parsed_write.deduplicate {
+        let (deduped, _) = deduplicate(&file, &DeduplicateOptions::default(), &cancel)?;
+        file = deduped;
+    }
+
+    let flag_garbage = match parsed.count('g') {
         0 => Garbage::None,
         1 => Garbage::Unused,
         2 => Garbage::Compact,
         3 => Garbage::MergeDuplicates,
         _ => Garbage::MergeStreams,
     };
-    let linearize = parsed.has('l');
-    let write_opts = WriteOptions {
-        streams: if parsed.has('z') {
-            StreamMode::Compress
-        } else {
-            StreamMode::Keep
-        },
-        garbage,
-        object_streams: parsed.has('S') && !linearize,
-        linearize,
-        deterministic: parsed.has_long("deterministic"),
-        ..WriteOptions::default()
-    };
+    let mut write_opts = parsed_write.write;
+    write_opts.garbage = write_opts.garbage.max(flag_garbage);
+    if parsed.has('z') {
+        write_opts.streams = StreamMode::Compress;
+    }
+    if parsed.has('l') {
+        write_opts.linearize = true;
+    }
+    if parsed.has('S') {
+        write_opts.object_streams = true;
+    }
+    if write_opts.linearize {
+        write_opts.object_streams = false;
+        write_opts.ascii = false;
+        write_opts.pretty = false;
+    }
+    if parsed.has_long("deterministic") {
+        write_opts.deterministic = true;
+    }
     save(&file, output_path, &write_opts)?;
 
     if json_mode {
@@ -153,10 +191,14 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
         io.stdout,
         "Usage: {} merge [options] -o <out.pdf> <in1.pdf> [pages] [<in2.pdf> [pages] ...]\n\
          \n\
-         Merge pages from multiple PDF files, deduplicating shared resources per source.\n\
+         Merge pages from multiple PDF files, preserving forms, outlines, layers, page labels,\n\
+         and named destinations.\n\
          \n\
          Options:\n\
            -o <out.pdf>     Output PDF path (default out.pdf)\n\
+           -O <options>     Comma-separated PDF write options (compress, compress-fonts,\n\
+                            compress-images, decompress, ascii, pretty, linearize, clean,\n\
+                            sanitize, garbage, compact, deduplicate, object-streams)\n\
            -p <password>    Password for encrypted input PDFs\n\
            -g               Garbage collect (-g..-gggg)\n\
            -z               Compress streams\n\

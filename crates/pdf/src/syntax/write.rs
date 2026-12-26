@@ -164,6 +164,10 @@ pub struct WriteOptions {
     /// Keys and initialization vectors then follow from the document and the passwords instead of
     /// being random, so do not combine this with encryption that has to hold.
     pub deterministic: bool,
+    /// Overrides stream compression specifically for embedded font programs (`/FontFile*`).
+    pub compress_fonts: Option<bool>,
+    /// Overrides stream compression specifically for lossless/raw image streams (`/Subtype /Image`).
+    pub compress_images: Option<bool>,
 }
 
 /// Writes `file` as `options` ask.
@@ -211,6 +215,11 @@ pub fn write(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError
     }
     // A new document has no original to append to.
     if options.mode == WriteMode::Incremental && !file.source().is_empty() {
+        if options.ascii && !file.source().is_ascii() {
+            return Err(SyntaxError::InvalidOption(
+                "an update of a binary file cannot be plain ASCII",
+            ));
+        }
         append(file, options)
     } else {
         rewrite(file, options)
@@ -314,6 +323,8 @@ pub(crate) struct BodyWriter<'a> {
     security: Option<&'a Security>,
     /// New references by old number. Objects that are not written are missing here.
     pub(crate) map: &'a HashMap<u32, ObjRef>,
+    /// Output object numbers referenced by `/FontFile`, `/FontFile2`, or `/FontFile3`.
+    font_stream_ids: HashSet<u32>,
     entropy: Entropy,
 }
 
@@ -326,7 +337,7 @@ impl BodyWriter<'_> {
             let object = self.convert(object, &mut self.lock(id, &mut entropy), 0)?;
             return Ok(plain_body(id, &object, &self.style()));
         };
-        let (dict, mut data) = self.stream(stream);
+        let (dict, mut data) = self.stream(id, stream)?;
         if let Some(security) = self.security {
             let filters = stream_filters(&dict, self.file);
             data = security.encrypt_stream(id, &dict, &filters, self.file, data, &mut entropy)?;
@@ -406,8 +417,8 @@ impl BodyWriter<'_> {
     }
 
     /// Returns a stream's dictionary and decrypted data, with the filters the options ask for.
-    fn stream(&self, stream: &Stream) -> (Dict, Vec<u8>) {
-        let mut data = self.file.stream_raw(stream);
+    fn stream(&self, id: ObjRef, stream: &Stream) -> Result<(Dict, Vec<u8>), SyntaxError> {
+        let mut data = self.file.try_stream_raw(stream)?;
         let mut filters = self.file.stream_filters(stream);
         let mut dict = stream.dict.clone();
         let stored = filters.clone();
@@ -425,7 +436,39 @@ impl BodyWriter<'_> {
         let is_packed = filters
             .get(start)
             .is_some_and(|filter| filter.name == "FlateDecode" || filter.name == "BrotliDecode");
-        let wants_change = match self.options.streams {
+        let is_font = self.font_stream_ids.contains(&id.number)
+            || dict
+                .get("Subtype")
+                .and_then(Object::as_name)
+                .is_some_and(|n| {
+                    matches!(n.as_bytes(), b"Type1C" | b"CIDFontType0C" | b"OpenType")
+                })
+            || dict.contains_key("Length1")
+            || dict.contains_key("Length2")
+            || dict.contains_key("Length3");
+        let is_image = dict
+            .get("Subtype")
+            .and_then(Object::as_name)
+            .is_some_and(|n| *n == "Image");
+        let (effective_mode, force_compress) = if dict.is_type("ObjStm") {
+            (StreamMode::Keep, false)
+        } else if is_font {
+            match self.options.compress_fonts {
+                Some(true) => (StreamMode::Compress, true),
+                Some(false) => (StreamMode::Decompress, false),
+                None => (self.options.streams, false),
+            }
+        } else if is_image {
+            match (self.options.compress_images, holds_image) {
+                (Some(true), false) => (StreamMode::Compress, true),
+                (Some(true), true) => (StreamMode::Keep, false),
+                (Some(false), _) => (StreamMode::Decompress, false),
+                (None, _) => (self.options.streams, false),
+            }
+        } else {
+            (self.options.streams, false)
+        };
+        let wants_change = match effective_mode {
             StreamMode::Keep => false,
             // Search tools read XMP metadata without knowing PDF, so it stays plain.
             StreamMode::Compress => {
@@ -438,14 +481,17 @@ impl BodyWriter<'_> {
             .then(|| self.decode(&dict, &filters[prefix.clone()], &data))
             .flatten();
         if let Some(decoded) = decoded {
-            let (new_filters, new_data) =
-                if self.options.streams == StreamMode::Compress && !holds_image {
-                    let (filter, packed) = self.compress(&decoded);
-                    (vec![filter], packed)
-                } else {
-                    (Vec::new(), decoded)
-                };
-            if self.options.streams == StreamMode::Decompress || new_data.len() < data.len() {
+            let (new_filters, new_data) = if effective_mode == StreamMode::Compress && !holds_image
+            {
+                let (filter, packed) = self.compress(&decoded);
+                (vec![filter], packed)
+            } else {
+                (Vec::new(), decoded)
+            };
+            if effective_mode == StreamMode::Decompress
+                || force_compress
+                || new_data.len() < data.len()
+            {
                 filters.splice(prefix, new_filters);
                 data = new_data;
             }
@@ -457,7 +503,7 @@ impl BodyWriter<'_> {
         if filters != stored {
             dict = with_filters(dict, &filters);
         }
-        (dict, data)
+        Ok((dict, data))
     }
 
     /// Undoes `filters`, or returns `None` if the data is damaged and should stay as it is.
@@ -610,11 +656,13 @@ fn rewrite(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError> 
         }
     }
 
+    let font_stream_ids = collect_font_stream_ids(objects.values(), &map);
     let writer = BodyWriter {
         file,
         options,
         security: security.as_deref(),
         map: &map,
+        font_stream_ids,
         entropy,
     };
     let mut trailer = writer.convert_dict(&trailer, &mut None, 0)?;
@@ -730,6 +778,15 @@ fn append(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError> {
         .into_iter()
         .map(|id| (id.number, id))
         .collect();
+    let all_objs: Vec<Object> = if options.compress_fonts.is_some() {
+        file.object_ids()
+            .into_iter()
+            .map(|oid| file.object(oid))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let font_stream_ids = collect_font_stream_ids(&all_objs, &map);
     let mut entropy = entropy_for(file, options);
     let id = file_id(file, options, &mut entropy)?;
     let writer = BodyWriter {
@@ -737,6 +794,7 @@ fn append(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError> {
         options,
         security: file.security().map(Arc::as_ref),
         map: &map,
+        font_stream_ids,
         entropy,
     };
     let mut trailer = writer.convert_dict(file.trailer(), &mut None, 0)?;
@@ -941,6 +999,42 @@ fn load_objects(file: &File) -> Result<BTreeMap<u32, Object>, SyntaxError> {
     }
 }
 
+/// Collects mapped output object numbers referenced by `/FontFile`, `/FontFile2`, or `/FontFile3`.
+fn collect_font_stream_ids<'a>(
+    objects: impl IntoIterator<Item = &'a Object>,
+    map: &HashMap<u32, ObjRef>,
+) -> HashSet<u32> {
+    let mut ids = HashSet::new();
+    let mut stack: Vec<&Object> = objects.into_iter().collect();
+    while let Some(object) = stack.pop() {
+        match object {
+            Object::Array(items) => stack.extend(items.iter()),
+            Object::Dict(dict) => {
+                for key in ["FontFile", "FontFile2", "FontFile3"] {
+                    if let Some(r) = dict.get(key).and_then(Object::as_reference)
+                        && let Some(mapped) = map.get(&r.number)
+                    {
+                        ids.insert(mapped.number);
+                    }
+                }
+                stack.extend(dict.iter().map(|(_, v)| v));
+            }
+            Object::Stream(stream) => {
+                for key in ["FontFile", "FontFile2", "FontFile3"] {
+                    if let Some(r) = stream.dict.get(key).and_then(Object::as_reference)
+                        && let Some(mapped) = map.get(&r.number)
+                    {
+                        ids.insert(mapped.number);
+                    }
+                }
+                stack.extend(stream.dict.iter().map(|(_, v)| v));
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
 /// Calls `visit` with every reference inside `object`, not looking under the keys in `skip`.
 pub(crate) fn for_each_reference(object: &Object, skip: &[&str], visit: &mut dyn FnMut(u32)) {
     let mut stack = vec![object];
@@ -990,7 +1084,7 @@ fn merge_duplicates(
         .map(|(number, object)| {
             check_cancel(file.cancel_token())?;
             let data = match object {
-                Object::Stream(stream) => sha256(&file.stream_raw(stream)),
+                Object::Stream(stream) => sha256(&file.try_stream_raw(stream)?),
                 _ => [0; 32],
             };
             Ok((*number, data))
@@ -1521,5 +1615,163 @@ mod tests {
         };
         let error = write(&saved, &update).err();
         assert!(matches!(error, Some(SyntaxError::InvalidOption(_))));
+    }
+
+    #[test]
+    fn compress_fonts_and_images_overrides_and_pure_ascii() {
+        let mut edit = Edit::new(&File::empty());
+        let font_payload = b"0123456789ABCDEF".repeat(16);
+        let font_stream = edit.add(Stream::new(Dict::new(), font_payload.clone()));
+        let mut font_desc = Dict::new();
+        font_desc.set("Type", Object::name("FontDescriptor"));
+        font_desc.set("FontFile2", font_stream);
+        let font_desc_id = edit.add(font_desc);
+
+        let mut raw_img_dict = Dict::new();
+        raw_img_dict.set("Type", Object::name("XObject"));
+        raw_img_dict.set("Subtype", Object::name("Image"));
+        raw_img_dict.set("Width", 4);
+        raw_img_dict.set("Height", 4);
+        raw_img_dict.set("ColorSpace", Object::name("DeviceGray"));
+        raw_img_dict.set("BitsPerComponent", 8);
+        let raw_img_bytes = vec![0xAB_u8; 64];
+        let raw_img_id = edit.add(Stream::new(raw_img_dict, raw_img_bytes.clone()));
+
+        let mut jpeg_dict = Dict::new();
+        jpeg_dict.set("Type", Object::name("XObject"));
+        jpeg_dict.set("Subtype", Object::name("Image"));
+        jpeg_dict.set("Width", 1);
+        jpeg_dict.set("Height", 1);
+        jpeg_dict.set("ColorSpace", Object::name("DeviceGray"));
+        jpeg_dict.set("BitsPerComponent", 8);
+        jpeg_dict.set("Filter", Object::name("DCTDecode"));
+        let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        let jpeg_id = edit.add(Stream::new(jpeg_dict, jpeg_bytes.clone()));
+
+        let mut page = Dict::new();
+        page.set("FontDesc", font_desc_id);
+        page.set("RawImg", raw_img_id);
+        page.set("JpegImg", jpeg_id);
+        edit.insert_page(0, page).expect("page");
+        let file = edit.commit();
+
+        // Compress only fonts, keeping raw image uncompressed.
+        let font_only = open(
+            &write(
+                &file,
+                &WriteOptions {
+                    streams: StreamMode::Keep,
+                    compress_fonts: Some(true),
+                    compress_images: Some(false),
+                    ..WriteOptions::default()
+                },
+            )
+            .expect("writes font_only"),
+        );
+        let fs_after = font_only
+            .object(font_stream)
+            .as_stream()
+            .cloned()
+            .expect("font stream");
+        assert_eq!(
+            fs_after.dict.get("Filter").and_then(Object::as_name),
+            Some(&super::super::object::Name::new("FlateDecode"))
+        );
+        assert_eq!(font_only.stream_bytes(&fs_after).data, font_payload);
+        let ri_after = font_only
+            .object(raw_img_id)
+            .as_stream()
+            .cloned()
+            .expect("raw image");
+        assert!(!ri_after.dict.contains_key("Filter"));
+
+        // Compress raw images while leaving specialized DCTDecode untouched, and output pure ASCII.
+        let ascii_bytes = write(
+            &file,
+            &WriteOptions {
+                streams: StreamMode::Keep,
+                compress_fonts: Some(false),
+                compress_images: Some(true),
+                ascii: true,
+                ..WriteOptions::default()
+            },
+        )
+        .expect("writes ascii");
+        assert!(
+            ascii_bytes.iter().all(|&b| b < 0x80),
+            "expected pure 7-bit ASCII output"
+        );
+        let ascii_open = open(&ascii_bytes);
+        let ri_ascii = ascii_open
+            .object(raw_img_id)
+            .as_stream()
+            .cloned()
+            .expect("raw image");
+        let ri_filters = ascii_open.stream_filters(&ri_ascii);
+        assert!(ri_filters.iter().any(|f| f.name == "FlateDecode"));
+        assert!(ri_filters.iter().any(|f| f.name == "ASCII85Decode"));
+        assert_eq!(ascii_open.stream_bytes(&ri_ascii).data, raw_img_bytes);
+
+        let jpg_ascii = ascii_open
+            .object(jpeg_id)
+            .as_stream()
+            .cloned()
+            .expect("jpeg");
+        let jpg_filters = ascii_open.stream_filters(&jpg_ascii);
+        assert!(jpg_filters.iter().any(|f| f.name == "DCTDecode"));
+        assert!(!jpg_filters.iter().any(|f| f.name == "FlateDecode"));
+    }
+
+    #[test]
+    fn failed_stream_decryption_returns_encryption_error_instead_of_empty_stream() {
+        use super::super::crypt::EncryptionMethod;
+
+        let (plain, content_id) = document();
+        let enc_bytes = write(
+            &plain,
+            &WriteOptions {
+                deterministic: true,
+                encryption: EncryptionChange::Set(EncryptionSettings {
+                    method: EncryptionMethod::Aes256Gcm,
+                    user_password: "secret".into(),
+                    owner_password: "owner".into(),
+                    ..EncryptionSettings::default()
+                }),
+                ..WriteOptions::default()
+            },
+        )
+        .expect("encrypts");
+
+        // Corrupt a ciphertext byte inside the encrypted stream so AES-GCM tag authentication fails.
+        let mut corrupted = enc_bytes.clone();
+        let marker = b"stream\n";
+        let pos = corrupted
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("stream start")
+            + marker.len();
+        corrupted[pos + 4] ^= 0xFF;
+
+        let opened = File::open(
+            Arc::from(corrupted),
+            &OpenOptions {
+                password: Some("secret".into()),
+                ..OpenOptions::default()
+            },
+        )
+        .expect("opens container");
+        assert!(opened.object(content_id).as_stream().is_some());
+        let err = write(
+            &opened,
+            &WriteOptions {
+                encryption: EncryptionChange::Remove,
+                ..WriteOptions::default()
+            },
+        )
+        .expect_err("must refuse corrupted encrypted stream");
+        assert!(
+            matches!(err, SyntaxError::Encryption(_)),
+            "expected Encryption error, got {err:?}"
+        );
     }
 }

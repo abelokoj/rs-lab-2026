@@ -208,16 +208,17 @@ struct ImageRewriter<'a> {
 }
 
 impl ImageRewriter<'_> {
-    fn pick_settings(&self, file: &File, stream: &Stream, image: &Image) -> &ImageSubSettings {
+    fn pick_settings(
+        &self,
+        file: &File,
+        stream: &Stream,
+        resources: Option<&Dict>,
+        image: &Image,
+    ) -> &ImageSubSettings {
         let is_mono = image.bits_per_component() == 1
             && (matches!(image.kind(), ImageKind::Stencil)
-                || image
-                    .color_space()
-                    .is_some_and(|cs| cs.kind() == ColorSpaceKind::Gray));
-        let is_gray = !is_mono
-            && image
-                .color_space()
-                .is_some_and(|cs| cs.kind() == ColorSpaceKind::Gray);
+                || is_single_channel_gray_space(file, stream, resources, image));
+        let is_gray = !is_mono && is_single_channel_gray_space(file, stream, resources, image);
         let class = if is_mono {
             &self.options.monochrome
         } else if is_gray {
@@ -240,10 +241,11 @@ impl ImageRewriter<'_> {
     ) -> Result<Option<Stream>, ContentError> {
         self.report.images_inspected += 1;
         let file = context.loader().file();
-        let Ok(image) = context.loader().image(stream, &context.resources()) else {
+        let res = context.resources();
+        let Ok(image) = context.loader().image(stream, &res) else {
             return Ok(None);
         };
-        let settings = self.pick_settings(file, stream, &image).clone();
+        let settings = self.pick_settings(file, stream, Some(&res), &image).clone();
 
         let (dpi_x, dpi_y) = listed
             .and_then(Object::as_reference)
@@ -416,6 +418,20 @@ impl ImageRewriter<'_> {
             }
         }
 
+        let orig_is_jpeg = file
+            .stream_filters(stream)
+            .iter()
+            .any(|f| f.name == "DCTDecode");
+        let effective_compression = if settings.compression == ImageCompression::Keep
+            && orig_is_jpeg
+            && !is_stencil
+            && !is_mono_output
+        {
+            ImageCompression::Jpeg(85)
+        } else {
+            settings.compression
+        };
+
         let mut new_stream = encode_pdf_image(EncodeImageInput {
             width,
             height,
@@ -424,7 +440,7 @@ impl ImageRewriter<'_> {
             is_stencil,
             is_mono: is_mono_output,
             invert_mono_bits: invert_encoded_samples,
-            compression: settings.compression,
+            compression: effective_compression,
             smask: smask_obj,
             mask: mask_obj,
             decode: preserved_decode,
@@ -439,8 +455,7 @@ impl ImageRewriter<'_> {
 
         let orig_bytes = stream.data.len();
         let new_bytes = new_stream.data.len();
-        let must_keep = needs_downsample.is_some() || needs_recolor;
-        if !must_keep && settings.keep_larger == KeepLarger::Never && new_bytes >= orig_bytes {
+        if settings.keep_larger == KeepLarger::Never && new_bytes >= orig_bytes {
             return Ok(None);
         }
 
@@ -551,6 +566,41 @@ fn is_lossy_stream(file: &File, stream: &Stream) -> bool {
         .any(|f| f.name == "DCTDecode" || f.name == "JPXDecode")
 }
 
+fn is_single_channel_gray_space(
+    file: &File,
+    stream: &Stream,
+    resources: Option<&Dict>,
+    image: &Image,
+) -> bool {
+    if image.color_space().is_some_and(|cs| {
+        matches!(cs.kind(), ColorSpaceKind::Gray | ColorSpaceKind::CalGray)
+            || (cs.kind() == ColorSpaceKind::Icc && cs.components() == 1)
+    }) {
+        return true;
+    }
+    let Some(raw_cs) = stream.dict.get("ColorSpace") else {
+        return false;
+    };
+    let resolved_cs = match file.resolve(raw_cs) {
+        Object::Name(cs_name) => resources
+            .and_then(|res| file.get(res, "ColorSpace").as_dict().cloned())
+            .and_then(|cs_dict| cs_dict.get_bytes(cs_name.as_bytes()).cloned())
+            .map_or(Object::Name(cs_name), |v| file.resolve(&v)),
+        other => other,
+    };
+    if let Some(arr) = resolved_cs.as_array()
+        && arr
+            .first()
+            .and_then(|o| file.resolve(o).as_name().cloned())
+            .is_some_and(|n| n == "ICCBased")
+        && let Some(profile_obj) = arr.get(1)
+        && let Some(profile_dict) = file.resolve(profile_obj).as_dict()
+    {
+        return file.get(profile_dict, "N").as_int() == Some(1);
+    }
+    false
+}
+
 type ExtractedPlanes = (Vec<u8>, Option<Vec<u8>>, ColorSpace);
 
 fn extract_8bit_planes(
@@ -603,7 +653,16 @@ fn extract_8bit_planes(
             ) {
                 return Ok((color, alpha, orig_space));
             }
-            ColorSpace::device_rgb()
+            if orig_space.components() == 1
+                && matches!(
+                    orig_space.kind(),
+                    ColorSpaceKind::Icc | ColorSpaceKind::CalGray
+                )
+            {
+                ColorSpace::device_gray()
+            } else {
+                ColorSpace::device_rgb()
+            }
         }
     };
 
@@ -1095,5 +1154,211 @@ mod tests {
             panic!("8-bit");
         };
         assert_eq!(samples, &[255, 55]);
+    }
+
+    #[test]
+    fn downsampled_jpeg_with_keep_stays_dctdecode_and_keep_larger_never_holds_on_all_paths() {
+        use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
+
+        let raw = ImageData {
+            width: 32,
+            height: 32,
+            bits_per_component: 8,
+            model: SampleModel::Rgb,
+            alpha: AlphaMode::None,
+            stride: 32 * 3,
+            data: (0..(32 * 32 * 3)).map(|i| ((i * 37) % 251) as u8).collect(),
+            icc: None,
+            dpi: None,
+            orientation: 1,
+        };
+        let jpg_bytes = jpeg(&raw, 95).expect("encodes jpeg");
+
+        let mut img_dict = Dict::new();
+        img_dict.set("Type", Object::name("XObject"));
+        img_dict.set("Subtype", Object::name("Image"));
+        img_dict.set("Width", 32);
+        img_dict.set("Height", 32);
+        img_dict.set("BitsPerComponent", 8);
+        img_dict.set("ColorSpace", Object::name("DeviceRGB"));
+        img_dict.set("Filter", Object::name("DCTDecode"));
+
+        let mut edit = Edit::new(&page_file("", "", ""));
+        let img_ref = edit.add(Stream::new(img_dict, jpg_bytes));
+        let mut xobjs = Dict::new();
+        xobjs.set("Im1", img_ref);
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        // 32 px in 3.2 pt => 720 DPI!
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"q 3.2 0 0 3.2 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = edit.file().page(0).expect("page").id().expect("id");
+        edit.update_dict(page_id, |d| {
+            d.set("Resources", res);
+            d.set("Contents", content_ref);
+        })
+        .expect("updates");
+        let file = edit.commit();
+
+        let loader = Loader::new(
+            file.clone(),
+            LoaderOptions {
+                fonts: Arc::new(FontLibrary::new()),
+                cmaps: Arc::new(NoCMaps),
+            },
+        );
+
+        // 1. Downsample with ImageCompression::Keep -> must stay DCTDecode (JPEG), not Flate!
+        let opts_keep = ImageRewriteOptions {
+            color: ImageClassSettings::uniform(ImageSubSettings {
+                threshold_dpi: Some(300.0),
+                target_dpi: Some(150.0),
+                compression: ImageCompression::Keep,
+                convert_to: None,
+                keep_larger: KeepLarger::Always,
+            }),
+            ..ImageRewriteOptions::default()
+        };
+        let (out_keep, rep_keep) =
+            rewrite_images(&file, &loader, &opts_keep, &CancelToken::default()).expect("rewrites");
+        assert_eq!(rep_keep.images_rewritten, 1);
+        let out_res = read::page_resources(&out_keep, &out_keep.page(0).expect("p"));
+        let out_xobjs = read::dict(&out_keep, &out_res, "XObject");
+        let Object::Stream(rewritten) = out_keep.resolve(out_xobjs.iter().next().expect("xobj").1)
+        else {
+            panic!("stream");
+        };
+        assert_eq!(
+            read::name(&out_keep, &rewritten.dict, "Filter").as_deref(),
+            Some("DCTDecode"),
+            "ImageCompression::Keep on DCTDecode must re-encode as JPEG"
+        );
+
+        // 2. KeepLarger::Never must skip rewriting even when recolor/downsample would enlarge a tiny stream!
+        let mut tiny_edit = Edit::new(&page_file("", "", ""));
+        let mut tiny_dict = Dict::new();
+        tiny_dict.set("Type", Object::name("XObject"));
+        tiny_dict.set("Subtype", Object::name("Image"));
+        tiny_dict.set("Width", 2);
+        tiny_dict.set("Height", 2);
+        tiny_dict.set("BitsPerComponent", 8);
+        tiny_dict.set("ColorSpace", Object::name("DeviceGray"));
+        // Only 4 raw bytes; Flate or JPEG header is > 4 bytes!
+        let tiny_ref = tiny_edit.add(Stream::new(tiny_dict, vec![10, 20, 30, 40]));
+        let mut tx = Dict::new();
+        tx.set("Im1", tiny_ref);
+        let mut tres = Dict::new();
+        tres.set("XObject", tx);
+        let tcontent = tiny_edit.add(Stream::new(
+            Dict::new(),
+            b"q 0.1 0 0 0.1 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let tpid = tiny_edit.file().page(0).expect("p").id().expect("id");
+        tiny_edit
+            .update_dict(tpid, |d| {
+                d.set("Resources", tres);
+                d.set("Contents", tcontent);
+            })
+            .expect("updates");
+        let tiny_file = tiny_edit.commit();
+        let tiny_loader = loader.with_file(tiny_file.clone());
+        let opts_never = ImageRewriteOptions {
+            gray: ImageClassSettings::uniform(ImageSubSettings {
+                threshold_dpi: Some(100.0),
+                target_dpi: Some(72.0),
+                compression: ImageCompression::Flate(6),
+                convert_to: Some(TargetColors::Rgb),
+                keep_larger: KeepLarger::Never,
+            }),
+            ..ImageRewriteOptions::default()
+        };
+        let (_out_never, rep_never) = rewrite_images(
+            &tiny_file,
+            &tiny_loader,
+            &opts_never,
+            &CancelToken::default(),
+        )
+        .expect("rewrites");
+        assert_eq!(
+            rep_never.images_rewritten, 0,
+            "KeepLarger::Never must keep original when rewritten stream is >= original"
+        );
+    }
+
+    #[test]
+    fn icc_based_n1_image_is_classified_as_grayscale() {
+        use rupdf_color::IccVersion;
+
+        let gray_icc = ColorSpace::device_gray()
+            .to_icc(IccVersion::V2)
+            .expect("gray icc");
+        let mut edit = Edit::new(&page_file("", "", ""));
+        let mut icc_dict = Dict::new();
+        icc_dict.set("N", 1);
+        icc_dict.set("Alternate", Object::name("DeviceGray"));
+        let icc_ref = edit.add(Stream::new(icc_dict, gray_icc));
+
+        let mut img_dict = Dict::new();
+        img_dict.set("Type", Object::name("XObject"));
+        img_dict.set("Subtype", Object::name("Image"));
+        img_dict.set("Width", 4);
+        img_dict.set("Height", 4);
+        img_dict.set("BitsPerComponent", 8);
+        img_dict.set(
+            "ColorSpace",
+            vec![Object::name("ICCBased"), Object::Reference(icc_ref)],
+        );
+        let img_ref = edit.add(Stream::new(img_dict, vec![128_u8; 16]));
+
+        let mut xobjs = Dict::new();
+        xobjs.set("Im1", img_ref);
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"q 0.5 0 0 0.5 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = edit.file().page(0).expect("p").id().expect("id");
+        edit.update_dict(page_id, |d| {
+            d.set("Resources", res);
+            d.set("Contents", content_ref);
+        })
+        .expect("updates");
+        let file = edit.commit();
+
+        let loader = Loader::new(
+            file.clone(),
+            LoaderOptions {
+                fonts: Arc::new(FontLibrary::new()),
+                cmaps: Arc::new(NoCMaps),
+            },
+        );
+        // Only enable gray settings (leave color settings as no-op!) to verify /ICCBased /N 1
+        // selects `gray` and stays 1-component DeviceGray rather than 3-component RGB.
+        let opts = ImageRewriteOptions {
+            gray: ImageClassSettings::uniform(ImageSubSettings {
+                threshold_dpi: Some(300.0),
+                target_dpi: Some(150.0),
+                compression: ImageCompression::Flate(6),
+                convert_to: None,
+                keep_larger: KeepLarger::Always,
+            }),
+            ..ImageRewriteOptions::default()
+        };
+        let (out, rep) =
+            rewrite_images(&file, &loader, &opts, &CancelToken::default()).expect("rewrites");
+        assert_eq!(rep.images_rewritten, 1);
+        let out_res = read::page_resources(&out, &out.page(0).expect("p"));
+        let out_xobjs = read::dict(&out, &out_res, "XObject");
+        let Object::Stream(rewritten) = out.resolve(out_xobjs.iter().next().expect("xobj").1)
+        else {
+            panic!("stream");
+        };
+        assert_eq!(
+            read::name(&out, &rewritten.dict, "ColorSpace").as_deref(),
+            Some("DeviceGray")
+        );
     }
 }

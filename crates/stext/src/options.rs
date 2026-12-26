@@ -66,6 +66,9 @@ pub struct StextOptions {
     pub use_code_for_unknown: bool,
     /// Uses the glyph number of characters whose Unicode value is unknown.
     pub use_glyph_for_unknown: bool,
+    /// Recovers unknown Unicode characters by matching glyph outline shapes against bundled
+    /// reference fonts.
+    pub recover_text: bool,
     /// Measures character boxes from glyph outlines.
     pub accurate_bboxes: bool,
     /// Measures the height of a font from its letters instead of trusting its stated metrics.
@@ -158,6 +161,7 @@ impl StextOptions {
             ignore_actual_text: flag("ignore-actualtext")?,
             use_code_for_unknown: flag("use-cid-for-unknown-unicode")?,
             use_glyph_for_unknown: flag("use-gid-for-unknown-unicode")?,
+            recover_text: flag("recover-text")?,
             accurate_bboxes: flag("accurate-bboxes")?,
             accurate_ascenders: flag("accurate-ascenders")?,
             accurate_side_bearings: flag("accurate-side-bearings")?,
@@ -299,11 +303,11 @@ mod tests {
     #[test]
     fn extraction_options_use_the_known_names() {
         let (options, warnings) = StextOptions::parse(
-            "preserve-ligatures,use-cid-for-unknown-unicode,clip-rect=10:20:5:40,\
+            "preserve-ligatures,use-cid-for-unknown-unicode,recover-text,clip-rect=10:20:5:40,\
              vertically-collapse-bordered-cells=yes,lazy-vectors,reading-order=stream,segmnt",
         )
         .expect("valid options");
-        assert!(options.preserve_ligatures && options.use_code_for_unknown);
+        assert!(options.preserve_ligatures && options.use_code_for_unknown && options.recover_text);
         assert_eq!(options.clip_rect, Some(Rect::new(5.0, 20.0, 10.0, 40.0)));
         assert!(options.tables.vertically_collapse_bordered_cells);
         assert_eq!(options.reading_order, ReadingOrder::Stream);

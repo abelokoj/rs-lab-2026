@@ -1,29 +1,32 @@
 //! `rupdf sign` -- list, verify, clear, and apply PDF digital signatures (SHA-256 default,
-//! CMS and `PAdES` B-B/B-T/B-LT/B-LTA, visible appearance).
+//! CMS and `PAdES` B-B/B-T/B-LT/B-LTA, visible appearance, live pure-Rust HTTPS RFC 3161 TSA and
+//! OCSP/CRL/AIA LTV validation).
 
-use std::fs::{self, OpenOptions as FsOpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::Read as _;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rupdf_core::Rect;
 use rupdf_pdf::protect::{
     ByteRangeCoverage, Certificate, CertificateChain, Certification, ExternalError, KeySigner,
-    SignOptions, SignatureCheck, SignatureLevel, SignatureReport, TimestampSource, VerifyOptions,
-    VisibleAppearance, clear_signature, sign_document, verify,
+    SignOptions, SignatureCheck, SignatureLevel, SignatureReport, TimestampSource,
+    ValidationRequest, ValidationSource, VerifyOptions, VisibleAppearance, add_document_timestamp,
+    clear_signature, sign_document, verify,
 };
-use rupdf_pdf::syntax::write::{WriteMode, WriteOptions, save};
-use rupdf_pdf::syntax::{File, OpenOptions};
+use rupdf_pdf::syntax::write::{WriteMode, WriteOptions, replace_file, save, write as write_pdf};
+use rupdf_pdf::syntax::{Dict, Edit, File, Object, OpenOptions, Stream};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::RunIo;
 
-static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Maximum response body accepted from an HTTP(S) TSA, OCSP responder, CRL, or AIA endpoint.
+const MAX_HTTP_RESPONSE_BYTES: u64 = 4 << 20;
 
-const SIGN_SHORT: &str = "vlcs:p:P:o:";
+const SIGN_SHORT: &str = "vlcs:p:P:w:o:";
 const SIGN_LONG: &[LongFlag] = &[
     LongFlag::value("level"),
     LongFlag::value("field"),
@@ -35,9 +38,380 @@ const SIGN_LONG: &[LongFlag] = &[
     LongFlag::value("tsa-file"),
     LongFlag::value("ca"),
     LongFlag::value("certify"),
+    LongFlag::value("doc-password"),
+    LongFlag::value("cert-password"),
+    LongFlag::switch("revocation"),
+    LongFlag::value("crl"),
+    LongFlag::value("crl-file"),
+    LongFlag::value("ocsp-response"),
+    LongFlag::value("ocsp"),
+    LongFlag::value("extra-cert"),
+    LongFlag::switch("rewrite"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
 ];
+
+/// Builds a zero-C pure-Rust HTTP(S) [`ureq::Agent`] backed by `rustls` + `rustls_pure::provider()`
+/// and `webpki-roots`.
+pub(crate) fn build_pure_rust_http_agent() -> ureq::Agent {
+    let cfg = ureq::config::Config::builder()
+        .http_status_as_error(false)
+        .max_redirects(5)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(20)))
+        .timeout_per_call(Some(Duration::from_secs(30)))
+        .user_agent(concat!("rupdf/", env!("CARGO_PKG_VERSION")))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(Arc::new(rustls_pure::provider()))
+                .build(),
+        )
+        .build();
+    ureq::Agent::new_with_config(cfg)
+}
+
+/// Live pure-Rust HTTP(S) RFC 3161 Time-Stamp Authority client implementing [`TimestampSource`].
+pub(crate) struct HttpTimestampSource {
+    url: String,
+    agent: ureq::Agent,
+}
+
+impl HttpTimestampSource {
+    pub(crate) fn new(url: impl Into<String>) -> CliResult<Self> {
+        let url = url.into();
+        validate_http_url(&url, "TSA")?;
+        Ok(Self {
+            url,
+            agent: build_pure_rust_http_agent(),
+        })
+    }
+}
+
+impl TimestampSource for HttpTimestampSource {
+    fn timestamp(&self, request: &[u8]) -> Result<Vec<u8>, ExternalError> {
+        let mut resp = self
+            .agent
+            .post(&self.url)
+            .header("Content-Type", "application/timestamp-query")
+            .header("Accept", "application/timestamp-reply")
+            .send(request)
+            .map_err(|err| -> ExternalError {
+                format!("RFC 3161 TSA POST to {:?} failed: {err}", self.url).into()
+            })?;
+
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(
+                format!("RFC 3161 TSA {:?} returned HTTP status {status}", self.url).into(),
+            );
+        }
+
+        let mut body = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(MAX_HTTP_RESPONSE_BYTES + 1)
+            .read_to_end(&mut body)
+            .map_err(|err| -> ExternalError {
+                format!(
+                    "failed reading RFC 3161 TSA reply from {:?}: {err}",
+                    self.url
+                )
+                .into()
+            })?;
+        if body.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+            return Err("RFC 3161 TSA response exceeded 4 MiB limit".into());
+        }
+
+        normalize_rfc3161_timestamp_response(&body)
+    }
+}
+
+/// Pure-Rust HTTP(S) + offline-file OCSP, CRL, and AIA issuer certificate resolver implementing
+/// [`ValidationSource`].
+pub(crate) struct HttpValidationSource {
+    agent: ureq::Agent,
+    allow_network: bool,
+    offline_ocsps: Vec<Vec<u8>>,
+    offline_crls: Vec<Vec<u8>>,
+    offline_certs: Vec<Vec<u8>>,
+}
+
+impl HttpValidationSource {
+    pub(crate) fn new(
+        allow_network: bool,
+        offline_ocsps: Vec<Vec<u8>>,
+        offline_crls: Vec<Vec<u8>>,
+        offline_certs: Vec<Vec<u8>>,
+    ) -> Self {
+        Self {
+            agent: build_pure_rust_http_agent(),
+            allow_network,
+            offline_ocsps,
+            offline_crls,
+            offline_certs,
+        }
+    }
+
+    fn http_get(&self, url: &str, role: &str) -> Result<Vec<u8>, ExternalError> {
+        if !self.allow_network {
+            return Err(format!("network {role} fetch disabled for {url:?}").into());
+        }
+        check_http_scheme(url, role)?;
+        let mut resp = self.agent.get(url).call().map_err(|err| -> ExternalError {
+            format!("{role} GET {url:?} failed: {err}").into()
+        })?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(format!("{role} {url:?} returned HTTP status {status}").into());
+        }
+        let mut body = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(MAX_HTTP_RESPONSE_BYTES + 1)
+            .read_to_end(&mut body)
+            .map_err(|err| -> ExternalError {
+                format!("failed reading {role} body from {url:?}: {err}").into()
+            })?;
+        if body.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!("{role} response from {url:?} exceeded 4 MiB limit").into());
+        }
+        Ok(body)
+    }
+
+    fn http_post_ocsp(&self, url: &str, req_der: &[u8]) -> Result<Vec<u8>, ExternalError> {
+        if !self.allow_network {
+            return Err(format!("network OCSP fetch disabled for {url:?}").into());
+        }
+        check_http_scheme(url, "OCSP")?;
+        let mut resp = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/ocsp-request")
+            .header("Accept", "application/ocsp-response")
+            .send(req_der)
+            .map_err(|err| -> ExternalError {
+                format!("OCSP POST {url:?} failed: {err}").into()
+            })?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(format!("OCSP responder {url:?} returned HTTP status {status}").into());
+        }
+        let mut body = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(MAX_HTTP_RESPONSE_BYTES + 1)
+            .read_to_end(&mut body)
+            .map_err(|err| -> ExternalError {
+                format!("failed reading OCSP response from {url:?}: {err}").into()
+            })?;
+        if body.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!("OCSP response from {url:?} exceeded 4 MiB limit").into());
+        }
+        if body.first() != Some(&0x30) {
+            return Err(format!("OCSP response from {url:?} is not valid DER SEQUENCE").into());
+        }
+        Ok(body)
+    }
+}
+
+impl ValidationSource for HttpValidationSource {
+    fn fetch(&self, request: &ValidationRequest) -> Result<Vec<u8>, ExternalError> {
+        match request {
+            ValidationRequest::Ocsp { url, request } => {
+                if let Some(first) = self.offline_ocsps.first() {
+                    return Ok(first.clone());
+                }
+                self.http_post_ocsp(url, request)
+            }
+            ValidationRequest::RevocationList { url } => {
+                if let Some(first) = self.offline_crls.first() {
+                    return Ok(first.clone());
+                }
+                let raw = self.http_get(url, "CRL")?;
+                decode_der_or_pem_blob(&raw, "CRL")
+            }
+            ValidationRequest::IssuerCertificate { url } => {
+                if let Some(first) = self.offline_certs.first() {
+                    return Ok(first.clone());
+                }
+                let raw = self.http_get(url, "AIA issuer certificate")?;
+                decode_der_or_pem_blob(&raw, "certificate")
+            }
+            _ => Err("unsupported validation request variant".into()),
+        }
+    }
+}
+
+fn validate_http_url(url: &str, role: &str) -> CliResult<()> {
+    check_http_scheme(url, role).map_err(|e| CliError::usage(e.to_string()))
+}
+
+fn check_http_scheme(url: &str, role: &str) -> Result<(), ExternalError> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Ok(())
+    } else {
+        Err(format!("{role} URL {url:?} must start with http:// or https://").into())
+    }
+}
+
+/// Validates and normalizes an RFC 3161 response:
+/// - If `der` is a full `TimeStampResp ::= SEQUENCE { PKIStatusInfo, TimeStampToken }`, verifies
+///   `PKIStatus` is `0` (`granted`) or `1` (`grantedWithMods`) and that `TimeStampToken` is
+///   present, returning `der`.
+/// - If `der` is a bare CMS `ContentInfo` `TimeStampToken` (`SEQUENCE { OID, [0] ... }`), wraps it
+///   into a valid DER `TimeStampResp` with `PKIStatusInfo = 0` so `rupdf-pdf` accepts both forms.
+pub(crate) fn normalize_rfc3161_timestamp_response(der: &[u8]) -> Result<Vec<u8>, ExternalError> {
+    let (outer_tag, outer_body, _) = read_der_tlv(der)
+        .ok_or_else(|| -> ExternalError { "RFC 3161 reply is not valid DER".into() })?;
+    if outer_tag != 0x30 || outer_body.is_empty() {
+        return Err("RFC 3161 reply outer element must be a non-empty DER SEQUENCE".into());
+    }
+
+    let (first_tag, first_body, rest) =
+        read_der_tlv(outer_body).ok_or_else(|| -> ExternalError {
+            "RFC 3161 reply contains truncated inner DER element".into()
+        })?;
+
+    if first_tag == 0x06 {
+        // Bare CMS `ContentInfo` (`SEQUENCE { contentType OID, content [0] EXPLICIT ... }`):
+        // wrap in `TimeStampResp ::= SEQUENCE { SEQUENCE { INTEGER(0) }, token }`.
+        let status_info: [u8; 5] = [0x30, 0x03, 0x02, 0x01, 0x00];
+        let mut inner = Vec::with_capacity(status_info.len() + der.len());
+        inner.extend_from_slice(&status_info);
+        inner.extend_from_slice(der);
+        return Ok(encode_der_sequence(&inner));
+    }
+
+    if first_tag != 0x30 {
+        return Err(
+            format!("unexpected DER tag 0x{first_tag:02X} in RFC 3161 TimeStampResp").into(),
+        );
+    }
+
+    // `first_body` is `PKIStatusInfo ::= SEQUENCE { status INTEGER, ... }`.
+    let (status_tag, status_bytes, _) =
+        read_der_tlv(first_body).ok_or_else(|| -> ExternalError {
+            "RFC 3161 PKIStatusInfo missing status INTEGER".into()
+        })?;
+    if status_tag != 0x02 || status_bytes.is_empty() || status_bytes.len() > 4 {
+        return Err("RFC 3161 PKIStatusInfo has invalid status INTEGER".into());
+    }
+    let status_val = status_bytes
+        .iter()
+        .fold(0_u32, |acc, &b| (acc << 8) | u32::from(b));
+    if !matches!(status_val, 0 | 1) {
+        return Err(
+            format!("RFC 3161 TSA rejected timestamp request with PKIStatus={status_val}").into(),
+        );
+    }
+
+    let (tok_tag, tok_body, _) = read_der_tlv(rest).ok_or_else(|| -> ExternalError {
+        "RFC 3161 TimeStampResp granted status but omitted TimeStampToken".into()
+    })?;
+    if tok_tag != 0x30 || tok_body.is_empty() {
+        return Err("RFC 3161 TimeStampToken is not a valid CMS ContentInfo SEQUENCE".into());
+    }
+
+    Ok(der.to_vec())
+}
+
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_b0 = input.get(1)?;
+    let (len, hdr_len) = if len_b0 & 0x80 == 0 {
+        (usize::from(len_b0), 2_usize)
+    } else {
+        let count = usize::from(len_b0 & 0x7F);
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            return None;
+        }
+        let mut val = 0_usize;
+        for &b in &input[2..2 + count] {
+            val = (val << 8) | usize::from(b);
+        }
+        (val, 2 + count)
+    };
+    let end = hdr_len.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[hdr_len..end], &input[end..]))
+}
+
+fn encode_der_sequence(content: &[u8]) -> Vec<u8> {
+    let len = content.len();
+    let mut out = Vec::with_capacity(len + 6);
+    out.push(0x30);
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len <= 0xFFFF {
+        out.push(0x82);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x83);
+        let b = (len as u32).to_be_bytes();
+        out.extend_from_slice(&b[1..4]);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn decode_der_or_pem_blob(raw: &[u8], role: &str) -> Result<Vec<u8>, ExternalError> {
+    if raw.first() == Some(&0x30) {
+        return Ok(raw.to_vec());
+    }
+    if let Ok(text) = std::str::from_utf8(raw)
+        && let Some(start_idx) = text.find("-----BEGIN ")
+    {
+        let after_header = &text[start_idx..];
+        if let Some(nl) = after_header.find('\n') {
+            let body_and_end = &after_header[nl + 1..];
+            if let Some(end_marker) = body_and_end.find("-----END ") {
+                let b64_section = &body_and_end[..end_marker];
+                if let Some(decoded) = decode_pem_base64(b64_section)
+                    && decoded.first() == Some(&0x30)
+                {
+                    return Ok(decoded);
+                }
+            }
+        }
+    }
+    Err(format!("{role} data is neither valid DER nor PEM").into())
+}
+
+fn decode_pem_base64(text: &str) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(text.len() * 3 / 4);
+    let mut acc = 0_u32;
+    let mut bits = 0_u8;
+    for b in text.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(buf)
+}
 
 /// Runs the `sign` command.
 ///
@@ -64,7 +438,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let input_path = &parsed.positionals()[0];
     let field_args = &parsed.positionals()[1..];
-    let doc_password = parsed.value('P').map(str::to_owned);
+    // Match `mutool sign`: `-p` (or `--doc-password`) is the PDF document password, and `-P` / `-w`
+    // (or `--cert-password`) is the PKCS#12 certificate password.
+    let doc_password = parsed
+        .value('p')
+        .or_else(|| parsed.long_value("doc-password"))
+        .map(str::to_owned);
 
     let raw: Arc<[u8]> = fs::read(input_path)?.into();
     let file = File::open(
@@ -103,6 +482,26 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         } else {
             verify_opts.roots.extend(certs);
         }
+    }
+    for crl_path in parsed
+        .long_values("crl")
+        .iter()
+        .chain(parsed.long_values("crl-file"))
+    {
+        let raw_crl = fs::read(crl_path)
+            .map_err(|err| CliError::runtime(format!("cannot read CRL {crl_path:?}: {err}")))?;
+        let der = decode_der_or_pem_blob(&raw_crl, "CRL")
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        verify_opts.extra_crls.push(der);
+    }
+    for ocsp_path in parsed
+        .long_values("ocsp-response")
+        .iter()
+        .chain(parsed.long_values("ocsp"))
+    {
+        let raw_ocsp = fs::read(ocsp_path)
+            .map_err(|err| CliError::runtime(format!("cannot read OCSP {ocsp_path:?}: {err}")))?;
+        verify_opts.extra_ocsps.push(raw_ocsp);
     }
 
     let reports = verify(&file, &verify_opts)?;
@@ -235,7 +634,9 @@ fn run_clear(
     json_mode: bool,
     io: &mut RunIo<'_>,
 ) -> CliResult<()> {
-    let output_path = parsed.value('o').unwrap_or(input_path);
+    // Match `mutool sign`: default to `"out.pdf"` when `-o` is omitted so `input_path` is never
+    // silently overwritten unless `-o <input_path>` is explicitly given.
+    let output_path = parsed.value('o').unwrap_or("out.pdf");
     let targets: Vec<String> = if field_args.is_empty() {
         verify(file, &VerifyOptions::default())?
             .into_iter()
@@ -250,11 +651,17 @@ fn run_clear(
         current = clear_signature(&current, field_name)?;
     }
 
+    // Save incrementally by default so clearing one signature preserves any earlier signatures!
+    let mode = if parsed.has_long("rewrite") {
+        WriteMode::Rewrite
+    } else {
+        WriteMode::Incremental
+    };
     save(
         &current,
         output_path,
         &WriteOptions {
-            mode: WriteMode::Rewrite,
+            mode,
             ..WriteOptions::default()
         },
     )?;
@@ -265,6 +672,7 @@ fn run_clear(
             "mode": "clear",
             "input": input_path,
             "output": output_path,
+            "write_mode": if mode == WriteMode::Incremental { "incremental" } else { "rewrite" },
             "cleared_fields": targets,
         }))?;
     }
@@ -282,7 +690,11 @@ fn run_sign(
 ) -> CliResult<()> {
     let pfx_bytes = fs::read(pfx_path)
         .map_err(|err| CliError::runtime(format!("cannot read certificate {pfx_path:?}: {err}")))?;
-    let key_pw = parsed.value('p').unwrap_or("");
+    let key_pw = parsed
+        .value('P')
+        .or_else(|| parsed.value('w'))
+        .or_else(|| parsed.long_value("cert-password"))
+        .unwrap_or("");
     let signer = KeySigner::from_pkcs12(&pfx_bytes, key_pw)?;
 
     let level = match parsed.long_value("level") {
@@ -301,22 +713,100 @@ fn run_sign(
         },
     };
 
-    let static_tsa = if let Some(tsa_file) = parsed.long_value("tsa-file") {
-        let der = fs::read(tsa_file).map_err(|err| {
-            CliError::runtime(format!("cannot read TSA response {tsa_file:?}: {err}"))
+    let tsa_box: Option<Box<dyn TimestampSource>> =
+        if let Some(tsa_file) = parsed.long_value("tsa-file") {
+            let der = fs::read(tsa_file).map_err(|err| {
+                CliError::runtime(format!("cannot read TSA response {tsa_file:?}: {err}"))
+            })?;
+            let normalized = normalize_rfc3161_timestamp_response(&der)
+                .map_err(|e| CliError::runtime(e.to_string()))?;
+            Some(Box::new(StaticTimestampSource {
+                response: normalized,
+            }))
+        } else if let Some(tsa_url) = parsed.long_value("tsa") {
+            Some(Box::new(HttpTimestampSource::new(tsa_url)?))
+        } else {
+            None
+        };
+
+    let mut offline_crls: Vec<Vec<u8>> = Vec::new();
+    for crl_path in parsed
+        .long_values("crl")
+        .iter()
+        .chain(parsed.long_values("crl-file"))
+    {
+        let raw_crl = fs::read(crl_path)
+            .map_err(|err| CliError::runtime(format!("cannot read CRL {crl_path:?}: {err}")))?;
+        let der = decode_der_or_pem_blob(&raw_crl, "CRL")
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        offline_crls.push(der);
+    }
+
+    let mut offline_ocsps: Vec<Vec<u8>> = Vec::new();
+    for ocsp_path in parsed
+        .long_values("ocsp-response")
+        .iter()
+        .chain(parsed.long_values("ocsp"))
+    {
+        let raw_ocsp = fs::read(ocsp_path)
+            .map_err(|err| CliError::runtime(format!("cannot read OCSP {ocsp_path:?}: {err}")))?;
+        if raw_ocsp.first() != Some(&0x30) {
+            return Err(CliError::runtime(format!(
+                "OCSP response {ocsp_path:?} is not valid DER"
+            )));
+        }
+        offline_ocsps.push(raw_ocsp);
+    }
+
+    let mut extra_certs: Vec<Certificate> = Vec::new();
+    let mut offline_cert_ders: Vec<Vec<u8>> = Vec::new();
+    for cert_path in parsed.long_values("extra-cert") {
+        let cert_bytes = fs::read(cert_path).map_err(|err| {
+            CliError::runtime(format!(
+                "cannot read extra certificate {cert_path:?}: {err}"
+            ))
         })?;
-        Some(StaticTimestampSource { response: der })
-    } else if let Some(tsa_url) = parsed.long_value("tsa") {
-        return Err(CliError::runtime(format!(
-            "live HTTP TSA requests to {tsa_url:?} are disabled in offline CLI mode; supply \
-             --tsa-file <response.tsr> or use --level b-b"
-        )));
+        let pem_certs = Certificate::all_from_pem(&cert_bytes);
+        if pem_certs.is_empty() {
+            let c = Certificate::from_bytes(&cert_bytes)?;
+            offline_cert_ders.push(c.as_bytes().to_vec());
+            extra_certs.push(c);
+        } else {
+            for c in pem_certs {
+                offline_cert_ders.push(c.as_bytes().to_vec());
+                extra_certs.push(c);
+            }
+        }
+    }
+
+    let is_lt_level = matches!(level, SignatureLevel::PadesLt | SignatureLevel::PadesLta);
+    let enable_validation = parsed.has_long("revocation")
+        || is_lt_level
+        || !offline_crls.is_empty()
+        || !offline_ocsps.is_empty();
+    let allow_network = parsed.has_long("revocation") || is_lt_level;
+    let validation_source = enable_validation.then(|| {
+        HttpValidationSource::new(
+            allow_network,
+            offline_ocsps.clone(),
+            offline_crls.clone(),
+            offline_cert_ders,
+        )
+    });
+
+    // If offline `--crl` or `--ocsp-response` files were passed for an air-gapped B-LTA signature
+    // whose certificate lacks AIA/CDP URLs, sign at B-LT first, ensure offline material is present
+    // in `/DSS`, and then apply the B-LTA archive document timestamp so the archive timestamp
+    // covers the complete `/DSS`!
+    let has_offline_revocation = !offline_crls.is_empty() || !offline_ocsps.is_empty();
+    let effective_initial_level = if level == SignatureLevel::PadesLta && has_offline_revocation {
+        SignatureLevel::PadesLt
     } else {
-        None
+        level
     };
 
     let mut sign_opts = SignOptions::default();
-    sign_opts.level = level;
+    sign_opts.level = effective_initial_level;
     sign_opts.field_name = parsed
         .long_value("field")
         .or_else(|| parsed.positionals().get(1).map(String::as_str))
@@ -324,9 +814,13 @@ fn run_sign(
     sign_opts.reason = parsed.long_value("reason").map(str::to_owned);
     sign_opts.location = parsed.long_value("location").map(str::to_owned);
     sign_opts.contact = parsed.long_value("contact").map(str::to_owned);
-    sign_opts.password = doc_password;
-    if let Some(ref tsa) = static_tsa {
-        sign_opts.timestamps = Some(tsa);
+    sign_opts.password = doc_password.clone();
+    sign_opts.extra_certificates = extra_certs;
+    if let Some(ref tsa) = tsa_box {
+        sign_opts.timestamps = Some(tsa.as_ref());
+    }
+    if let Some(ref val_src) = validation_source {
+        sign_opts.validation = Some(val_src);
     }
     if let Some(vis) = parsed.long_value("visible") {
         sign_opts.appearance = Some(parse_visible_appearance(vis)?);
@@ -344,9 +838,25 @@ fn run_sign(
         });
     }
 
-    let signed = sign_document(file, &signer, &sign_opts)?;
-    let output_path = parsed.value('o').unwrap_or(input_path);
-    atomic_write_file(Path::new(output_path), signed.source().as_ref())?;
+    let mut signed = sign_document(file, &signer, &sign_opts)?;
+    if is_lt_level && has_offline_revocation {
+        signed = append_offline_dss_material(
+            &signed,
+            &offline_crls,
+            &offline_ocsps,
+            doc_password.as_deref(),
+        )?;
+        if level == SignatureLevel::PadesLta {
+            let tsa = tsa_box.as_deref().ok_or_else(|| {
+                CliError::usage("PAdES B-LTA requires --tsa <url> or --tsa-file <response.tsr>")
+            })?;
+            signed = add_document_timestamp(&signed, tsa, None)?;
+        }
+    }
+
+    // Match `mutool sign`: default output path to `"out.pdf"` when `-o` is omitted!
+    let output_path = parsed.value('o').unwrap_or("out.pdf");
+    replace_file(Path::new(output_path), signed.source().as_ref())?;
 
     if json_mode {
         io.write_json(&json!({
@@ -360,6 +870,85 @@ fn run_sign(
         }))?;
     }
     Ok(())
+}
+
+/// Ensures caller-supplied offline `--crl` and `--ocsp-response` streams are recorded in `/DSS`
+/// via an incremental update even when the signer certificate lacked AIA/CDP URLs.
+fn append_offline_dss_material(
+    file: &File,
+    crls: &[Vec<u8>],
+    ocsps: &[Vec<u8>],
+    password: Option<&str>,
+) -> CliResult<File> {
+    let mut edit = Edit::new(file);
+    let root = edit.file().root();
+    let existing_dss_ref = root.get("DSS").and_then(Object::as_reference);
+    let mut dss_dict = root
+        .get("DSS")
+        .and_then(|o| edit.file().resolve(o).as_dict().cloned())
+        .unwrap_or_else(|| {
+            let mut d = Dict::new();
+            d.set("Type", Object::name("DSS"));
+            d
+        });
+
+    let mut changed = false;
+    for (key, items) in [("CRLs", crls), ("OCSPs", ocsps)] {
+        if items.is_empty() {
+            continue;
+        }
+        let mut arr: Vec<Object> = dss_dict
+            .get(key)
+            .and_then(|o| edit.file().resolve(o).as_array().cloned())
+            .unwrap_or_default();
+        let existing_bytes: Vec<Vec<u8>> = arr
+            .iter()
+            .filter_map(|entry| {
+                let resolved = edit.file().resolve(entry);
+                let Object::Stream(st) = resolved else {
+                    return None;
+                };
+                Some(edit.file().stream_bytes(&st).data)
+            })
+            .collect();
+        for blob in items {
+            if !existing_bytes.iter().any(|b| b == blob) {
+                let stream_ref = edit.add(Stream::new(Dict::new(), blob.clone()));
+                arr.push(Object::Reference(stream_ref));
+                changed = true;
+            }
+        }
+        if changed {
+            dss_dict.set(key, arr);
+        }
+    }
+
+    if !changed {
+        return Ok(file.clone());
+    }
+
+    if let Some(dss_id) = existing_dss_ref {
+        edit.set(dss_id, dss_dict);
+    } else {
+        let dss_id = edit.add(dss_dict);
+        edit.update_root(|r| r.set("DSS", dss_id));
+    }
+    let committed = edit.commit();
+    let inc_bytes = write_pdf(
+        &committed,
+        &WriteOptions {
+            mode: WriteMode::Incremental,
+            ..WriteOptions::default()
+        },
+    )?;
+    let reopened = File::open(
+        Arc::from(inc_bytes),
+        &OpenOptions {
+            password: password.map(str::to_owned),
+            ..OpenOptions::default()
+        },
+    )?;
+    Ok(reopened)
 }
 
 fn parse_visible_appearance(spec: &str) -> CliResult<VisibleAppearance> {
@@ -468,59 +1057,6 @@ fn evaluate_chain(chain: Option<&CertificateChain>) -> ChainEvaluation {
     }
 }
 
-/// Atomically writes `data` to `dest` via a sibling temporary file + rename so in-place signing
-/// or clearing never truncates or corrupts the input file.
-fn atomic_write_file(dest: &Path, data: &[u8]) -> CliResult<()> {
-    let resolved: PathBuf = if dest.exists() {
-        fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf())
-    } else {
-        dest.to_path_buf()
-    };
-    let parent = match resolved.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            fs::create_dir_all(p)?;
-            p
-        }
-        _ => Path::new("."),
-    };
-    let base_name = resolved
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "out.pdf".to_owned());
-    let pid = std::process::id();
-
-    let (tmp_path, mut tmp_file) = loop {
-        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{base_name}.rupdf-tmp-{pid}-{seq}"));
-        match FsOpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(CliError::Io(err)),
-        }
-    };
-
-    let write_res = (|| -> std::io::Result<()> {
-        tmp_file.write_all(data)?;
-        tmp_file.sync_all()?;
-        Ok(())
-    })();
-    drop(tmp_file);
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CliError::Io(err));
-    }
-    if let Err(err) = fs::rename(&tmp_path, &resolved) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CliError::Io(err));
-    }
-    Ok(())
-}
-
 fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
     writeln!(
         io.stdout,
@@ -531,25 +1067,106 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
          are verified with a warning but refused for signing.\n\
          \n\
          Options:\n\
-           -v                 Verify signatures (exits with code 3 if any signature is invalid)\n\
-           -l                 List signature fields\n\
-           -c                 Clear signatures from fields\n\
-           -s <cert.pfx>      Sign using a PKCS#12 (.pfx/.p12) certificate and private key\n\
-           -p <password>      Password for the PKCS#12 certificate\n\
-           -P <password>      Password for encrypted input PDF\n\
-           -o <out.pdf>       Output PDF path (defaults to updating input path)\n\
-           --level <lvl>      Signature profile: cms, b-b (default), b-t, b-lt, b-lta\n\
-           --field <name>     Signature field name to sign or create\n\
-           --reason <text>    Signature /Reason\n\
-           --location <text>  Signature /Location\n\
-           --contact <text>   Signature /ContactInfo\n\
-           --visible <spec>   Visible widget as '<page>:<x0>,<y0>,<x1>,<y1>'\n\
-           --certify <1|2|3>  DocMDP certification level (1=none, 2=forms, 3=annots+forms)\n\
-           --ca <roots.pem>   Trusted CA root certificate(s) for chain verification\n\
-           --tsa <url>        RFC 3161 TSA URL (offline CLI reports network restriction)\n\
-           --tsa-file <tsr>   Offline DER RFC 3161 TimeStampResp file\n\
-           --json             Emit JSON verification or signing report",
+           -v                      Verify signatures (exits with code 3 if any signature is invalid)\n\
+           -l                      List signature fields\n\
+           -c                      Clear signatures incrementally (--rewrite for full rewrite)\n\
+           -s <cert.pfx>           Sign using a PKCS#12 (.pfx/.p12) certificate and private key\n\
+           -p <password>           Password for encrypted input PDF (alias: --doc-password)\n\
+           -P / -w <password>      Password for the PKCS#12 certificate (alias: --cert-password)\n\
+           -o <out.pdf>            Output PDF path for -s / -c (default: out.pdf)\n\
+           --level <lvl>           Signature profile: cms, b-b (default), b-t, b-lt, b-lta\n\
+           --field <name>          Signature field name to sign or create\n\
+           --reason <text>         Signature /Reason\n\
+           --location <text>       Signature /Location\n\
+           --contact <text>        Signature /ContactInfo\n\
+           --visible <spec>        Visible widget as '<page>:<x0>,<y0>,<x1>,<y1>'\n\
+           --certify <1|2|3>       DocMDP certification level (1=none, 2=forms, 3=annots+forms)\n\
+           --ca <roots.pem>        Trusted CA root certificate(s) for chain verification\n\
+           --tsa <url>             Live HTTP(S) RFC 3161 Time-Stamp Authority URL\n\
+           --tsa-file <tsr>        Offline DER RFC 3161 TimeStampResp or TimeStampToken file\n\
+           --revocation            Fetch live OCSP/CRL/AIA validation data over HTTP(S) for LTV\n\
+           --crl <file>            Embed or verify against offline DER/PEM CRL file\n\
+           --ocsp-response <file>  Embed or verify against offline DER OCSP response file\n\
+           --extra-cert <file>     Extra intermediate DER/PEM certificate(s) for /DSS\n\
+           --json                  Emit JSON verification or signing report",
         io.program
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn http_timestamp_and_validation_sources_round_trip_over_pure_rust_http() {
+        // Bare CMS ContentInfo token: SEQUENCE { OID(1.2.840.113549.1.7.2), [0] { OCTET STRING } }
+        let bare_token: Vec<u8> = vec![
+            0x30, 0x11, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02, 0xA0,
+            0x04, 0x04, 0x02, 0xAA, 0xBB,
+        ];
+        let wrapped =
+            normalize_rfc3161_timestamp_response(&bare_token).expect("wraps bare ContentInfo");
+        // Re-validating the wrapped TimeStampResp must be idempotent.
+        assert_eq!(
+            normalize_rfc3161_timestamp_response(&wrapped).expect("valid TimeStampResp"),
+            wrapped
+        );
+
+        // Rejected TimeStampResp (`PKIStatus = 2`) must return an error.
+        let rejected_resp: [u8; 7] = [0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x02];
+        assert!(normalize_rfc3161_timestamp_response(&rejected_resp).is_err());
+
+        // Ephemeral loopback server testing HttpTimestampSource and HttpValidationSource end-to-end.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let reply_body = wrapped.clone();
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req_buf = [0_u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let (ctype, payload): (&str, &[u8]) = if idx == 0 {
+                    assert!(
+                        req_str
+                            .to_ascii_lowercase()
+                            .contains("content-type: application/timestamp-query")
+                    );
+                    ("application/timestamp-reply", &reply_body)
+                } else {
+                    assert!(
+                        req_str
+                            .to_ascii_lowercase()
+                            .contains("content-type: application/ocsp-request")
+                    );
+                    ("application/ocsp-response", &[0x30, 0x03, 0x0A, 0x01, 0x00])
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(header.as_bytes()).expect("write header");
+                stream.write_all(payload).expect("write body");
+            }
+        });
+
+        let tsa = HttpTimestampSource::new(format!("http://{addr}/tsa")).expect("tsa url");
+        let got_tsr = tsa.timestamp(&[0x30, 0x00]).expect("tsa timestamp");
+        assert_eq!(got_tsr, wrapped);
+
+        let val = HttpValidationSource::new(true, Vec::new(), Vec::new(), Vec::new());
+        let got_ocsp = val
+            .fetch(&ValidationRequest::Ocsp {
+                url: format!("http://{addr}/ocsp"),
+                request: vec![0x30, 0x00],
+            })
+            .expect("ocsp fetch");
+        assert_eq!(got_ocsp, vec![0x30, 0x03, 0x0A, 0x01, 0x00]);
+
+        server.join().expect("server thread");
+    }
 }

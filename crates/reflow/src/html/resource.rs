@@ -9,6 +9,7 @@ use rupdf_core::{Cache, Diagnostics, Limits, Matrix, Rect};
 use rupdf_display::{DisplayList, DisplayListBuilder, Event, FillRule, Group, Interpolation};
 use rupdf_font::{FallbackQuery, Font, FontLibrary, SyntheticStyle};
 
+use super::css::sheet::unicode_ranges_contain;
 use super::css::{FontFace, FontFamily, FontSource, FontStyle, PIXEL, Style};
 use super::dom::{Dom, NodeId};
 use crate::OpenOptions;
@@ -367,10 +368,31 @@ fn svg_text(dom: &Dom, top: NodeId) -> String {
     out
 }
 
+/// A font selected for a style, paired with any `@font-face` `unicode-range` restriction.
+#[derive(Debug, Clone)]
+pub(crate) struct ChosenFont {
+    pub(crate) font: Font,
+    pub(crate) ranges: Arc<[(u32, u32)]>,
+}
+
+impl ChosenFont {
+    fn unrestricted(font: Font) -> Self {
+        Self {
+            font,
+            ranges: Arc::default(),
+        }
+    }
+
+    pub(crate) fn covers(&self, c: char) -> bool {
+        unicode_ranges_contain(&self.ranges, c) && self.font.glyph_for_char(c).is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FontKey {
     families: Arc<[FontFamily]>,
     weight: u16,
+    stretch_tenths: u16,
     is_italic: bool,
 }
 
@@ -379,7 +401,7 @@ struct FontKey {
 pub(crate) struct Fonts {
     faces: Vec<FontFace>,
     resources: Arc<Resources>,
-    chosen: Mutex<HashMap<FontKey, Arc<[Font]>>>,
+    chosen: Mutex<HashMap<FontKey, Arc<[ChosenFont]>>>,
 }
 
 impl Fonts {
@@ -391,47 +413,84 @@ impl Fonts {
         }
     }
 
-    /// Returns the fonts for a style, the preferred one first. The list is empty only if the
-    /// library has no fonts at all.
-    pub(crate) fn choose(&self, style: &Style) -> Arc<[Font]> {
-        let key = FontKey {
+    fn key_for(style: &Style) -> FontKey {
+        FontKey {
             families: Arc::clone(&style.font_family),
             weight: style.font_weight.clamp(1.0, 1000.0) as u16,
+            stretch_tenths: (style.font_stretch.clamp(1.0, 1000.0) * 10.0).round() as u16,
             is_italic: style.font_style == FontStyle::Italic,
-        };
+        }
+    }
+
+    /// Returns the fonts for a style, the preferred one first. The list is empty only if the
+    /// library has no fonts at all.
+    pub(crate) fn choose(&self, style: &Style) -> Arc<[ChosenFont]> {
+        let key = Self::key_for(style);
         if let Some(known) = self.chosen.lock().expect("lock poisoned").get(&key) {
             return Arc::clone(known);
         }
-        let mut fonts: Vec<Font> = Vec::new();
+        let mut fonts: Vec<ChosenFont> = Vec::new();
         for family in key.families.iter().take(32) {
             match family {
                 FontFamily::Named(name) => {
                     let embedded = self.embedded(name, &key);
                     if embedded.is_empty() {
-                        fonts.extend(self.resources.library.find(name, &query(&key)));
+                        fonts.extend(
+                            self.resources
+                                .library
+                                .find(name, &query(&key))
+                                .map(ChosenFont::unrestricted),
+                        );
                     } else {
                         fonts.extend(embedded);
                     }
                 }
-                family => fonts.extend(self.generic(family, &key)),
+                family => fonts.extend(self.generic(family, &key).map(ChosenFont::unrestricted)),
             }
         }
         if fonts.is_empty() {
-            fonts.extend(self.generic(&FontFamily::Serif, &key));
+            fonts.extend(
+                self.generic(&FontFamily::Serif, &key)
+                    .map(ChosenFont::unrestricted),
+            );
         }
         if fonts.is_empty() {
-            fonts.extend(self.resources.library.fallback('a', &query(&key)));
+            fonts.extend(
+                self.resources
+                    .library
+                    .fallback('a', &query(&key))
+                    .map(ChosenFont::unrestricted),
+            );
         }
         if fonts.is_empty() {
             self.resources
                 .report_missing("fonts; the text is not shown");
         }
         let mut seen = HashSet::new();
-        fonts.retain(|font| seen.insert(font.id()));
-        let fonts: Arc<[Font]> = fonts.into_iter().map(|font| imitated(font, &key)).collect();
+        fonts.retain(|cf| seen.insert((cf.font.id(), Arc::clone(&cf.ranges))));
+        let fonts: Arc<[ChosenFont]> = fonts
+            .into_iter()
+            .map(|cf| ChosenFont {
+                font: imitated(cf.font, &key),
+                ranges: cf.ranges,
+            })
+            .collect();
         // Another thread may have been faster; use its fonts, because the IDs of ours differ.
         let mut chosen = self.chosen.lock().expect("lock poisoned");
         Arc::clone(chosen.entry(key).or_insert(fonts))
+    }
+
+    /// Finds an unrestricted fallback font for characters outside every chosen `@font-face`
+    /// `unicode-range`.
+    pub(crate) fn fallback_font(&self, style: &Style, text: &str) -> Option<Font> {
+        let key = Self::key_for(style);
+        let fallback_query = Self::fallback_query(style);
+        let found = text
+            .chars()
+            .find_map(|c| self.resources.library.fallback(c, &fallback_query))
+            .or_else(|| self.generic(&FontFamily::Serif, &key))
+            .or_else(|| self.resources.library.fallback('a', &fallback_query));
+        found.map(|font| imitated(font, &key))
     }
 
     /// Returns the query for fonts that have characters which the chosen fonts lack.
@@ -475,11 +534,20 @@ impl Fonts {
 
     /// Returns the fonts of the `@font-face` rules for a family that fit best. There are several
     /// if the family is split by characters.
-    fn embedded(&self, name: &str, key: &FontKey) -> Vec<Font> {
+    fn embedded(&self, name: &str, key: &FontKey) -> Vec<ChosenFont> {
         let weight = f32::from(key.weight);
+        let stretch = f32::from(key.stretch_tenths) / 10.0;
         let distance = |face: &FontFace| {
+            let (min_s, max_s) = face.stretch;
+            let stretch_off = if stretch < min_s {
+                (min_s - stretch) + if stretch <= 100.0 { 0.0 } else { 500.0 }
+            } else if stretch > max_s {
+                (stretch - max_s) + if stretch > 100.0 { 0.0 } else { 500.0 }
+            } else {
+                0.0
+            };
             let (least, most) = face.weight;
-            let off = if weight < least {
+            let weight_off = if weight < least {
                 // Bold text prefers heavier faces, light text lighter ones.
                 (least - weight) + if weight > 500.0 { 0.0 } else { 100.0 }
             } else if weight > most {
@@ -487,11 +555,12 @@ impl Fonts {
             } else {
                 0.0
             };
-            off + if face.is_italic == key.is_italic {
+            let italic_off = if face.is_italic == key.is_italic {
                 0.0
             } else {
                 2000.0
-            }
+            };
+            stretch_off * 100.0 + italic_off + weight_off
         };
         let mut faces: Vec<(f32, &FontFace)> = self
             .faces
@@ -503,9 +572,9 @@ impl Fonts {
         faces.reverse();
         faces.sort_by(|(a, _), (b, _)| a.total_cmp(b));
         let mut fonts = Vec::new();
-        let mut found_at = f32::INFINITY;
+        let mut unrestricted_at = f32::INFINITY;
         for (distance, face) in faces.into_iter().take(64) {
-            if distance > found_at {
+            if distance > unrestricted_at {
                 break;
             }
             let font = face.sources.iter().find_map(|source| match source {
@@ -513,8 +582,13 @@ impl Fonts {
                 FontSource::Local(name) => self.resources.library.find(name, &query(key)),
             });
             if let Some(font) = font {
-                found_at = distance;
-                fonts.push(font);
+                if face.unicode_range.is_empty() {
+                    unrestricted_at = unrestricted_at.min(distance);
+                }
+                fonts.push(ChosenFont {
+                    font,
+                    ranges: Arc::clone(&face.unicode_range),
+                });
             }
         }
         fonts

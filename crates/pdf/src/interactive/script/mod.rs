@@ -23,8 +23,8 @@ use crate::interactive::annotation::annotations;
 use crate::interactive::appearance::Appearances;
 use crate::interactive::error::InteractiveError;
 use crate::interactive::form::{
-    Field, FieldKind, FieldValue, Form, FormEdit, ResetScope, SubmitFlags, SubmitFormat,
-    SubmitOptions, WritePolicy, draw_widget_with_display, submit_data,
+    Field, FieldKind, FieldValue, Form, FormEdit, ResetScope, SubmitFlags, SubmitOptions,
+    WritePolicy, draw_widget_with_display, submit_data,
 };
 use crate::interactive::read;
 use crate::interactive::style::AnnotationFlags;
@@ -337,6 +337,17 @@ impl ScriptEngine {
     #[must_use]
     pub fn formatted_value(&self, field_id: ObjRef) -> Option<String> {
         self.state.borrow().formatted.get(&field_id.number).cloned()
+    }
+
+    /// Returns non-fatal `JavaScript` execution warnings recorded during event and action triggers.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        self.state.borrow().warnings.clone()
+    }
+
+    /// Drains and returns non-fatal `JavaScript` execution warnings recorded so far.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        self.state.borrow_mut().take_warnings()
     }
 
     /// Runs `work` with access to the current file snapshot and appearance builder.
@@ -1015,13 +1026,7 @@ impl ScriptEngine {
                     .unwrap_or_default();
                 let flags =
                     SubmitFlags::from_bits(file.get(dict, "Flags").as_int().unwrap_or(0) as u32);
-                let format = if flags.contains(SubmitFlags::XFDF) {
-                    SubmitFormat::Xfdf
-                } else if flags.contains(SubmitFlags::EXPORT_FORMAT) {
-                    SubmitFormat::UrlEncoded
-                } else {
-                    SubmitFormat::Fdf
-                };
+                let format = flags.format();
                 let target_names = collect_action_field_names(&file, dict);
                 let refs: Vec<&str> = target_names.iter().map(String::as_str).collect();
                 let options = SubmitOptions {
@@ -1094,13 +1099,19 @@ impl ScriptEngine {
             state: self.state.clone(),
             data: event_cell.clone(),
         };
-        runtime.enter(|scope| {
+        let result = runtime.enter(|scope| {
             let obj = scope.create(js_event)?;
             let global = scope.global();
             scope.set(&global, "event", &Value::Object(obj))?;
             let _ = scope.evaluate(name, source)?;
             Ok::<(), ScriptError>(())
-        })?;
+        });
+        if let Err(err) = result {
+            let warning = format!("{name}: {err}");
+            let mut st = self.state.borrow_mut();
+            st.file().diagnostics().warn(warning.clone());
+            st.warnings.push(warning);
+        }
         let final_event = event_cell.borrow().clone();
         Ok(final_event)
     }
@@ -1533,5 +1544,116 @@ mod tests {
             .evaluate("loop", "while (true) {}")
             .expect_err("must stop");
         assert_eq!(err, InteractiveError::Script(ScriptError::StepLimit));
+    }
+
+    #[test]
+    fn throwing_open_and_field_event_scripts_record_warnings_and_submit_pdf_honors_flags() {
+        use crate::interactive::annotation::AnnotationKind;
+        use crate::interactive::annotation_edit::AnnotationEdit;
+        use crate::interactive::form::HttpMethod;
+
+        struct FixedClockHost(i64);
+        impl FormScriptHost for FixedClockHost {
+            fn now(&self) -> i64 {
+                self.0
+            }
+        }
+
+        // Default host clock uses real wall-clock time; custom hosts remain deterministic.
+        assert!(RefusingFormHost.now() > 1_700_000_000_000);
+        let clock_cfg = ScriptConfig {
+            mode: ScriptMode::Enabled,
+            ..ScriptConfig::default()
+        };
+        let mut clock_engine = ScriptEngine::new(
+            &one_page(),
+            appearances(),
+            clock_cfg,
+            FixedClockHost(42_000),
+        )
+        .expect("clock engine");
+        assert_eq!(
+            clock_engine.evaluate("clock", "Date.now()").expect("now"),
+            Value::Number(42_000.0)
+        );
+
+        let mut edit = Edit::new(&one_page());
+        let mut looks = appearances();
+        let amount = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "amount",
+                FieldKind::Text,
+                Rect::new(10.0, 20.0, 110.0, 40.0),
+                &mut looks,
+            )
+            .expect("amount");
+
+        let mut field_aa = Dict::new();
+        field_aa.set("V", js_action("missingValidationHelper();"));
+        edit.update_dict(amount, |d| d.set("AA", field_aa))
+            .expect("field aa");
+
+        let open_js = js_action("throw new Error('open failure');");
+        edit.update_root(|root| root.set("OpenAction", open_js));
+
+        let submit_btn = AnnotationEdit::create(
+            &mut edit,
+            0,
+            AnnotationKind::Link,
+            Rect::new(10.0, 60.0, 80.0, 80.0),
+        )
+        .and_then(|a| a.finish(&mut looks))
+        .expect("link");
+        let mut submit_act = Dict::new();
+        submit_act.set("Type", Object::name("Action"));
+        submit_act.set("S", Object::name("SubmitForm"));
+        submit_act.set("F", read::text_object("https://example.invalid/pdf"));
+        // Bit 4 (GET_METHOD = 1 << 3) + Bit 9 (SUBMIT_PDF = 1 << 8): must force POST + full PDF.
+        submit_act.set("Flags", Object::Int((1 << 3) | (1 << 8)));
+        edit.update_dict(submit_btn, |d| d.set("A", submit_act))
+            .expect("submit action");
+        looks.finish(&mut edit).expect("fonts");
+        let file = edit.commit();
+
+        let config = ScriptConfig {
+            mode: ScriptMode::Enabled,
+            ..ScriptConfig::default()
+        };
+        let mut engine =
+            ScriptEngine::new(&file, appearances(), config, TestHost::default()).expect("engine");
+
+        let open_effects = engine
+            .run_document_scripts()
+            .expect("open script error must be non-fatal");
+        assert!(open_effects.is_empty());
+        assert!(engine.warnings().iter().any(|w| w.contains("open failure")));
+
+        let commit = engine
+            .commit_field_value(
+                amount,
+                &FieldValue::Text("75".into()),
+                WritePolicy::EnforceReadOnly,
+            )
+            .expect("field event script error must be non-fatal");
+        assert!(commit.accepted);
+        assert_eq!(commit.value, FieldValue::Text("75".into()));
+        let warnings = engine.take_warnings();
+        assert_eq!(warnings.len(), 2);
+        assert!(!engine.snapshot().diagnostics().take().is_empty());
+
+        let effects = engine
+            .run_annot_action(submit_btn, AnnotActionKind::MouseUp)
+            .expect("submit action");
+        assert_eq!(effects.len(), 1);
+        match &effects[0] {
+            ActionEffect::Submit(req) => {
+                assert!(req.submit_pdf());
+                assert_eq!(req.http_method(), HttpMethod::Post);
+                assert_eq!(req.data.content_type, "application/pdf");
+                assert!(req.data.payload.starts_with(b"%PDF-"));
+            }
+            other => panic!("expected Submit effect, got {other:?}"),
+        }
     }
 }

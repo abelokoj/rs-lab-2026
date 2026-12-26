@@ -1,7 +1,10 @@
 //! Test tool: coverage ledger, comparisons against reference programs, and benchmarks.
 
+#![forbid(unsafe_code)]
+
 mod bench;
 mod cases;
+mod ci_report;
 mod compare;
 mod coverage;
 mod golden;
@@ -34,6 +37,8 @@ const USAGE: &str = "usage:
   rupdf-parity review [--phase N] [--dpi N] [--paired-text]
                                                 show differences that have no verdict yet
   rupdf-parity corpus make                      create the generated corpus files
+  rupdf-parity ci-report [--dpi N] [--out-dir DIR]
+                                                run live differential parity and qpdf validation
   rupdf-parity generate-known-text [--out DIR]  emit the 200 known-text Typst sources + ground truth
   rupdf-parity probe <file>                     answer the questions in a probe file
   rupdf-parity probe draw [--format FMT] [--dpi N] <file> <output>
@@ -69,6 +74,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             review::review(find_root()?, phase, options)
         }
         ["corpus", "make"] => make::make(&find_root()?),
+        ["ci-report", rest @ ..] => ci_report::run(&find_root()?, rest),
         ["generate-known-text", rest @ ..] => known_text::generate_command(&find_root()?, rest),
         ["probe", rest @ ..] => probe::probe(rest),
         _ => Err(USAGE.to_owned()),

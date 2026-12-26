@@ -827,4 +827,156 @@ mod tests {
         assert!(roles.contains(&StructureRole::H1));
         assert!(roles.contains(&StructureRole::Paragraph));
     }
+
+    fn ttf_with_advance(advance: u16, family: &str) -> Vec<u8> {
+        const RANGES: [(u32, u32); 2] = [(0x20, 0x7e), (0x400, 0x4ff)];
+        let count: u32 = 1 + RANGES
+            .iter()
+            .map(|(first, last)| last - first + 1)
+            .sum::<u32>();
+        let count = u16::try_from(count).expect("few glyphs");
+        let mut cmap = Vec::new();
+        for value in [0_u16, 1, 3, 10, 0, 12, 12, 0] {
+            cmap.extend(value.to_be_bytes());
+        }
+        let groups = u32::try_from(RANGES.len()).expect("few ranges");
+        for value in [16 + groups * 12, 0, groups] {
+            cmap.extend(value.to_be_bytes());
+        }
+        let mut glyph = 1;
+        for (first, last) in RANGES {
+            for value in [first, last, glyph] {
+                cmap.extend(value.to_be_bytes());
+            }
+            glyph += last - first + 1;
+        }
+        let mut head = vec![0; 54];
+        head[1] = 1;
+        head[12..16].copy_from_slice(&0x5f0f_3cf5_u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+        head[51] = 1;
+        let mut hhea = vec![0; 36];
+        hhea[1] = 1;
+        hhea[4..6].copy_from_slice(&800_i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200_i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&count.to_be_bytes());
+        let mut maxp = vec![0; 32];
+        maxp[1] = 1;
+        maxp[4..6].copy_from_slice(&count.to_be_bytes());
+        maxp[15] = 2;
+        let utf16: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let str_len = u16::try_from(utf16.len()).expect("short family");
+        let mut name = Vec::new();
+        for value in [0_u16, 1, 18, 3, 1, 0x409, 1, str_len, 0] {
+            name.extend(value.to_be_bytes());
+        }
+        name.extend(utf16);
+        let [adv_hi, adv_lo] = advance.to_be_bytes();
+        let tables: [(&[u8; 4], Vec<u8>); 8] = [
+            (b"cmap", cmap),
+            (b"glyf", vec![0; 4]),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", [adv_hi, adv_lo, 0, 0].repeat(usize::from(count))),
+            (b"loca", vec![0; 4 * (usize::from(count) + 1)]),
+            (b"maxp", maxp),
+            (b"name", name),
+        ];
+        let mut file: Vec<u8> = vec![0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0];
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, table) in &tables {
+            file.extend(*tag);
+            file.extend([0; 4]);
+            for value in [offset, table.len()] {
+                file.extend(u32::try_from(value).expect("small file").to_be_bytes());
+            }
+            offset += table.len().next_multiple_of(4);
+        }
+        for (_, table) in &tables {
+            file.extend(table);
+            file.resize(file.len().next_multiple_of(4), 0);
+        }
+        file
+    }
+
+    #[test]
+    fn webkit_text_stroke_fill_and_leading_apply() {
+        let html = "<div style='-webkit-text-fill-color: rgb(200, 10, 20); \
+            -webkit-text-stroke: 2pt rgb(10, 180, 30); -mupdf-leading: 20pt'>\
+            <div>one</div><div>two</div></div>";
+        let rendered = book(html, 220.0, 120.0);
+        let found = page_text(&rendered, 0);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[1].2 - found[0].2, 20, "{found:?}");
+
+        let list = rendered
+            .display_list(0, &PageOptions::default())
+            .expect("the page exists");
+        let stroke_widths: Vec<f32> = list
+            .events()
+            .filter_map(|event| match event {
+                Event::StrokeText { style, .. } => Some(style.width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stroke_widths, [2.0, 2.0]);
+
+        let hollow = "<div style='-webkit-text-fill-color: transparent; \
+            -webkit-text-stroke-width: 1.5pt; -webkit-text-stroke-color: black'>outline</div>";
+        let hollow_list = book(hollow, 220.0, 100.0)
+            .display_list(0, &PageOptions::default())
+            .expect("the page exists");
+        assert!(
+            !hollow_list
+                .events()
+                .iter()
+                .any(|event| matches!(event, Event::FillText { .. }))
+        );
+        assert!(
+            hollow_list
+                .events()
+                .iter()
+                .any(|event| matches!(event, Event::StrokeText { .. }))
+        );
+    }
+
+    #[test]
+    fn font_face_unicode_range_and_stretch_select_per_character() {
+        let mut archive = MemoryArchive::new();
+        archive.insert("wide.ttf", ttf_with_advance(800, "Wide"));
+        archive.insert("narrow.ttf", ttf_with_advance(300, "Narrow"));
+        let html = "<style>\
+            @font-face { font-family: 'Sub'; src: url('wide.ttf'); unicode-range: U+0400-04FF; }\
+            @font-face { font-family: 'StretchFam'; src: url('wide.ttf'); font-stretch: normal; }\
+            @font-face { font-family: 'StretchFam'; src: url('narrow.ttf'); font-stretch: condensed; }\
+            </style>\
+            <div style=\"font-family: 'Sub'\">AAAA<span>x</span></div>\
+            <div style=\"font-family: 'Sub'\">&#x0410;&#x0411;&#x0412;&#x0413;<span>y</span></div>\
+            <div style=\"font-family: 'StretchFam'; font-stretch: condensed\">AAAA<span>z</span></div>";
+        let rendered = Book::builder(DocumentFormat::Html)
+            .chapter(HtmlSource::new(html, "one.html"))
+            .resources(Arc::new(archive))
+            .build(&options(220.0, 120.0));
+        let found = page_text(&rendered, 0);
+        let x_of = |label: &str| {
+            found
+                .iter()
+                .find(|(text, ..)| text == label)
+                .map(|(_, x, _)| *x)
+        };
+        assert_eq!(x_of("x"), Some(30), "{found:?}");
+        assert_eq!(x_of("y"), Some(42), "{found:?}");
+        assert_eq!(x_of("z"), Some(22), "{found:?}");
+    }
+
+    #[test]
+    fn cjk_list_counters_render_above_ten() {
+        let html = "<ol start='11' style='list-style-type: cjk-ideographic; \
+            list-style-position: inside'><li>item</li></ol>";
+        let found = text(html, 220.0, 100.0);
+        assert!(
+            found.iter().any(|(piece, ..)| piece.contains("十一")),
+            "{found:?}"
+        );
+    }
 }

@@ -829,12 +829,12 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         let (code, _, err) = exec(&["create", "-o", &unsigned_pdf, &markup]);
         assert_eq!(code, EXIT_OK, "create stderr: {err}");
 
-        // Sign into a separate output file.
+        // Sign into a separate output file (`-P` is PKCS#12 certificate password, `-p` is PDF password).
         let (code, _, err) = exec(&[
             "sign",
             "-s",
             &pfx_path,
-            "-p",
+            "-P",
             "testpass",
             "-o",
             &signed_pdf,
@@ -884,7 +884,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "sign",
             "-s",
             &pfx_path,
-            "-p",
+            "-P",
             "testpass",
             "-o",
             &inplace_pdf,
@@ -1355,5 +1355,263 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             assert_eq!(top_row[10], 0, "{label}: top half must be black");
             assert_eq!(bottom_row[10], 255, "{label}: bottom half must be white");
         }
+    }
+
+    #[test]
+    fn cli_parity_poster_barcode_info_show_validate_and_js_flush() {
+        use rupdf_pdf::interactive::{Appearances, FieldKind, FormEdit};
+        use rupdf_pdf::syntax::write::{WriteOptions, save};
+        use rupdf_pdf::syntax::{Dict, Edit, File, Object, PdfString, Stream};
+
+        let tmp = TempDir::new("cli_parity_wave_c");
+
+        // 1. `poster` default 2-piece split along longer edge and percentage `-m 5%`.
+        let landscape_txt = tmp.file("landscape.txt");
+        let portrait_txt = tmp.file("portrait.txt");
+        let landscape_pdf = tmp.file("landscape.pdf");
+        let portrait_pdf = tmp.file("portrait.pdf");
+        let poster_land = tmp.file("poster_land.pdf");
+        let poster_port = tmp.file("poster_port.pdf");
+
+        fs::write(
+            &landscape_txt,
+            "%%MediaBox 0 0 300 200\n%%Font F1 Helvetica\nBT /F1 14 Tf 20 100 Td (Wide) Tj ET\n",
+        )
+        .expect("write landscape");
+        fs::write(
+            &portrait_txt,
+            "%%MediaBox 0 0 200 400\n%%Font F1 Helvetica\nBT /F1 14 Tf 20 200 Td (Tall) Tj ET\n",
+        )
+        .expect("write portrait");
+        assert_eq!(
+            exec(&["create", "-o", &landscape_pdf, &landscape_txt]).0,
+            EXIT_OK
+        );
+        assert_eq!(
+            exec(&["create", "-o", &portrait_pdf, &portrait_txt]).0,
+            EXIT_OK
+        );
+
+        let (code, out, err) =
+            exec(&["poster", "-m", "5%", "--json", &landscape_pdf, &poster_land]);
+        assert_eq!(code, EXIT_OK, "poster landscape stderr: {err}");
+        let j: Value = serde_json::from_str(&out).expect("poster landscape json");
+        assert_eq!(j["x_divisions"], 2);
+        assert_eq!(j["y_divisions"], 1);
+        assert_eq!(j["output_pages"], 2);
+        assert!((j["overlap_pt"].as_f64().unwrap_or(0.0) - 7.5).abs() < 1e-3);
+
+        let (code, out, err) = exec(&["poster", "--json", &portrait_pdf, &poster_port]);
+        assert_eq!(code, EXIT_OK, "poster portrait stderr: {err}");
+        let j: Value = serde_json::from_str(&out).expect("poster portrait json");
+        assert_eq!(j["x_divisions"], 1);
+        assert_eq!(j["y_divisions"], 2);
+        assert_eq!(j["output_pages"], 2);
+
+        // 2. `barcode` `-c` switch with `-q`, `-t`, positional text, `--content`, and `--stdout`.
+        let bc_png = tmp.file("code128_qt.png");
+        let (code, _, err) = exec(&[
+            "barcode",
+            "-c",
+            "-q",
+            "-t",
+            "-F",
+            "code128",
+            "-o",
+            &bc_png,
+            "MUTOOL-128",
+        ]);
+        assert_eq!(code, EXIT_OK, "barcode -c -q -t stderr: {err}");
+        assert!(fs::read(&bc_png).expect("bc png").starts_with(b"\x89PNG"));
+
+        let bc_content_png = tmp.file("content_qr.png");
+        let (code, _, err) = exec(&[
+            "barcode",
+            "--content",
+            "CONTENT-FLAG",
+            "-F",
+            "qrcode",
+            "-o",
+            &bc_content_png,
+        ]);
+        assert_eq!(code, EXIT_OK, "barcode --content stderr: {err}");
+        let (code, dec_out, err) = exec(&["barcode", "-d", "--json", &bc_content_png]);
+        assert_eq!(code, EXIT_OK, "barcode decode content stderr: {err}");
+        let dec_j: Value = serde_json::from_str(&dec_out).expect("dec json");
+        assert_eq!(dec_j["barcodes"][0]["text"], "CONTENT-FLAG");
+
+        // 3. Build a PDF with nested Form XObject font, outline item, and AcroForm field.
+        let rich_pdf = tmp.file("rich.pdf");
+        let mut edit = Edit::new(&File::empty());
+
+        let mut nested_font = Dict::new();
+        nested_font.set("Type", Object::name("Font"));
+        nested_font.set("Subtype", Object::name("Type1"));
+        nested_font.set("BaseFont", Object::name("Courier"));
+        let nested_font_ref = edit.add(nested_font);
+
+        let mut nested_fonts = Dict::new();
+        nested_fonts.set("FNested", nested_font_ref);
+        let mut nested_res = Dict::new();
+        nested_res.set("Font", nested_fonts);
+
+        let mut form_xobj_dict = Dict::new();
+        form_xobj_dict.set("Type", Object::name("XObject"));
+        form_xobj_dict.set("Subtype", Object::name("Form"));
+        form_xobj_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(100),
+                Object::Int(50),
+            ],
+        );
+        form_xobj_dict.set("Resources", nested_res);
+        let form_xobj_ref = edit.add(Stream::new(
+            form_xobj_dict,
+            b"BT /FNested 12 Tf 5 10 Td (Nested) Tj ET".to_vec(),
+        ));
+
+        let mut top_xobjs = Dict::new();
+        top_xobjs.set("Fm1", form_xobj_ref);
+        let mut top_res = Dict::new();
+        top_res.set("XObject", top_xobjs);
+
+        let content_ref = edit.add(Stream::new(Dict::new(), b"q /Fm1 Do Q".to_vec()));
+        let mut page_dict = Dict::new();
+        page_dict.set("Type", Object::name("Page"));
+        page_dict.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page_dict.set("Resources", top_res);
+        page_dict.set("Contents", content_ref);
+        edit.insert_page(0, page_dict).expect("insert page");
+        let page_ref = edit.file().page(0).expect("page 0").id().expect("page id");
+
+        // Add outline entry pointing to page 1.
+        let outline_item_id = edit.reserve();
+        let outlines_root_id = edit.reserve();
+        let mut item_dict = Dict::new();
+        item_dict.set("Title", PdfString::from_text("Chapter One"));
+        item_dict.set("Parent", outlines_root_id);
+        item_dict.set(
+            "Dest",
+            vec![Object::Reference(page_ref), Object::name("Fit")],
+        );
+        edit.set(outline_item_id, item_dict);
+
+        let mut outlines_dict = Dict::new();
+        outlines_dict.set("Type", Object::name("Outlines"));
+        outlines_dict.set("First", outline_item_id);
+        outlines_dict.set("Last", outline_item_id);
+        outlines_dict.set("Count", 1_i64);
+        edit.set(outlines_root_id, outlines_dict);
+
+        let mut root = edit.file().root();
+        root.set("Outlines", outlines_root_id);
+        if let Some(root_id) = edit
+            .file()
+            .trailer()
+            .get("Root")
+            .and_then(Object::as_reference)
+        {
+            edit.set(root_id, root);
+        }
+
+        // Add an interactive text field on page 0.
+        let mut looks = Appearances::new(rupdf_pdf::resource::LoaderOptions::default());
+        let _field_id = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "customer.email",
+                FieldKind::Text,
+                rupdf_core::Rect::new(10.0, 10.0, 150.0, 30.0),
+                &mut looks,
+            )
+            .expect("create form field");
+        looks.finish(&mut edit).expect("finish appearances");
+
+        save(&edit.commit(), &rich_pdf, &WriteOptions::default()).expect("save rich pdf");
+
+        // `info` finds Courier inside nested Form XObject `/Resources` and `-Z` reports no invoice.
+        let (code, info_json_s, err) = exec(&["info", "--json", &rich_pdf]);
+        assert_eq!(code, EXIT_OK, "info stderr: {err}");
+        let info_j: Value = serde_json::from_str(&info_json_s).expect("info json");
+        assert!(
+            info_j["fonts"]
+                .as_array()
+                .expect("fonts")
+                .iter()
+                .any(|f| f["name"].as_str().unwrap_or("").contains("Courier")),
+            "expected nested Form XObject font Courier in info: {info_json_s}"
+        );
+        let (code, info_z_out, err) = exec(&["info", "-Z", &rich_pdf]);
+        assert_eq!(code, EXIT_OK, "info -Z stderr: {err}");
+        assert!(
+            info_z_out.contains("Invoice: none"),
+            "info -Z: {info_z_out}"
+        );
+
+        // `show outline` prints human-readable `Chapter One -> page 1` without `Some(...)` Debug output.
+        let (code, outline_out, err) = exec(&["show", &rich_pdf, "outline"]);
+        assert_eq!(code, EXIT_OK, "show outline stderr: {err}");
+        assert!(
+            outline_out.contains("Chapter One -> page 1") && !outline_out.contains("Some("),
+            "unexpected outline text: {outline_out:?}"
+        );
+
+        // `show form` lists `customer.email`, and `show -L` lists object lengths.
+        let (code, form_out, err) = exec(&["show", &rich_pdf, "form"]);
+        assert_eq!(code, EXIT_OK, "show form stderr: {err}");
+        assert!(
+            form_out.contains("customer.email"),
+            "show form out: {form_out:?}"
+        );
+
+        let (code, len_out, err) = exec(&["show", "-L", "-r", &rich_pdf]);
+        assert_eq!(code, EXIT_OK, "show -L -r stderr: {err}");
+        assert!(len_out.contains("bytes"), "show -L out: {len_out:?}");
+
+        // 4. `validate` plain-text output prints human-readable violations.
+        let (code, val_txt, _) = exec(&["validate", "--pdfa", "2u", &rich_pdf]);
+        assert_eq!(code, EXIT_CHECK_FAILED);
+        assert!(
+            val_txt.contains("invalid:") && val_txt.contains("Conformance violations"),
+            "validate text: {val_txt:?}"
+        );
+
+        // 5. `run` JS `validate(doc, "pdfa-2u")` (`WRT-07`) and flushing `print()` before throw.
+        let (code, js_out, js_err) = exec(&[
+            "run",
+            "-e",
+            "var d = PDFDocument.openDocument(scriptArgs[0]); \
+             var r1 = d.validate(); \
+             var r2 = validate(d, 'pdfa-2u'); \
+             print('OK=' + r1.valid + ',A2U=' + r2.valid + ',N=' + r2.violationCount);",
+            &rich_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "run validate stderr: {js_err}");
+        assert!(
+            js_out.contains("OK=true,A2U=false") && !js_out.contains("N=0"),
+            "run validate stdout: {js_out:?}"
+        );
+
+        let (code, partial_out, throw_err) = exec(&[
+            "run",
+            "-e",
+            "print('BEFORE_THROW_LINE'); throw new Error('boom');",
+        ]);
+        assert_ne!(code, EXIT_OK);
+        assert!(
+            partial_out.contains("BEFORE_THROW_LINE"),
+            "print() output before throw must be flushed: out={partial_out:?}, err={throw_err:?}"
+        );
     }
 }

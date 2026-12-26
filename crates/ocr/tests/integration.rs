@@ -772,3 +772,155 @@ fn ocrs_engine_public_api_and_engine_option_parsing() {
         other => panic!("expected ModelNotFound, got {other:?}"),
     }
 }
+
+#[test]
+fn default_ocr_options_do_not_double_existing_searchable_text() {
+    let font = make_distinct_ttf_font();
+    let engine = TemplateOcrEngine::from_font(&font, "HELOT12").expect("templates");
+
+    // A page that ALREADY contains real searchable native text ("HELLO LOT") and no scanned images.
+    let page_bounds = Rect::new(0.0, 0.0, 320.0, 140.0);
+    let mut builder = DisplayList::builder(page_bounds);
+    builder.push(build_text_event(
+        &font,
+        "HELLO LOT",
+        24.0,
+        Point::new(24.0, 70.0),
+    ));
+    let searchable_page = Arc::new(builder.finish());
+
+    let res = rupdf_ocr::ocr_display_list(
+        0,
+        Arc::clone(&searchable_page),
+        &engine,
+        &OcrOptions::default(),
+        Some(&font),
+    )
+    .expect("ocr_display_list succeeds");
+
+    assert_eq!(res.decision, PageOcrDecision::Skip);
+    assert!(res.result.is_none());
+
+    let extracted = TextPage::from_display_list(
+        &res.ocr_display_list,
+        &StextOptions::default(),
+        &CancelToken::new(),
+    )
+    .expect("extract text");
+    let text = extracted
+        .flatten(&rupdf_stext::FlattenOptions::default())
+        .text;
+    assert_eq!(
+        text.matches("HELLO").count(),
+        1,
+        "doubled text in: {text:?}"
+    );
+    assert_eq!(text.matches("LOT").count(), 1, "doubled text in: {text:?}");
+}
+
+#[test]
+fn multi_language_eng_plus_deu_evaluates_both_bundles_and_reports_missing_language() {
+    let to_le = |s: &[f32]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+    let make_bundle = |lang: &str, token: &str, logit_margin: f32| -> (Vec<u8>, Vec<u8>) {
+        // 3 classes: 0 = blank, 1 = token (driven to `logit_margin`), 2 = other (`0.0`).
+        let conv_w = to_le(&[0.0_f32, 0.0]);
+        let conv_b = to_le(&[1.0_f32, 0.0]);
+        let fc_w = to_le(&[0.0_f32, 0.0, logit_margin, 0.0, 0.0, 0.0]);
+        let weights = serialize_safetensors(
+            &[
+                SafetensorsEntry {
+                    name: "c.w",
+                    dtype: TensorDType::F32,
+                    shape: &[2, 1, 1, 1],
+                    bytes: &conv_w,
+                },
+                SafetensorsEntry {
+                    name: "c.b",
+                    dtype: TensorDType::F32,
+                    shape: &[2],
+                    bytes: &conv_b,
+                },
+                SafetensorsEntry {
+                    name: "fc.w",
+                    dtype: TensorDType::F32,
+                    shape: &[3, 2],
+                    bytes: &fc_w,
+                },
+            ],
+            &BTreeMap::new(),
+        )
+        .expect("safetensors");
+        let digest = sha256_hex(&weights);
+        let manifest = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "synth-{lang}",
+                "license": "Apache-2.0",
+                "languages": ["{lang}"],
+                "recognizer": {{
+                    "weights_file": "rec.safetensors",
+                    "sha256": "{digest}",
+                    "input_height": 4,
+                    "input_width": 8,
+                    "input_channels": 1,
+                    "alphabet": ["", "{token}", "?"],
+                    "blank_index": 0,
+                    "layers": [
+                        {{"type": "conv2d", "weight": "c.w", "bias": "c.b"}},
+                        {{"type": "relu"}},
+                        {{"type": "adaptive_avg_pool_2d", "output_size": [1, 3]}},
+                        {{"type": "flatten_to_sequence"}},
+                        {{"type": "linear", "weight": "fc.w"}}
+                    ]
+                }}
+            }}"#
+        );
+        (manifest.into_bytes(), weights)
+    };
+
+    // `eng` has low confidence (`logit_margin = 0.4` -> softmax ~ 0.43), while `deu` has high
+    // confidence (`logit_margin = 6.0` -> softmax ~ 0.995) emitting "UE".
+    let (eng_manifest, eng_weights) = make_bundle("eng", "E", 0.4);
+    let (deu_manifest, deu_weights) = make_bundle("deu", "U", 6.0);
+
+    let mut mem = MemoryModelSource::new("multi-lang");
+    mem.insert("eng/manifest.json", eng_manifest.clone());
+    mem.insert("eng/rec.safetensors", eng_weights.clone());
+    mem.insert("deu/manifest.json", deu_manifest);
+    mem.insert("deu/rec.safetensors", deu_weights);
+
+    let mut store = ModelStore::new();
+    store.add_source(Arc::new(mem));
+    let engine = NeuralOcrEngine::new(store);
+
+    let font = make_distinct_ttf_font();
+    let dl = make_scanned_page(&font, "O", Rect::new(0.0, 0.0, 120.0, 60.0), 72.0);
+    let mut ropts = RenderOptions::for_resolution(72.0);
+    ropts.space = ColorSpace::device_gray();
+    ropts.splitting = Splitting::Whole;
+    let pixmap = Renderer::new(ropts).render(&dl).expect("pixmap");
+
+    let mut opts = OcrOptions::for_language("eng+deu").expect("eng+deu");
+    opts.deskew = DeskewMode::Off;
+    opts.orientation = OrientationMode::Keep;
+    let res = engine
+        .recognize_pixmap(&pixmap, &opts)
+        .expect("multi-lang ocr");
+    assert_eq!(res.plain_text(), "U");
+    assert_eq!(
+        res.blocks[0].lines[0].language.as_deref(),
+        Some("de"),
+        "winning line should record German BCP 47 tag"
+    );
+
+    // Requesting `eng+fra` when `fra` is missing must report `fra` rather than silently using `eng`.
+    let missing_opts = OcrOptions::for_language("eng+fra").expect("eng+fra");
+    let err = engine
+        .recognize_pixmap(&pixmap, &missing_opts)
+        .expect_err("missing fra must fail");
+    assert!(
+        matches!(err, OcrError::ModelNotInstalled { ref language, .. } if language == "fra"),
+        "unexpected error: {err:?}"
+    );
+}

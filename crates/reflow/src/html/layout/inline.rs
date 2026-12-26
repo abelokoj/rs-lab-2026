@@ -14,11 +14,12 @@ use super::{
 };
 use crate::html::boxes::{BoxId, BoxKind, InlineItem, Paragraph, is_ideographic};
 use crate::html::css::{
-    Clear, FontCaps, Hyphens, Overflow, OverflowWrap, Position, Sides, Style, TabSize, TextAlign,
-    TextAlignLast, TextOrientation, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
+    Clear, FontCaps, Hyphens, Leading, LineHeight, Overflow, OverflowWrap, Position, Sides, Style,
+    TabSize, TextAlign, TextAlignLast, TextOrientation, UnicodeBidi, VerticalAlign, WhiteSpace,
+    WordBreak,
 };
 use crate::html::dom::NodeId;
-use crate::html::resource::Fonts;
+use crate::html::resource::{ChosenFont, Fonts};
 
 /// Longest word that is hyphenated, in bytes.
 const MAX_WORD: usize = 128;
@@ -1256,7 +1257,11 @@ impl LineRun {
                 PieceKind::Run(run) => {
                     let font = &shaped.runs[run].font;
                     let is_own = info.font.as_ref().is_some_and(|own| own.id() == font.id());
-                    let is_normal = info.style.line_height == crate::html::css::LineHeight::Normal;
+                    let is_normal = match info.style.leading {
+                        Leading::Auto => info.style.line_height == LineHeight::Normal,
+                        Leading::Exact => false,
+                        Leading::Height(height) => height == LineHeight::Normal,
+                    };
                     if !is_own && is_normal {
                         let (ascent, descent, natural) = heights(font);
                         let size = info.style.font_size;
@@ -1551,11 +1556,11 @@ impl Shaped {
     /// Shapes a paragraph whose elements have the given styles.
     fn new(paragraph: &Paragraph, styles: Vec<Arc<Style>>, fonts: &Fonts) -> Self {
         let text: Arc<str> = Arc::from(paragraph.text.as_str());
-        let mut chosen: Vec<Arc<[Font]>> = Vec::with_capacity(styles.len());
+        let mut chosen: Vec<Arc<[ChosenFont]>> = Vec::with_capacity(styles.len());
         let mut spans: Vec<SpanInfo> = Vec::with_capacity(styles.len());
         for (span, style) in paragraph.spans.iter().zip(styles) {
             let own = fonts.choose(&style);
-            let info = SpanInfo::new(span, style, own.first(), &spans);
+            let info = SpanInfo::new(span, style, own.first().map(|cf| &cf.font), &spans);
             spans.push(info);
             chosen.push(own);
         }
@@ -1674,7 +1679,10 @@ impl SpanInfo {
         let (ascent, descent, natural) = font.map_or((0.8, 0.2, 1.2), heights);
         let size = style.font_size;
         let (ascent, descent) = (ascent * size, descent * size);
-        let leading = style.line_height_with(natural) - ascent - descent;
+        let leading = match style.leading {
+            Leading::Exact if style.line_height == LineHeight::Normal => 0.0,
+            _ => style.line_height_with(natural) - ascent - descent,
+        };
         let (above, below) = (ascent + leading / 2.0, descent + leading / 2.0);
         let parent = span.parent.and_then(|parent| outer.get(parent));
         let mut raised = 0.0;
@@ -1824,7 +1832,7 @@ struct Shaper<'s> {
     text: &'s str,
     fonts: &'s Fonts,
     /// The fonts of each element.
-    chosen: Vec<Arc<[Font]>>,
+    chosen: Vec<Arc<[ChosenFont]>>,
     atoms: Vec<Atom>,
     glyphs: Vec<ShapedGlyph>,
     runs: Vec<Run>,
@@ -1834,7 +1842,7 @@ struct Shaper<'s> {
 #[derive(Clone, Copy, PartialEq)]
 struct Segment {
     level: u8,
-    font: usize,
+    font: Option<usize>,
     is_upright: bool,
 }
 
@@ -1867,13 +1875,17 @@ impl Shaper<'_> {
                 }
                 // The width of a space, which `tab-size` counts.
                 let width = match kind {
-                    AtomKind::Tab => fonts.first().map_or(0.0, |font| {
-                        let space = font.glyph_for_char(' ');
-                        let em = space.map_or(0.25, |glyph| {
-                            font.advance(glyph, rupdf_font::WritingMode::Horizontal)
-                        });
-                        em * style.font_size
-                    }),
+                    AtomKind::Tab => fonts
+                        .iter()
+                        .find(|cf| cf.covers(' '))
+                        .or_else(|| fonts.first())
+                        .map_or(0.0, |cf| {
+                            let space = cf.font.glyph_for_char(' ');
+                            let em = space.map_or(0.25, |glyph| {
+                                cf.font.advance(glyph, rupdf_font::WritingMode::Horizontal)
+                            });
+                            em * style.font_size
+                        }),
                     _ => 0.0,
                 };
                 self.atoms.push(Atom {
@@ -1888,10 +1900,7 @@ impl Shaper<'_> {
             }
             let own_font = match &open {
                 Some((_, segment)) if follows_font(c) => segment.font,
-                _ => fonts
-                    .iter()
-                    .position(|font| font.glyph_for_char(c).is_some())
-                    .unwrap_or(0),
+                _ => fonts.iter().position(|cf| cf.covers(c)),
             };
             let segment = Segment {
                 level,
@@ -1929,10 +1938,14 @@ impl Shaper<'_> {
         source: Option<(NodeId, usize, usize)>,
     ) {
         let style = &info.style;
-        let Some(font) = self.chosen[span].get(segment.font).cloned() else {
+        let text = self.text.get(start..end).unwrap_or_default();
+        let font = segment
+            .font
+            .and_then(|index| self.chosen[span].get(index).map(|cf| cf.font.clone()))
+            .or_else(|| self.fonts.fallback_font(style, text));
+        let Some(font) = font else {
             return;
         };
-        let text = self.text.get(start..end).unwrap_or_default();
         let is_mirrored = segment.level % 2 == 1;
         let options = shape_options(
             style,
@@ -2044,12 +2057,28 @@ fn shape_options(style: &Style, direction: ShapeDirection) -> ShapeOptions {
 }
 
 /// Shapes the hyphen of a style.
-fn hyphen(style: &Style, fonts: &[Font]) -> Option<Hyphen> {
-    let font = fonts.first()?;
-    let text = match &style.hyphen_text {
-        Some(text) => &**text,
-        None if font.glyph_for_char('\u{2010}').is_some() => "\u{2010}",
-        None => "-",
+fn hyphen(style: &Style, fonts: &[ChosenFont]) -> Option<Hyphen> {
+    let first = fonts.first()?;
+    let (font, text) = match &style.hyphen_text {
+        Some(text) => {
+            let preferred = text
+                .chars()
+                .next()
+                .and_then(|c| fonts.iter().find(|cf| cf.covers(c)))
+                .unwrap_or(first);
+            (&preferred.font, &**text)
+        }
+        None => {
+            if let Some(cf) = fonts.iter().find(|cf| cf.covers('\u{2010}')) {
+                (&cf.font, "\u{2010}")
+            } else if let Some(cf) = fonts.iter().find(|cf| cf.covers('-')) {
+                (&cf.font, "-")
+            } else if first.font.glyph_for_char('\u{2010}').is_some() {
+                (&first.font, "\u{2010}")
+            } else {
+                (&first.font, "-")
+            }
+        }
     };
     let options = shape_options(style, ShapeDirection::LeftToRight);
     let glyphs = shape(font, text, &options);

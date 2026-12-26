@@ -1,5 +1,6 @@
 //! Laying out HTML into areas that the caller chooses one by one.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -8,11 +9,12 @@ use rupdf_core::{CancelToken, Cancelled, Matrix, Point, Rect};
 use rupdf_display::{Device, DeviceError, DisplayList, Layout, ReplayOptions};
 
 use super::HtmlSource;
+use super::boxes::{CellResume, Resume};
 use super::chapter::{Column, Document, ReaderCss};
 use super::css::WritingMode;
 use super::dom::{Dom, NodeId};
-use super::layout::SLACK;
-use super::marks::{Mark, visit_shown};
+use super::layout::{Fragment, FragmentKind, SLACK};
+use super::marks::{Mark, Marks, visit_shown};
 use super::pages::{Cursor, Slice};
 use super::paint::{Painter, View};
 use super::parse;
@@ -140,7 +142,7 @@ struct Flowed {
     /// Length of the lines.
     length: f32,
     /// Where it starts.
-    from: Option<(NodeId, usize)>,
+    from: Option<Resume>,
 }
 
 /// The content of the last area.
@@ -442,26 +444,10 @@ impl Story {
     /// from. `None` if nothing is left.
     fn flow(&mut self, size: (f32, f32)) -> Result<Option<(Arc<Flowed>, Cursor)>, StoryError> {
         let length = |mode: WritingMode| if mode.is_vertical() { size.1 } else { size.0 };
-        let mut from = None;
-        if let Some(known) = &self.flowed {
-            if (known.length - length(known.column.mode)).abs() <= SLACK {
-                return Ok(Some((Arc::clone(known), self.cursor)));
-            }
-            // shortcut: where cells of a table row stand beside each other, what is left of the
-            // later ones is found by the first one that is not finished, so some of their text
-            // may be shown again. Exact once each cell has a place of its own to go on from.
-            from = known.from;
-            if let Some(last) = self.last {
-                let mark = known
-                    .column
-                    .marks
-                    .iter()
-                    .find(|mark| !last.reaches(mark.unit.0, mark.unit.1));
-                let Some(mark) = mark else {
-                    return Ok(None);
-                };
-                from = Some((mark.node, mark.offset));
-            }
+        if let Some(known) = &self.flowed
+            && (known.length - length(known.column.mode)).abs() <= SLACK
+        {
+            return Ok(Some((Arc::clone(known), self.cursor)));
         }
         let numbered = self.numbered.get_or_insert_with(|| {
             let root = self.dom.root();
@@ -475,6 +461,36 @@ impl Story {
                 ),
             }
         });
+        let mut from = None;
+        if let Some(known) = &self.flowed {
+            from.clone_from(&known.from);
+            if let Some(last) = self.last {
+                let mark = known
+                    .column
+                    .marks
+                    .iter()
+                    .find(|mark| !last.reaches(mark.unit.0, mark.unit.1));
+                let Some(mark) = mark else {
+                    return Ok(None);
+                };
+                let mut cells = known
+                    .from
+                    .as_ref()
+                    .map_or_else(HashMap::new, |prev| prev.cells.clone());
+                collect_table_resumes(
+                    &known.column.strip.root,
+                    0.0,
+                    &last,
+                    &numbered.document.dom,
+                    &known.column.marks,
+                    &mut cells,
+                );
+                from = Some(Resume {
+                    main: (mark.node, mark.offset),
+                    cells,
+                });
+            }
+        }
         let layout = Layout {
             width: size.0,
             height: size.1,
@@ -484,7 +500,7 @@ impl Story {
             &numbered.document,
             &self.reader,
             &layout,
-            from,
+            from.as_ref(),
             &self.resources,
             &self.cancel,
         )?;
@@ -587,12 +603,26 @@ impl Story {
             let marks = column.marks.within(node, end);
             let reaches = |slice: &Slice, mark: &Mark| slice.reaches(mark.unit.0, mark.unit.1);
             let was_shown = last.is_some_and(|last| marks.iter().any(|mark| reaches(&last, mark)));
-            let is_rest = placed.flowed.from.is_some_and(|from| {
+            let is_rest = placed.flowed.from.as_ref().is_some_and(|resume| {
                 let first = dom.descendants(node).find(|&inner| {
                     dom.own_text(inner)
                         .is_some_and(|text| !text.trim().is_empty())
                 });
-                node < from.0 && first.is_some_and(|first| (first, 0) < from)
+                if let Some(cell_resume) = resume.cells.get(&node) {
+                    return match cell_resume {
+                        CellResume::Done => true,
+                        CellResume::At { target, cut_top } => {
+                            *cut_top || first.is_some_and(|first| (first, 0) < *target)
+                        }
+                    };
+                }
+                let target = std::iter::successors(dom.parent(node), |&parent| dom.parent(parent))
+                    .find_map(|ancestor| match resume.cells.get(&ancestor) {
+                        Some(CellResume::At { target, .. }) => Some(*target),
+                        _ => None,
+                    })
+                    .unwrap_or(resume.main);
+                node < target.0 && first.is_some_and(|first| (first, 0) < target)
             });
             let Some(&id) = numbered.ids.get(node.index()) else {
                 continue;
@@ -662,6 +692,68 @@ impl Story {
     #[must_use]
     pub fn take_warnings(&self) -> Vec<String> {
         self.resources.diagnostics.take()
+    }
+}
+
+/// Records per-cell progress for table rows that started at or above the end of `last`.
+fn collect_table_resumes(
+    fragment: &Fragment,
+    y: f32,
+    last: &Slice,
+    dom: &Dom,
+    marks: &Marks,
+    cells: &mut HashMap<NodeId, CellResume>,
+) {
+    match &fragment.kind {
+        FragmentKind::Table(parts) => {
+            let header_end = parts.header.unwrap_or(0.0);
+            for child in &fragment.children {
+                if parts.header.is_some() && child.y + child.fragment.height <= header_end + SLACK {
+                    continue;
+                }
+                let cell_top = y + child.y;
+                collect_table_resumes(&child.fragment, cell_top, last, dom, marks, cells);
+                let started = cell_top < last.main.bottom - SLACK
+                    || child
+                        .fragment
+                        .node
+                        .is_some_and(|node| cells.contains_key(&node));
+                if !started {
+                    continue;
+                }
+                let Some(cell_node) = child.fragment.node else {
+                    continue;
+                };
+                let end = dom.following_outside(cell_node, NodeId::DOCUMENT);
+                let next_mark = marks
+                    .within(cell_node, end)
+                    .iter()
+                    .find(|mark| !last.reaches(mark.unit.0, mark.unit.1));
+                let state = match next_mark {
+                    Some(mark) => {
+                        let cut_top = cell_top < last.main.bottom - SLACK
+                            || matches!(
+                                cells.get(&cell_node),
+                                Some(CellResume::At { cut_top: true, .. })
+                            );
+                        CellResume::At {
+                            target: (mark.node, mark.offset),
+                            cut_top,
+                        }
+                    }
+                    None => CellResume::Done,
+                };
+                cells.insert(cell_node, state);
+            }
+        }
+        FragmentKind::Flow | FragmentKind::Items => {
+            for child in &fragment.children {
+                if !matches!(child.fragment.kind, FragmentKind::Line(_)) {
+                    collect_table_resumes(&child.fragment, y + child.y, last, dom, marks, cells);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -815,5 +907,51 @@ mod tests {
             story.place(Rect::new(0.0, 0.0, 0.0, 0.0)),
             Err(StoryError::InvalidArea)
         ));
+    }
+
+    #[test]
+    fn table_row_splits_across_varying_widths_without_loss_or_duplication() {
+        let html = "<table><tr>\
+            <td>c1w1 c1w2 c1w3 c1w4 c1w5 c1w6</td>\
+            <td>c2w1</td>\
+            <td>c3w1 c3w2 c3w3 c3w4 c3w5 c3w6 c3w7 c3w8</td>\
+            </tr></table>";
+        let mut story = story(html);
+        let areas = [
+            Rect::new(0.0, 0.0, 90.0, 22.0),
+            Rect::new(0.0, 0.0, 150.0, 22.0),
+            Rect::new(0.0, 0.0, 240.0, 120.0),
+            Rect::new(0.0, 0.0, 260.0, 120.0),
+        ];
+        let mut words = Vec::new();
+        for area in areas {
+            if story.is_finished() {
+                break;
+            }
+            story.place(area).expect("valid area");
+            for (span, _, _) in drawn(&story) {
+                for word in span.split_whitespace() {
+                    words.push(word.to_owned());
+                }
+            }
+            story.advance();
+        }
+        assert!(story.is_finished(), "story should finish: {words:?}");
+        let expected = [
+            "c1w1", "c1w2", "c1w3", "c1w4", "c1w5", "c1w6", "c2w1", "c3w1", "c3w2", "c3w3", "c3w4",
+            "c3w5", "c3w6", "c3w7", "c3w8",
+        ];
+        for token in expected {
+            let count = words.iter().filter(|word| word.as_str() == token).count();
+            assert_eq!(
+                count, 1,
+                "token {token} appeared {count} times in {words:?}"
+            );
+        }
+        assert_eq!(
+            words.len(),
+            expected.len(),
+            "unexpected tokens in {words:?}"
+        );
     }
 }

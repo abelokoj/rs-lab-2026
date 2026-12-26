@@ -8,12 +8,14 @@ use rupdf_core::DocumentFormat;
 use rupdf_core::xml::{Document, Node, escape_attribute};
 use rupdf_display::{MetadataKey, PagedDocument};
 
-use super::super::markup::{self, Css, Pt, address, font_family, identifier, push_text, squeeze};
+use super::super::markup::{
+    self, Css, Pt, address, font_family, identifier, length, push_text, squeeze,
+};
 use super::super::math::omml_to_mathml;
 use super::super::package::{Package, Relationships, related};
 use super::{
-    MAX_DEPTH, Theme, alpha_label, apply_shade, apply_tint, attr_local, emu_to_pt, format_rgb,
-    half_pt, ooxml_metadata, parse_hex_rgb, roman, twips_to_pt,
+    MAX_DEPTH, Theme, alpha_label, apply_shade, apply_tint, attr_local, attr_rel_id, emu_to_pt,
+    format_rgb, half_pt, ooxml_metadata, parse_hex_rgb, roman, twips_to_pt,
 };
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
 use crate::{OpenOptions, ReflowError};
@@ -54,10 +56,13 @@ div.textbox { border: 0.75pt solid #888; padding: 4pt 6pt; margin: 4pt 0; backgr
 ins.tracked { color: #0a6640; text-decoration: underline; }
 del.tracked { color: #b00020; text-decoration: line-through; }
 span.comment-ref { font-size: 0.75em; vertical-align: super; color: #7a5200; }
+span.tab-leader { display: inline-block; min-width: 28pt; margin: 0 3pt; }
 a.note-ref { text-decoration: none; }
+header.docx-header { border-bottom: 0.5pt solid #d0d0d0; margin-bottom: 10pt; padding-bottom: 4pt; font-size: 9.5pt; color: #444; }
+footer.docx-footer { border-top: 0.5pt solid #d0d0d0; margin-top: 12pt; padding-top: 4pt; font-size: 9.5pt; color: #444; }
 div.notes-section { border-top: 0.75pt solid #888; margin-top: 12pt; padding-top: 6pt; font-size: 9.5pt; }";
 
-/// Opens a `DOCX` document with default settings (tracked changes accepted).
+/// Opens a `DOCX` document using [`OpenOptions::office`] settings.
 ///
 /// # Errors
 ///
@@ -65,7 +70,12 @@ div.notes-section { border-top: 0.75pt solid #888; margin-top: 12pt; padding-top
 /// [`ReflowError::Unsupported`] for pre-2007 binary `.doc` files, or
 /// [`ReflowError::Corrupt`] if `word/document.xml` is missing or unreadable.
 pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocument>, ReflowError> {
-    open_with(data, &DocxOptions::default(), options)
+    let tracked_changes = match options.office.tracked_changes {
+        crate::TrackedChanges::Accept => TrackedChanges::Accept,
+        crate::TrackedChanges::Reject => TrackedChanges::Reject,
+        crate::TrackedChanges::ShowMarkup => TrackedChanges::Show,
+    };
+    open_with(data, &DocxOptions { tracked_changes }, options)
 }
 
 /// Opens a `DOCX` document with explicit [`DocxOptions`].
@@ -103,9 +113,25 @@ pub fn open_with(
     let numbering_path = related(&rels, "numbering").unwrap_or("word/numbering.xml");
     let numbering = Numbering::read(&package, numbering_path);
 
-    let footnotes = read_notes(&package, related(&rels, "footnotes"), "footnote");
-    let endnotes = read_notes(&package, related(&rels, "endnotes"), "endnote");
-    let comments = read_notes(&package, related(&rels, "comments"), "comment");
+    let settings_path = related(&rels, "settings").unwrap_or("word/settings.xml");
+    let doc_settings = DocSettings::read(&package, settings_path);
+
+    let footnotes = read_notes(
+        &package,
+        related(&rels, "footnotes").or(Some("word/footnotes.xml")),
+        "footnote",
+    );
+    let endnotes = read_notes(
+        &package,
+        related(&rels, "endnotes").or(Some("word/endnotes.xml")),
+        "endnote",
+    );
+    let comments = read_notes(
+        &package,
+        related(&rels, "comments").or(Some("word/comments.xml")),
+        "comment",
+    );
+    let include_comments = options.office.include_comments && comments.doc.is_some();
 
     let metadata = ooxml_metadata(&package);
     let title = metadata
@@ -118,11 +144,15 @@ pub fn open_with(
         .find(|(k, _)| *k == MetadataKey::Language)
         .map(|(_, v)| v.as_str());
 
-    // Split body elements into sections at paragraph-level `w:sectPr`, ending with `body/w:sectPr`.
+    // Flatten top-level structural wrappers (`w:customXml`, `w:sdt`, `w:smartTag`,
+    // `mc:AlternateContent`) so section breaks inside wrapped paragraphs split cleanly.
+    let mut flat_body_nodes: Vec<Node<'_>> = Vec::new();
+    flatten_body_wrappers(body, &mut flat_body_nodes, 0);
+
     let body_sect = body.child("sectPr");
-    let mut sections: Vec<(Vec<Node<'_>>, Option<Node<'_>>)> = Vec::new();
+    let mut raw_sections: Vec<(Vec<Node<'_>>, Option<Node<'_>>)> = Vec::new();
     let mut current: Vec<Node<'_>> = Vec::new();
-    for child in body.elements() {
+    for child in flat_body_nodes {
         if child.matches("sectPr") {
             continue;
         }
@@ -133,26 +163,31 @@ pub fn open_with(
         };
         current.push(child);
         if let Some(sect) = para_sect {
-            sections.push((std::mem::take(&mut current), Some(sect)));
+            raw_sections.push((std::mem::take(&mut current), Some(sect)));
         }
     }
-    if !current.is_empty() || sections.is_empty() {
-        sections.push((current, body_sect));
+    if !current.is_empty() || raw_sections.is_empty() {
+        raw_sections.push((current, body_sect));
     }
 
-    // Collect bookmark names -> section path so cross-section internal links work.
+    // Resolve section header/footer inheritance, page numbering, and continuous section grouping.
+    let chapter_plans = plan_chapters(&raw_sections, &rels);
+
+    // Collect bookmark names -> chapter path so cross-section internal links work.
     let mut bookmarks: HashMap<String, String> = HashMap::new();
-    for (sec_idx, (nodes, _)) in sections.iter().enumerate() {
-        let path = format!("text/sec{sec_idx}.xhtml");
-        for &node in nodes {
-            for bm in node.find_all("bookmarkStart") {
-                if let Some(name) = attr_local(bm, "name")
-                    && !name.is_empty()
-                    && !name.starts_with("_GoBack")
-                {
-                    bookmarks.entry(name.to_owned()).or_insert_with(|| {
-                        format!("{}#{}", address(&path), identifier("bm-", name))
-                    });
+    for (chap_idx, plan) in chapter_plans.iter().enumerate() {
+        let path = format!("text/sec{chap_idx}.xhtml");
+        for seg in &plan.segments {
+            for &node in &seg.nodes {
+                for bm in node.find_all("bookmarkStart") {
+                    if let Some(name) = attr_local(bm, "name")
+                        && !name.is_empty()
+                        && !name.starts_with("_GoBack")
+                    {
+                        bookmarks.entry(name.to_owned()).or_insert_with(|| {
+                            format!("{}#{}", address(&path), identifier("bm-", name))
+                        });
+                    }
                 }
             }
         }
@@ -164,7 +199,9 @@ pub fn open_with(
     let mut used_comments: Vec<String> = Vec::new();
     let mut toc: Vec<TocEntry> = Vec::new();
     let mut heading_id = 0_usize;
-    let mut chapters: Vec<Chapter> = Vec::with_capacity(sections.len() + 1);
+    let mut chapters: Vec<Chapter> = Vec::with_capacity(chapter_plans.len() + 1);
+
+    let total_estimated_pages = chapter_plans.len().max(1);
 
     let mut ctx = RenderCtx {
         package: &package,
@@ -174,6 +211,10 @@ pub fn open_with(
         numbering: &numbering,
         bookmarks: &bookmarks,
         tracked: docx_options.tracked_changes,
+        include_comments,
+        in_deleted_block: false,
+        cell_override: None,
+        page_fields: None,
         counters: &mut counters,
         used_footnotes: &mut used_footnotes,
         used_endnotes: &mut used_endnotes,
@@ -183,16 +224,84 @@ pub fn open_with(
         blocks_left: MAX_BLOCKS,
     };
 
-    for (sec_idx, (nodes, sect_pr)) in sections.into_iter().enumerate() {
-        let path = format!("text/sec{sec_idx}.xhtml");
-        let page_css = build_section_css(&package, &rels, sect_pr);
-        let is_rtl = sect_pr.is_some_and(|s| s.child("bidi").is_some());
-        let body_attr = if is_rtl { " dir=\"rtl\"" } else { "" };
+    for (chap_idx, plan) in chapter_plans.into_iter().enumerate() {
+        let path = format!("text/sec{chap_idx}.xhtml");
+        let page_fields = PageFieldInfo {
+            page_num: plan.page_start,
+            total_pages: total_estimated_pages.max(plan.page_start),
+            num_fmt: plan.pg_num_fmt.clone(),
+        };
+
+        let active_first_header = if plan.title_pg {
+            plan.hf.header_first.as_deref()
+        } else {
+            plan.hf.header_default.as_deref()
+        };
+        let active_first_footer = if plan.title_pg {
+            plan.hf.footer_first.as_deref()
+        } else {
+            plan.hf.footer_default.as_deref()
+        };
 
         let mut html_body = String::new();
-        for node in nodes {
-            ctx.render_block(node, &path, &mut html_body, 0);
+        let mut rendered_rich_header = false;
+        if let Some(hdr_path) = active_first_header {
+            let hdr_html = render_header_footer_rich(&mut ctx, hdr_path, &path, &page_fields);
+            if !hdr_html.is_empty() {
+                let _ = write!(
+                    html_body,
+                    "<header class=\"docx-header\">{hdr_html}</header>"
+                );
+                rendered_rich_header = true;
+            }
         }
+
+        ctx.page_fields = Some(page_fields.clone());
+        for seg in &plan.segments {
+            if let Some((col_num, col_gap, col_sep)) = seg.columns {
+                let mut col_css = Css::default();
+                col_css.set("column-count", col_num);
+                col_css.set("column-gap", Pt(col_gap));
+                if col_sep {
+                    col_css.set("column-rule", "0.5pt solid #888888");
+                }
+                let _ = write!(
+                    html_body,
+                    "<div class=\"sect-cols\"{}>",
+                    col_css.attribute()
+                );
+                for &node in &seg.nodes {
+                    ctx.render_block(node, &path, &mut html_body, 0);
+                }
+                html_body.push_str("</div>");
+            } else {
+                for &node in &seg.nodes {
+                    ctx.render_block(node, &path, &mut html_body, 0);
+                }
+            }
+        }
+        ctx.page_fields = None;
+
+        let mut rendered_rich_footer = false;
+        if let Some(ftr_path) = active_first_footer {
+            let ftr_html = render_header_footer_rich(&mut ctx, ftr_path, &path, &page_fields);
+            if !ftr_html.is_empty() {
+                let _ = write!(
+                    html_body,
+                    "<footer class=\"docx-footer\">{ftr_html}</footer>"
+                );
+                rendered_rich_footer = true;
+            }
+        }
+
+        let page_css = build_chapter_page_css(
+            &package,
+            &plan,
+            &doc_settings,
+            rendered_rich_header,
+            rendered_rich_footer,
+        );
+        let body_attr = if plan.is_rtl { " dir=\"rtl\"" } else { "" };
 
         let mut source = HtmlSource::xhtml(
             markup::document(title, language, body_attr, &html_body),
@@ -206,7 +315,7 @@ pub fn open_with(
         chapters.push(Chapter::new(source));
     }
 
-    // Append footnotes, endnotes, and comments as a dedicated notes chapter when referenced.
+    // Append footnotes, endnotes, and (when enabled) comments as a dedicated notes chapter.
     if let Some(notes_chapter) =
         build_notes_chapter(&mut ctx, &footnotes, &endnotes, &comments, title, language)
     {
@@ -223,8 +332,108 @@ pub fn open_with(
     Ok(Arc::new(builder.build(options)))
 }
 
+fn flatten_body_wrappers<'doc>(parent: Node<'doc>, out: &mut Vec<Node<'doc>>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    for child in parent.elements() {
+        match child.local_name() {
+            "customXml" => {
+                for sub in child.elements() {
+                    if !sub.matches("customXmlPr") {
+                        flatten_single_body_node(sub, out, depth + 1);
+                    }
+                }
+            }
+            "sdt" => {
+                if let Some(content) = child.child("sdtContent") {
+                    flatten_body_wrappers(content, out, depth + 1);
+                }
+            }
+            "smartTag" => {
+                for sub in child.elements() {
+                    if !sub.matches("smartTagPr") {
+                        flatten_single_body_node(sub, out, depth + 1);
+                    }
+                }
+            }
+            "AlternateContent" => {
+                if let Some(branch) = choose_docx_mc_branch(child) {
+                    flatten_body_wrappers(branch, out, depth + 1);
+                }
+            }
+            _ => out.push(child),
+        }
+    }
+}
+
+fn flatten_single_body_node<'doc>(node: Node<'doc>, out: &mut Vec<Node<'doc>>, depth: usize) {
+    match node.local_name() {
+        "customXml" | "sdt" | "smartTag" | "AlternateContent" => {
+            if node.matches("sdt") {
+                if let Some(c) = node.child("sdtContent") {
+                    flatten_body_wrappers(c, out, depth + 1);
+                }
+            } else if node.matches("AlternateContent") {
+                if let Some(b) = choose_docx_mc_branch(node) {
+                    flatten_body_wrappers(b, out, depth + 1);
+                }
+            } else {
+                flatten_body_wrappers(node, out, depth + 1);
+            }
+        }
+        _ => out.push(node),
+    }
+}
+
+fn choose_docx_mc_branch(ac: Node<'_>) -> Option<Node<'_>> {
+    let choice = ac.child("Choice");
+    let fallback = ac.child("Fallback");
+    if let Some(ch) = choice {
+        let has_unsupported = ch.find_all("graphicData").any(|gd| {
+            let uri = attr_local(gd, "uri").unwrap_or_default();
+            uri.contains("/diagram")
+                || uri.contains("/model3d")
+                || uri.contains("/activeX")
+                || uri.contains("/ink")
+        });
+        let has_supported = ch.find("txbxContent").is_some()
+            || ch.find("blip").is_some()
+            || ch.find("wsp").is_some()
+            || ch.find("wgp").is_some()
+            || ch.find("imagedata").is_some()
+            || ch.child("p").is_some()
+            || ch.child("tbl").is_some()
+            || ch.child("r").is_some();
+        if has_supported && (!has_unsupported || fallback.is_none()) {
+            return Some(ch);
+        }
+    }
+    fallback.or(choice)
+}
+
+#[derive(Debug, Default)]
+struct DocSettings {
+    even_and_odd_headers: bool,
+}
+
+impl DocSettings {
+    fn read(package: &Package, path: &str) -> Self {
+        let Some(doc) = package.xml(path) else {
+            return Self::default();
+        };
+        let Some(root) = doc.root() else {
+            return Self::default();
+        };
+        let even_and_odd_headers = root.child("evenAndOddHeaders").is_some_and(on_off);
+        Self {
+            even_and_odd_headers,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Styles & Inheritance
+// Styles, Tab Stops & Conditional Table Styles (`REF-06`, `REF-17`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
@@ -339,6 +548,22 @@ impl RunStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabLeader {
+    None,
+    Dot,
+    Hyphen,
+    Underscore,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TabStop {
+    align: &'static str,
+    pos_pt: f32,
+    leader: TabLeader,
+    is_clear: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ParaStyle {
     align: Option<&'static str>,
@@ -360,6 +585,7 @@ struct ParaStyle {
     outline_lvl: Option<u8>,
     num_id: Option<String>,
     num_ilvl: Option<usize>,
+    tabs: Vec<TabStop>,
 }
 
 impl ParaStyle {
@@ -421,6 +647,25 @@ impl ParaStyle {
         if child.num_ilvl.is_some() {
             self.num_ilvl = child.num_ilvl;
         }
+        for &tab in &child.tabs {
+            if tab.is_clear {
+                self.tabs
+                    .retain(|existing| (existing.pos_pt - tab.pos_pt).abs() > 0.5);
+            } else if let Some(slot) = self
+                .tabs
+                .iter_mut()
+                .find(|e| (e.pos_pt - tab.pos_pt).abs() <= 0.5)
+            {
+                *slot = tab;
+            } else {
+                self.tabs.push(tab);
+            }
+        }
+        self.tabs.sort_by(|a, b| {
+            a.pos_pt
+                .partial_cmp(&b.pos_pt)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
     }
 
     fn apply_css(&self, css: &mut Css) {
@@ -509,12 +754,49 @@ impl TableBorders {
 }
 
 #[derive(Debug, Clone, Default)]
+struct TableCondStyle {
+    para: ParaStyle,
+    run: RunStyle,
+    shading: Option<String>,
+    borders: TableBorders,
+    valign: Option<&'static str>,
+}
+
+impl TableCondStyle {
+    fn merge_from(&mut self, child: &Self) {
+        self.para.merge_from(&child.para);
+        self.run.merge_from(&child.run);
+        if child.shading.is_some() {
+            self.shading.clone_from(&child.shading);
+        }
+        self.borders.merge_from(&child.borders);
+        if child.valign.is_some() {
+            self.valign = child.valign;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ResolvedTableStyle {
+    borders: TableBorders,
+    shading: Option<String>,
+    base_para: ParaStyle,
+    base_run: RunStyle,
+    row_band_size: usize,
+    col_band_size: usize,
+    conds: HashMap<String, TableCondStyle>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct StyleDef {
     based_on: Option<String>,
     para: ParaStyle,
     run: RunStyle,
     table_borders: TableBorders,
     table_shading: Option<String>,
+    row_band_size: Option<usize>,
+    col_band_size: Option<usize>,
+    table_conds: HashMap<String, TableCondStyle>,
 }
 
 #[derive(Debug, Default)]
@@ -575,15 +857,37 @@ impl Styles {
                 .child("rPr")
                 .map(|r| parse_rpr(r, theme))
                 .unwrap_or_default();
-            let table_borders = node
-                .child("tblPr")
+
+            let tbl_pr = node.child("tblPr");
+            let tc_pr = node.child("tcPr");
+            let mut table_borders = tbl_pr
                 .and_then(|t| t.child("tblBorders"))
                 .map(|b| parse_table_borders(b, theme))
                 .unwrap_or_default();
-            let table_shading = node
-                .child("tblPr")
+            if let Some(tcb) = tc_pr.and_then(|t| t.child("tcBorders")) {
+                table_borders.merge_from(&parse_table_borders(tcb, theme));
+            }
+            let table_shading = tc_pr
                 .and_then(|t| t.child("shd"))
+                .or_else(|| tbl_pr.and_then(|t| t.child("shd")))
                 .and_then(|s| parse_shading(s, theme));
+            let row_band_size = tbl_pr
+                .and_then(|t| t.child("tblStyleRowBandSize"))
+                .and_then(|n| attr_local(n, "val")?.parse::<usize>().ok())
+                .filter(|&v| v > 0);
+            let col_band_size = tbl_pr
+                .and_then(|t| t.child("tblStyleColBandSize"))
+                .and_then(|n| attr_local(n, "val")?.parse::<usize>().ok())
+                .filter(|&v| v > 0);
+
+            let mut table_conds = HashMap::new();
+            for cond in node.elements().filter(|n| n.matches("tblStylePr")) {
+                let Some(cond_type) = attr_local(cond, "type") else {
+                    continue;
+                };
+                table_conds.insert(cond_type.to_owned(), parse_table_cond(cond, theme));
+            }
+
             styles.by_id.insert(
                 id.to_owned(),
                 StyleDef {
@@ -592,6 +896,9 @@ impl Styles {
                     run,
                     table_borders,
                     table_shading,
+                    row_band_size,
+                    col_band_size,
+                    table_conds,
                 },
             );
         }
@@ -602,9 +909,9 @@ impl Styles {
     fn chain<'a>(&'a self, start: &'a str) -> Vec<&'a StyleDef> {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
-        let mut cursor = Some(start);
+        let mut current_id = Some(start);
         for _ in 0..MAX_STYLE_CHAIN {
-            let Some(id) = cursor else {
+            let Some(id) = current_id else {
                 break;
             };
             if !seen.insert(id) {
@@ -614,7 +921,7 @@ impl Styles {
                 break;
             };
             chain.push(def);
-            cursor = def.based_on.as_deref();
+            current_id = def.based_on.as_deref();
         }
         chain.reverse();
         chain
@@ -643,18 +950,137 @@ impl Styles {
         run
     }
 
-    fn resolve_table(&self, style_id: Option<&str>) -> (TableBorders, Option<String>) {
-        let mut borders = TableBorders::default();
-        let mut shading = None;
+    fn resolve_table(&self, style_id: Option<&str>) -> ResolvedTableStyle {
+        let mut out = ResolvedTableStyle {
+            row_band_size: 1,
+            col_band_size: 1,
+            ..ResolvedTableStyle::default()
+        };
         if let Some(id) = style_id {
             for def in self.chain(id) {
-                borders.merge_from(&def.table_borders);
+                out.borders.merge_from(&def.table_borders);
                 if def.table_shading.is_some() {
-                    shading.clone_from(&def.table_shading);
+                    out.shading.clone_from(&def.table_shading);
+                }
+                out.base_para.merge_from(&def.para);
+                out.base_run.merge_from(&def.run);
+                if let Some(rbs) = def.row_band_size {
+                    out.row_band_size = rbs;
+                }
+                if let Some(cbs) = def.col_band_size {
+                    out.col_band_size = cbs;
+                }
+                for (k, v) in &def.table_conds {
+                    out.conds.entry(k.clone()).or_default().merge_from(v);
                 }
             }
         }
-        (borders, shading)
+        out
+    }
+}
+
+fn parse_table_cond(node: Node<'_>, theme: &Theme) -> TableCondStyle {
+    let para = node
+        .child("pPr")
+        .map(|p| parse_ppr(p, theme))
+        .unwrap_or_default();
+    let run = node
+        .child("rPr")
+        .map(|r| parse_rpr(r, theme))
+        .unwrap_or_default();
+    let tc_pr = node.child("tcPr");
+    let tbl_pr = node.child("tblPr");
+    let shading = tc_pr
+        .and_then(|t| t.child("shd"))
+        .or_else(|| tbl_pr.and_then(|t| t.child("shd")))
+        .and_then(|s| parse_shading(s, theme));
+    let mut borders = tbl_pr
+        .and_then(|t| t.child("tblBorders"))
+        .map(|b| parse_table_borders(b, theme))
+        .unwrap_or_default();
+    if let Some(tcb) = tc_pr.and_then(|t| t.child("tcBorders")) {
+        borders.merge_from(&parse_table_borders(tcb, theme));
+    }
+    let valign = tc_pr
+        .and_then(|t| t.child("vAlign"))
+        .and_then(|n| attr_local(n, "val"))
+        .map(|va| match va {
+            "center" => "middle",
+            "bottom" => "bottom",
+            _ => "top",
+        });
+    TableCondStyle {
+        para,
+        run,
+        shading,
+        borders,
+        valign,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TableLook {
+    first_row: bool,
+    last_row: bool,
+    first_col: bool,
+    last_col: bool,
+    h_band: bool,
+    v_band: bool,
+}
+
+impl Default for TableLook {
+    fn default() -> Self {
+        Self {
+            first_row: true,
+            last_row: false,
+            first_col: true,
+            last_col: false,
+            h_band: true,
+            v_band: false,
+        }
+    }
+}
+
+impl TableLook {
+    fn from_tbl_pr(tbl_pr: Option<Node<'_>>) -> Self {
+        let Some(look) = tbl_pr.and_then(|p| p.child("tblLook")) else {
+            return Self::default();
+        };
+        let mut first_row = false;
+        let mut last_row = false;
+        let mut first_col = false;
+        let mut last_col = false;
+        let mut no_h_band = false;
+        let mut no_v_band = true;
+
+        if let Some(mask) = attr_local(look, "val").and_then(|v| u16::from_str_radix(v, 16).ok()) {
+            first_row = (mask & 0x0020) != 0;
+            last_row = (mask & 0x0040) != 0;
+            first_col = (mask & 0x0080) != 0;
+            last_col = (mask & 0x0100) != 0;
+            no_h_band = (mask & 0x0200) != 0;
+            no_v_band = (mask & 0x0400) != 0;
+        }
+        let flag = |attr: &str, cur: &mut bool| {
+            if let Some(v) = attr_local(look, attr) {
+                *cur = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+            }
+        };
+        flag("firstRow", &mut first_row);
+        flag("lastRow", &mut last_row);
+        flag("firstColumn", &mut first_col);
+        flag("lastColumn", &mut last_col);
+        flag("noHBand", &mut no_h_band);
+        flag("noVBand", &mut no_v_band);
+
+        Self {
+            first_row,
+            last_row,
+            first_col,
+            last_col,
+            h_band: !no_h_band,
+            v_band: !no_v_band,
+        }
     }
 }
 
@@ -852,6 +1278,15 @@ fn highlight_color(name: &str) -> Option<&'static str> {
     })
 }
 
+fn parse_tab_leader(val: Option<&str>) -> TabLeader {
+    match val {
+        Some("dot" | "middleDot" | "heavy") => TabLeader::Dot,
+        Some("hyphen") => TabLeader::Hyphen,
+        Some("underscore") => TabLeader::Underscore,
+        _ => TabLeader::None,
+    }
+}
+
 fn parse_ppr(ppr: Node<'_>, theme: &Theme) -> ParaStyle {
     let mut style = ParaStyle::default();
     if let Some(jc) = ppr.child("jc").and_then(|n| attr_local(n, "val")) {
@@ -946,6 +1381,31 @@ fn parse_ppr(ppr: Node<'_>, theme: &Theme) -> ParaStyle {
             .and_then(|n| attr_local(n, "val"))
             .and_then(|v| v.parse::<usize>().ok())
             .map(|v| v.min(8));
+    }
+    if let Some(tabs) = ppr.child("tabs") {
+        for tab in tabs.elements().filter(|n| n.matches("tab")) {
+            let val = attr_local(tab, "val").unwrap_or("left");
+            if val == "bar" {
+                continue;
+            }
+            let pos_pt = attr_local(tab, "pos")
+                .and_then(|v| v.parse::<f32>().ok())
+                .map_or(0.0, twips_to_pt);
+            let is_clear = val == "clear";
+            let align = match val {
+                "right" | "end" => "right",
+                "center" => "center",
+                "decimal" | "num" => "decimal",
+                _ => "left",
+            };
+            let leader = parse_tab_leader(attr_local(tab, "leader"));
+            style.tabs.push(TabStop {
+                align,
+                pos_pt,
+                leader,
+                is_clear,
+            });
+        }
     }
     style
 }
@@ -1141,123 +1601,381 @@ fn format_number(n: usize, fmt: &str) -> String {
         "lowerLetter" => alpha_label(n, false),
         "upperLetter" => alpha_label(n, true),
         "decimalZero" => format!("{n:02}"),
+        "numberInDash" => format!("- {n} -"),
         "none" => String::new(),
         _ => n.to_string(),
     }
 }
 
+fn css_counter_style(fmt: &str) -> &'static str {
+    match fmt {
+        "lowerRoman" => "lower-roman",
+        "upperRoman" => "upper-roman",
+        "lowerLetter" => "lower-alpha",
+        "upperLetter" => "upper-alpha",
+        "decimalZero" => "decimal-leading-zero",
+        _ => "decimal",
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Section `@page` CSS (page size, margins, headers & footers, columns)
+// Section Inheritance, Continuous Sections & Rich Headers/Footers (`REF-05`, `REF-06`)
 // ---------------------------------------------------------------------------
 
-fn build_section_css(package: &Package, rels: &Relationships, sect_pr: Option<Node<'_>>) -> String {
-    let Some(sect) = sect_pr else {
-        return "@page { size: 612pt 792pt; margin: 72pt; }".to_owned();
-    };
-    let (mut width, mut height) = (612.0_f32, 792.0_f32);
-    if let Some(pg_sz) = sect.child("pgSz") {
-        if let Some(w) = attr_local(pg_sz, "w").and_then(|v| v.parse::<f32>().ok()) {
-            width = twips_to_pt(w).clamp(72.0, 14_400.0);
-        }
-        if let Some(h) = attr_local(pg_sz, "h").and_then(|v| v.parse::<f32>().ok()) {
-            height = twips_to_pt(h).clamp(72.0, 14_400.0);
-        }
-        if attr_local(pg_sz, "orient") == Some("landscape") && width < height {
-            std::mem::swap(&mut width, &mut height);
+#[derive(Debug, Clone, Default)]
+struct InheritedHf {
+    header_default: Option<String>,
+    header_first: Option<String>,
+    header_even: Option<String>,
+    footer_default: Option<String>,
+    footer_first: Option<String>,
+    footer_even: Option<String>,
+}
+
+impl InheritedHf {
+    fn update_from(&mut self, sect: Node<'_>, rels: &Relationships) {
+        for child in sect.elements() {
+            let is_header = child.matches("headerReference");
+            let is_footer = child.matches("footerReference");
+            if !is_header && !is_footer {
+                continue;
+            }
+            let kind = attr_local(child, "type").unwrap_or("default");
+            let Some(rid) = attr_rel_id(child) else {
+                continue;
+            };
+            let Some(rel) = rels.get(rid) else {
+                continue;
+            };
+            if rel.is_external {
+                continue;
+            }
+            let target = Some(rel.target.clone());
+            match (is_header, kind) {
+                (true, "first") => self.header_first = target,
+                (true, "even") => self.header_even = target,
+                (true, _) => self.header_default = target,
+                (false, "first") => self.footer_first = target,
+                (false, "even") => self.footer_even = target,
+                (false, _) => self.footer_default = target,
+            }
         }
     }
+}
 
-    let (mut top, mut right, mut bottom, mut left) = (72.0_f32, 72.0_f32, 72.0_f32, 72.0_f32);
-    if let Some(pg_mar) = sect.child("pgMar") {
-        let get = |name| {
-            attr_local(pg_mar, name)
-                .and_then(|v| v.parse::<f32>().ok())
-                .map(|v| twips_to_pt(v).clamp(0.0, 400.0))
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PageBoxGeom {
+    width: f32,
+    height: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+}
+
+impl Default for PageBoxGeom {
+    fn default() -> Self {
+        Self {
+            width: 612.0,
+            height: 792.0,
+            top: 72.0,
+            right: 72.0,
+            bottom: 72.0,
+            left: 72.0,
+        }
+    }
+}
+
+impl PageBoxGeom {
+    fn from_sect(sect: Option<Node<'_>>) -> Self {
+        let mut g = Self::default();
+        let Some(sect) = sect else {
+            return g;
         };
-        if let Some(v) = get("top") {
-            top = v;
+        if let Some(pg_sz) = sect.child("pgSz") {
+            if let Some(w) = attr_local(pg_sz, "w").and_then(|v| v.parse::<f32>().ok()) {
+                g.width = twips_to_pt(w).clamp(72.0, 14_400.0);
+            }
+            if let Some(h) = attr_local(pg_sz, "h").and_then(|v| v.parse::<f32>().ok()) {
+                g.height = twips_to_pt(h).clamp(72.0, 14_400.0);
+            }
+            if attr_local(pg_sz, "orient") == Some("landscape") && g.width < g.height {
+                std::mem::swap(&mut g.width, &mut g.height);
+            }
         }
-        if let Some(v) = get("right") {
-            right = v;
+        if let Some(pg_mar) = sect.child("pgMar") {
+            let get = |name| {
+                attr_local(pg_mar, name)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .map(|v| twips_to_pt(v).clamp(0.0, 400.0))
+            };
+            if let Some(v) = get("top") {
+                g.top = v;
+            }
+            if let Some(v) = get("right") {
+                g.right = v;
+            }
+            if let Some(v) = get("bottom") {
+                g.bottom = v;
+            }
+            if let Some(v) = get("left") {
+                g.left = v;
+            }
         }
-        if let Some(v) = get("bottom") {
-            bottom = v;
-        }
-        if let Some(v) = get("left") {
-            left = v;
-        }
+        g
     }
 
+    fn same_dimensions(self, other: Self) -> bool {
+        (self.width - other.width).abs() < 1.0 && (self.height - other.height).abs() < 1.0
+    }
+}
+
+struct SectionSegment<'doc> {
+    nodes: Vec<Node<'doc>>,
+    /// `(num_cols, gap_pt, has_separator)` when `num_cols >= 2`.
+    columns: Option<(usize, f32, bool)>,
+}
+
+struct ChapterPlan<'doc> {
+    segments: Vec<SectionSegment<'doc>>,
+    geom: PageBoxGeom,
+    hf: InheritedHf,
+    title_pg: bool,
+    is_rtl: bool,
+    break_kind: Option<String>,
+    page_start: usize,
+    pg_num_fmt: String,
+}
+
+fn parse_section_cols(sect: Option<Node<'_>>) -> Option<(usize, f32, bool)> {
+    let cols = sect?.child("cols")?;
+    let num = attr_local(cols, "num")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| (2..=6).contains(&n))?;
+    let gap = attr_local(cols, "space")
+        .and_then(|v| v.parse::<f32>().ok())
+        .map_or(18.0, twips_to_pt)
+        .clamp(0.0, 144.0);
+    let sep = cols
+        .attr("w:sep")
+        .or_else(|| attr_local(cols, "sep"))
+        .is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        });
+    Some((num, gap, sep))
+}
+
+fn sect_break_type(sect: Option<Node<'_>>) -> Option<&str> {
+    sect?.child("type").and_then(|t| attr_local(t, "val"))
+}
+
+fn plan_chapters<'doc>(
+    raw_sections: &[(Vec<Node<'doc>>, Option<Node<'doc>>)],
+    rels: &Relationships,
+) -> Vec<ChapterPlan<'doc>> {
+    let mut running_hf = InheritedHf::default();
+    let mut next_page_num = 1_usize;
+    let mut running_fmt = String::from("decimal");
+    let mut chapters: Vec<ChapterPlan<'doc>> = Vec::new();
+    let mut prev_type: Option<&str> = None;
+
+    for (idx, (nodes, sect_opt)) in raw_sections.iter().enumerate() {
+        if let Some(sect) = *sect_opt {
+            running_hf.update_from(sect, rels);
+            if let Some(pg_num) = sect.child("pgNumType") {
+                if let Some(fmt) = attr_local(pg_num, "fmt") {
+                    running_fmt = fmt.to_owned();
+                }
+                if let Some(start) =
+                    attr_local(pg_num, "start").and_then(|v| v.parse::<usize>().ok())
+                {
+                    next_page_num = start;
+                }
+            }
+        }
+        let this_type = sect_break_type(*sect_opt);
+        let geom = PageBoxGeom::from_sect(*sect_opt);
+        let columns = parse_section_cols(*sect_opt);
+        let title_pg = sect_opt.is_some_and(|s| s.child("titlePg").is_some_and(on_off));
+        let is_rtl = sect_opt.is_some_and(|s| s.child("bidi").is_some_and(on_off));
+
+        let is_continuous = idx > 0
+            && (this_type == Some("continuous")
+                || (this_type.is_none()
+                    && prev_type == Some("continuous")
+                    && chapters
+                        .last()
+                        .is_some_and(|last| last.geom.same_dimensions(geom))));
+
+        if is_continuous && let Some(last) = chapters.last_mut() {
+            last.hf = running_hf.clone();
+            last.title_pg |= title_pg;
+            last.segments.push(SectionSegment {
+                nodes: nodes.clone(),
+                columns,
+            });
+        } else {
+            let page_start = next_page_num;
+            next_page_num = next_page_num.saturating_add(1);
+            chapters.push(ChapterPlan {
+                segments: vec![SectionSegment {
+                    nodes: nodes.clone(),
+                    columns,
+                }],
+                geom,
+                hf: running_hf.clone(),
+                title_pg,
+                is_rtl,
+                break_kind: this_type.map(str::to_owned),
+                page_start,
+                pg_num_fmt: running_fmt.clone(),
+            });
+        }
+        prev_type = this_type;
+    }
+    chapters
+}
+
+#[derive(Debug, Clone)]
+struct PageFieldInfo {
+    page_num: usize,
+    total_pages: usize,
+    num_fmt: String,
+}
+
+fn render_header_footer_rich(
+    ctx: &mut RenderCtx<'_>,
+    part_path: &str,
+    chapter_path: &str,
+    page_fields: &PageFieldInfo,
+) -> String {
+    let Some(doc) = ctx.package.xml(part_path) else {
+        return String::new();
+    };
+    let Some(root) = doc.root() else {
+        return String::new();
+    };
+    let part_rels = ctx.package.relationships(part_path);
+    let mut sub_ctx = ctx.with_rels(&part_rels);
+    sub_ctx.page_fields = Some(page_fields.clone());
+    let mut out = String::new();
+    for child in root.elements() {
+        // Skip empty trailing paragraphs in headers/footers unless they hold content.
+        if child.matches("p") && is_visually_empty_hf_para(child) {
+            continue;
+        }
+        sub_ctx.render_block(child, chapter_path, &mut out, 1);
+    }
+    let remaining = sub_ctx.blocks_left;
+    ctx.blocks_left = remaining;
+    out
+}
+
+fn is_visually_empty_hf_para(para: Node<'_>) -> bool {
+    squeeze(&para.text()).is_empty()
+        && para.find("drawing").is_none()
+        && para.find("pict").is_none()
+        && para.find("object").is_none()
+        && para.find("fldSimple").is_none()
+        && para.find("fldChar").is_none()
+        && para.find("sym").is_none()
+        && para.find("ptab").is_none()
+        && para.child("pPr").and_then(|p| p.child("pBdr")).is_none()
+}
+
+fn build_chapter_page_css(
+    package: &Package,
+    plan: &ChapterPlan<'_>,
+    settings: &DocSettings,
+    rendered_rich_header: bool,
+    rendered_rich_footer: bool,
+) -> String {
+    let g = plan.geom;
+    let counter_fmt = css_counter_style(&plan.pg_num_fmt);
     let mut css = format!(
         "@page {{ size: {} {}; margin: {} {} {} {};",
-        Pt(width),
-        Pt(height),
-        Pt(top),
-        Pt(right),
-        Pt(bottom),
-        Pt(left)
+        Pt(g.width),
+        Pt(g.height),
+        Pt(g.top),
+        Pt(g.right),
+        Pt(g.bottom),
+        Pt(g.left)
     );
 
-    let mut first_rule = String::new();
-    let mut even_rule = String::new();
-    for child in sect.elements() {
-        let is_header = child.matches("headerReference");
-        let is_footer = child.matches("footerReference");
-        if !is_header && !is_footer {
-            continue;
-        }
-        let kind = attr_local(child, "type").unwrap_or("default");
-        let Some(rid) = attr_local(child, "id") else {
-            continue;
-        };
-        let Some(rel) = rels.get(rid) else {
-            continue;
-        };
-        let Some(content_expr) = read_header_footer_content(package, &rel.target) else {
-            continue;
-        };
-        let box_name = if is_header {
-            "@top-center"
-        } else {
-            "@bottom-center"
-        };
-        let decl =
-            format!(" {box_name} {{ content: {content_expr}; font-size: 9pt; color: #555; }}");
-        match kind {
-            "first" => first_rule.push_str(&decl),
-            "even" => even_rule.push_str(&decl),
-            _ => css.push_str(&decl),
-        }
+    if let Some(hdr) = &plan.hf.header_default
+        && let Some(expr) = read_header_footer_content(package, hdr, counter_fmt)
+    {
+        let _ = write!(
+            css,
+            " @top-center {{ content: {expr}; font-size: 9pt; color: #555; }}"
+        );
+    }
+    if let Some(ftr) = &plan.hf.footer_default
+        && let Some(expr) = read_header_footer_content(package, ftr, counter_fmt)
+    {
+        let _ = write!(
+            css,
+            " @bottom-center {{ content: {expr}; font-size: 9pt; color: #555; }}"
+        );
     }
     css.push_str(" }");
 
-    if !first_rule.is_empty() && sect.child("titlePg").is_some() {
+    // Suppress duplicate running margin boxes on page 1 where rich HTML header/footer is rendered,
+    // or when `w:titlePg` specifies a blank first-page header/footer.
+    let mut first_rule = String::new();
+    if rendered_rich_header || plan.title_pg {
+        first_rule.push_str(" @top-center { content: none; }");
+    }
+    if rendered_rich_footer || plan.title_pg {
+        first_rule.push_str(" @bottom-center { content: none; }");
+    }
+    if !first_rule.is_empty() {
         let _ = write!(css, " @page :first {{{first_rule} }}");
     }
-    if !even_rule.is_empty() {
-        let _ = write!(css, " @page :left {{{even_rule} }}");
+
+    if settings.even_and_odd_headers {
+        let mut even_rule = String::new();
+        if let Some(hdr) = &plan.hf.header_even {
+            if let Some(expr) = read_header_footer_content(package, hdr, counter_fmt) {
+                let _ = write!(
+                    even_rule,
+                    " @top-center {{ content: {expr}; font-size: 9pt; color: #555; }}"
+                );
+            } else {
+                even_rule.push_str(" @top-center { content: none; }");
+            }
+        }
+        if let Some(ftr) = &plan.hf.footer_even {
+            if let Some(expr) = read_header_footer_content(package, ftr, counter_fmt) {
+                let _ = write!(
+                    even_rule,
+                    " @bottom-center {{ content: {expr}; font-size: 9pt; color: #555; }}"
+                );
+            } else {
+                even_rule.push_str(" @bottom-center { content: none; }");
+            }
+        }
+        if !even_rule.is_empty() {
+            let _ = write!(css, " @page :left {{{even_rule} }}");
+        }
     }
-    if let Some(cols) = sect.child("cols")
-        && let Some(num) = attr_local(cols, "num")
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| (2..=6).contains(&n))
-    {
-        let gap = attr_local(cols, "space")
-            .and_then(|v| v.parse::<f32>().ok())
-            .map(twips_to_pt)
-            .unwrap_or(18.0);
-        let _ = write!(
-            css,
-            " body {{ column-count: {num}; column-gap: {}; }}",
-            Pt(gap)
-        );
+
+    match plan.break_kind.as_deref() {
+        Some("evenPage") => css.push_str(" body { break-before: left; }"),
+        Some("oddPage") => css.push_str(" body { break-before: right; }"),
+        _ => {}
     }
+
     css
 }
 
-/// Extracts a CSS `content` expression from a header or footer XML part, mapping `PAGE` and
-/// `NUMPAGES` fields to CSS `counter(page)` / `counter(pages)`.
-fn read_header_footer_content(package: &Package, path: &str) -> Option<String> {
+/// Extracts a CSS `content` expression from a header or footer XML part for running pages 2+,
+/// mapping `PAGE` and `NUMPAGES` fields to formatted CSS `counter(page, ...)` / `counter(pages, ...)`.
+fn read_header_footer_content(
+    package: &Package,
+    path: &str,
+    counter_style: &str,
+) -> Option<String> {
     let doc = package.xml(path)?;
     let root = doc.root()?;
     let mut parts: Vec<String> = Vec::new();
@@ -1274,6 +1992,8 @@ fn read_header_footer_content(package: &Package, path: &str) -> Option<String> {
         }
         literal.clear();
     };
+    let page_expr = format!("counter(page, {counter_style})");
+    let pages_expr = format!("counter(pages, {counter_style})");
 
     for node in root.descendants() {
         if !node.is_element() {
@@ -1285,10 +2005,12 @@ fn read_header_footer_content(package: &Package, path: &str) -> Option<String> {
                     let word = fi.split_whitespace().next().unwrap_or_default();
                     if word.eq_ignore_ascii_case("PAGE") {
                         flush_lit(&mut literal, &mut parts);
-                        parts.push("counter(page)".to_owned());
-                    } else if word.eq_ignore_ascii_case("NUMPAGES") {
+                        parts.push(page_expr.clone());
+                    } else if word.eq_ignore_ascii_case("NUMPAGES")
+                        || word.eq_ignore_ascii_case("SECTIONPAGES")
+                    {
                         flush_lit(&mut literal, &mut parts);
-                        parts.push("counter(pages)".to_owned());
+                        parts.push(pages_expr.clone());
                     }
                 }
             }
@@ -1303,10 +2025,12 @@ fn read_header_footer_content(package: &Package, path: &str) -> Option<String> {
                     let word = instr.split_whitespace().next().unwrap_or_default();
                     if word.eq_ignore_ascii_case("PAGE") {
                         flush_lit(&mut literal, &mut parts);
-                        parts.push("counter(page)".to_owned());
-                    } else if word.eq_ignore_ascii_case("NUMPAGES") {
+                        parts.push(page_expr.clone());
+                    } else if word.eq_ignore_ascii_case("NUMPAGES")
+                        || word.eq_ignore_ascii_case("SECTIONPAGES")
+                    {
                         flush_lit(&mut literal, &mut parts);
-                        parts.push("counter(pages)".to_owned());
+                        parts.push(pages_expr.clone());
                     }
                 }
                 Some("end") => {
@@ -1320,16 +2044,28 @@ fn read_header_footer_content(package: &Package, path: &str) -> Option<String> {
                 instr.push_str(&node.text());
             }
             "t" => {
-                let suppress = in_field
-                    && in_result
-                    && instr.split_whitespace().next().is_some_and(|w| {
-                        w.eq_ignore_ascii_case("PAGE") || w.eq_ignore_ascii_case("NUMPAGES")
+                let inside_simple_page = std::iter::successors(Some(node), |n| n.parent())
+                    .find(|a| a.matches("fldSimple"))
+                    .and_then(|f| attr_local(f, "instr"))
+                    .and_then(|fi| fi.split_whitespace().next())
+                    .is_some_and(|w| {
+                        w.eq_ignore_ascii_case("PAGE")
+                            || w.eq_ignore_ascii_case("NUMPAGES")
+                            || w.eq_ignore_ascii_case("SECTIONPAGES")
                     });
+                let suppress = inside_simple_page
+                    || (in_field
+                        && in_result
+                        && instr.split_whitespace().next().is_some_and(|w| {
+                            w.eq_ignore_ascii_case("PAGE")
+                                || w.eq_ignore_ascii_case("NUMPAGES")
+                                || w.eq_ignore_ascii_case("SECTIONPAGES")
+                        }));
                 if !suppress && (!in_field || in_result) {
                     literal.push_str(&node.text());
                 }
             }
-            "tab" => literal.push(' '),
+            "tab" | "ptab" => literal.push(' '),
             _ => {}
         }
     }
@@ -1355,9 +2091,15 @@ fn read_notes(package: &Package, path: Option<&str>, tag_name: &'static str) -> 
             tag_name,
         };
     };
+    let doc = package.xml(path);
+    let rels = if doc.is_some() {
+        package.relationships(path)
+    } else {
+        HashMap::new()
+    };
     NoteStore {
-        doc: package.xml(path),
-        rels: package.relationships(path),
+        doc,
+        rels,
         tag_name,
     }
 }
@@ -1370,14 +2112,18 @@ fn build_notes_chapter(
     title: &str,
     language: Option<&str>,
 ) -> Option<Chapter> {
-    if ctx.used_footnotes.is_empty() && ctx.used_endnotes.is_empty() && ctx.used_comments.is_empty()
-    {
+    let show_comments = ctx.include_comments && !ctx.used_comments.is_empty();
+    if ctx.used_footnotes.is_empty() && ctx.used_endnotes.is_empty() && !show_comments {
         return None;
     }
     let mut out = String::new();
     let fn_ids = ctx.used_footnotes.clone();
     let en_ids = ctx.used_endnotes.clone();
-    let cm_ids = ctx.used_comments.clone();
+    let cm_ids = if show_comments {
+        ctx.used_comments.clone()
+    } else {
+        Vec::new()
+    };
     let notes_path = "text/notes.xhtml";
 
     render_note_group(
@@ -1454,8 +2200,38 @@ fn render_note_group(
 }
 
 // ---------------------------------------------------------------------------
-// Body, Paragraph, Run, Field, Image, and Table Rendering
+// Body, Paragraph, Run, Field, Symbol, Ruby, Image, and Table Rendering
 // ---------------------------------------------------------------------------
+
+fn is_skipped_meta_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "pPr"
+            | "rPr"
+            | "tblPr"
+            | "tblGrid"
+            | "trPr"
+            | "tcPr"
+            | "sectPr"
+            | "sdtPr"
+            | "sdtEndPr"
+            | "customXmlPr"
+            | "smartTagPr"
+            | "rubyPr"
+            | "proofErr"
+            | "permStart"
+            | "permEnd"
+            | "bookmarkEnd"
+            | "commentRangeStart"
+            | "commentRangeEnd"
+            | "moveFromRangeStart"
+            | "moveFromRangeEnd"
+            | "moveToRangeStart"
+            | "moveToRangeEnd"
+            | "lastRenderedPageBreak"
+            | "annotationRef"
+    )
+}
 
 struct RenderCtx<'a> {
     package: &'a Package,
@@ -1465,6 +2241,10 @@ struct RenderCtx<'a> {
     numbering: &'a Numbering,
     bookmarks: &'a HashMap<String, String>,
     tracked: TrackedChanges,
+    include_comments: bool,
+    in_deleted_block: bool,
+    cell_override: Option<(ParaStyle, RunStyle)>,
+    page_fields: Option<PageFieldInfo>,
     counters: &'a mut ListCounters,
     used_footnotes: &'a mut Vec<String>,
     used_endnotes: &'a mut Vec<String>,
@@ -1484,6 +2264,10 @@ impl RenderCtx<'_> {
             numbering: self.numbering,
             bookmarks: self.bookmarks,
             tracked: self.tracked,
+            include_comments: self.include_comments,
+            in_deleted_block: self.in_deleted_block,
+            cell_override: None,
+            page_fields: self.page_fields.clone(),
             counters: self.counters,
             used_footnotes: self.used_footnotes,
             used_endnotes: self.used_endnotes,
@@ -1494,12 +2278,32 @@ impl RenderCtx<'_> {
         }
     }
 
+    fn eval_page_field(&self, instr: &str) -> Option<String> {
+        let word = instr.split_whitespace().next()?;
+        let info = self.page_fields.as_ref();
+        if word.eq_ignore_ascii_case("PAGE") {
+            let n = info.map_or(1, |i| i.page_num);
+            let fmt = info.map_or("decimal", |i| i.num_fmt.as_str());
+            return Some(format_number(n, fmt));
+        }
+        if word.eq_ignore_ascii_case("NUMPAGES") || word.eq_ignore_ascii_case("SECTIONPAGES") {
+            let n = info.map_or(1, |i| i.total_pages);
+            let fmt = info.map_or("decimal", |i| i.num_fmt.as_str());
+            return Some(format_number(n, fmt));
+        }
+        None
+    }
+
     fn render_block(&mut self, node: Node<'_>, path: &str, out: &mut String, depth: usize) {
         if depth > MAX_DEPTH || self.blocks_left == 0 {
             return;
         }
+        let local = node.local_name();
+        if is_skipped_meta_tag(local) {
+            return;
+        }
         self.blocks_left -= 1;
-        match node.local_name() {
+        match local {
             "p" => self.render_paragraph(node, path, out, depth),
             "tbl" => self.render_table(node, path, out, depth),
             "sdt" => {
@@ -1509,23 +2313,69 @@ impl RenderCtx<'_> {
                     }
                 }
             }
+            "customXml" | "smartTag" => {
+                for child in node.elements() {
+                    self.render_block(child, path, out, depth + 1);
+                }
+            }
+            "dir" | "bdo" => {
+                let dir = attr_local(node, "val").filter(|&v| v == "rtl" || v == "ltr");
+                if let Some(d) = dir {
+                    let _ = write!(out, "<div dir=\"{d}\">");
+                }
+                for child in node.elements() {
+                    self.render_block(child, path, out, depth + 1);
+                }
+                if dir.is_some() {
+                    out.push_str("</div>");
+                }
+            }
+            "AlternateContent" => {
+                if let Some(branch) = choose_docx_mc_branch(node) {
+                    for child in branch.elements() {
+                        self.render_block(child, path, out, depth + 1);
+                    }
+                }
+            }
             "oMathPara" | "oMath" => {
                 out.push_str(&omml_to_mathml(node, true));
             }
-            "ins" | "moveTo" => {
-                if self.tracked != TrackedChanges::Reject {
+            "ins" | "moveTo" => match self.tracked {
+                TrackedChanges::Accept => {
                     for child in node.elements() {
                         self.render_block(child, path, out, depth + 1);
                     }
                 }
-            }
-            "del" | "moveFrom" => {
-                if self.tracked != TrackedChanges::Accept {
+                TrackedChanges::Reject => {}
+                TrackedChanges::Show => {
+                    out.push_str("<ins class=\"tracked\">");
                     for child in node.elements() {
                         self.render_block(child, path, out, depth + 1);
                     }
+                    out.push_str("</ins>");
                 }
-            }
+            },
+            "del" | "moveFrom" => match self.tracked {
+                TrackedChanges::Accept => {}
+                TrackedChanges::Reject => {
+                    let prev = self.in_deleted_block;
+                    self.in_deleted_block = true;
+                    for child in node.elements() {
+                        self.render_block(child, path, out, depth + 1);
+                    }
+                    self.in_deleted_block = prev;
+                }
+                TrackedChanges::Show => {
+                    out.push_str("<del class=\"tracked\">");
+                    let prev = self.in_deleted_block;
+                    self.in_deleted_block = true;
+                    for child in node.elements() {
+                        self.render_block(child, path, out, depth + 1);
+                    }
+                    self.in_deleted_block = prev;
+                    out.push_str("</del>");
+                }
+            },
             "bookmarkStart" => {
                 if let Some(name) = attr_local(node, "name")
                     && !name.is_empty()
@@ -1538,7 +2388,17 @@ impl RenderCtx<'_> {
                     );
                 }
             }
-            _ => {}
+            "control" => {
+                self.package
+                    .diagnostics
+                    .warn("skipped ActiveX control in Word document");
+            }
+            _ => {
+                // Never silently drop unrecognized wrapper containers in block position.
+                for child in node.elements() {
+                    self.render_block(child, path, out, depth + 1);
+                }
+            }
         }
     }
 
@@ -1548,6 +2408,10 @@ impl RenderCtx<'_> {
             .and_then(|p| p.child("pStyle"))
             .and_then(|s| attr_local(s, "val"));
         let (mut pstyle, mut rstyle) = self.styles.resolve_para(style_id);
+        if let Some((cell_p, cell_r)) = &self.cell_override {
+            pstyle.merge_from(cell_p);
+            rstyle.merge_from(cell_r);
+        }
         if let Some(ppr_node) = ppr {
             let direct_p = parse_ppr(ppr_node, self.theme);
             pstyle.merge_from(&direct_p);
@@ -1613,7 +2477,11 @@ impl RenderCtx<'_> {
             out.push_str("</span>");
         }
 
-        let mut field = FieldState::default();
+        let mut field = FieldState {
+            in_deleted: self.in_deleted_block,
+            tabs: pstyle.tabs,
+            ..FieldState::default()
+        };
         let before_len = out.len();
         self.render_para_children(para, path, &rstyle, &mut field, out, depth);
         if field.link_open {
@@ -1638,19 +2506,34 @@ impl RenderCtx<'_> {
             return;
         }
         for child in parent.elements() {
-            match child.local_name() {
-                "pPr" => {}
+            let local = child.local_name();
+            if is_skipped_meta_tag(local) {
+                continue;
+            }
+            match local {
                 "r" => self.render_run(child, path, para_run, field, out, depth + 1),
                 "hyperlink" => self.render_hyperlink(child, path, para_run, field, out, depth + 1),
                 "fldSimple" => {
                     let instr = attr_local(child, "instr").unwrap_or_default();
-                    let link = parse_field_hyperlink(instr, self.bookmarks);
-                    if let Some(href) = &link {
-                        let _ = write!(out, "<a href=\"{}\">", escape_attribute(href));
-                    }
-                    self.render_para_children(child, path, para_run, field, out, depth + 1);
-                    if link.is_some() {
-                        out.push_str("</a>");
+                    if let Some(page_str) = self.eval_page_field(instr) {
+                        let mut css = Css::default();
+                        para_run.apply_css(&mut css);
+                        if css.is_empty() {
+                            push_text(out, &page_str);
+                        } else {
+                            let _ = write!(out, "<span{}>", css.attribute());
+                            push_text(out, &page_str);
+                            out.push_str("</span>");
+                        }
+                    } else {
+                        let link = parse_field_hyperlink(instr, self.bookmarks);
+                        if let Some(href) = &link {
+                            let _ = write!(out, "<a href=\"{}\">", escape_attribute(href));
+                        }
+                        self.render_para_children(child, path, para_run, field, out, depth + 1);
+                        if link.is_some() {
+                            out.push_str("</a>");
+                        }
                     }
                 }
                 "bookmarkStart" => {
@@ -1668,6 +2551,27 @@ impl RenderCtx<'_> {
                 "oMath" | "oMathPara" => {
                     let is_block = child.matches("oMathPara");
                     out.push_str(&omml_to_mathml(child, is_block));
+                }
+                "ruby" => {
+                    self.render_ruby(child, path, para_run, field, out, depth + 1);
+                }
+                "dir" => {
+                    let dir = attr_local(child, "val").filter(|&v| v == "rtl" || v == "ltr");
+                    if let Some(d) = dir {
+                        let _ = write!(out, "<bdi dir=\"{d}\">");
+                    } else {
+                        out.push_str("<bdi>");
+                    }
+                    self.render_para_children(child, path, para_run, field, out, depth + 1);
+                    out.push_str("</bdi>");
+                }
+                "bdo" => {
+                    let dir = attr_local(child, "val")
+                        .filter(|&v| v == "rtl" || v == "ltr")
+                        .unwrap_or("ltr");
+                    let _ = write!(out, "<bdo dir=\"{dir}\">");
+                    self.render_para_children(child, path, para_run, field, out, depth + 1);
+                    out.push_str("</bdo>");
                 }
                 "ins" | "moveTo" => match self.tracked {
                     TrackedChanges::Accept => {
@@ -1696,11 +2600,27 @@ impl RenderCtx<'_> {
                         self.render_para_children(content, path, para_run, field, out, depth + 1);
                     }
                 }
-                "smartTag" => {
+                "customXml" | "smartTag" => {
                     self.render_para_children(child, path, para_run, field, out, depth + 1);
                 }
+                "AlternateContent" => {
+                    if let Some(branch) = choose_docx_mc_branch(child) {
+                        self.render_para_children(branch, path, para_run, field, out, depth + 1);
+                    }
+                }
+                "drawing" => {
+                    self.render_drawing(child, path, out, depth + 1);
+                }
+                "pict" => {
+                    self.render_vml_pict(child, path, out, depth + 1);
+                }
+                "object" => {
+                    self.render_ole_object(child, path, out, depth + 1);
+                }
                 "commentReference" => {
-                    if let Some(id) = attr_local(child, "id") {
+                    if self.include_comments
+                        && let Some(id) = attr_local(child, "id")
+                    {
                         let num = record_note_ref(self.used_comments, id);
                         let _ = write!(
                             out,
@@ -1709,9 +2629,35 @@ impl RenderCtx<'_> {
                         );
                     }
                 }
-                _ => {}
+                _ => {
+                    // Never silently drop unrecognized inline wrapper containers.
+                    self.render_para_children(child, path, para_run, field, out, depth + 1);
+                }
             }
         }
+    }
+
+    fn render_ruby(
+        &mut self,
+        ruby: Node<'_>,
+        path: &str,
+        para_run: &RunStyle,
+        field: &mut FieldState,
+        out: &mut String,
+        depth: usize,
+    ) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        out.push_str("<ruby><rb>");
+        if let Some(base) = ruby.child("rubyBase") {
+            self.render_para_children(base, path, para_run, field, out, depth + 1);
+        }
+        out.push_str("</rb><rt>");
+        if let Some(rt) = ruby.child("rt") {
+            self.render_para_children(rt, path, para_run, field, out, depth + 1);
+        }
+        out.push_str("</rt></ruby>");
     }
 
     fn render_deleted_children(
@@ -1728,13 +2674,7 @@ impl RenderCtx<'_> {
         }
         let prev_deleted = field.in_deleted;
         field.in_deleted = true;
-        for child in parent.elements() {
-            if child.matches("r") {
-                self.render_run(child, path, para_run, field, out, depth + 1);
-            } else {
-                self.render_deleted_children(child, path, para_run, field, out, depth + 1);
-            }
-        }
+        self.render_para_children(parent, path, para_run, field, out, depth + 1);
         field.in_deleted = prev_deleted;
     }
 
@@ -1747,7 +2687,7 @@ impl RenderCtx<'_> {
         out: &mut String,
         depth: usize,
     ) {
-        let href = attr_local(node, "id")
+        let href = attr_rel_id(node)
             .and_then(|rid| self.rels.get(rid))
             .map(|rel| {
                 if rel.is_external {
@@ -1816,12 +2756,18 @@ impl RenderCtx<'_> {
                         field.depth += 1;
                         if field.depth == 1 {
                             field.in_result = false;
+                            field.suppress_result = false;
                             field.instr.clear();
                         }
                     }
                     Some("separate") if field.depth == 1 => {
                         field.in_result = true;
-                        if let Some(href) = parse_field_hyperlink(&field.instr, self.bookmarks) {
+                        if let Some(page_str) = self.eval_page_field(&field.instr) {
+                            push_text(&mut inner, &page_str);
+                            field.suppress_result = true;
+                        } else if let Some(href) =
+                            parse_field_hyperlink(&field.instr, self.bookmarks)
+                        {
                             if field.link_open {
                                 out.push_str("</a>");
                             }
@@ -1836,26 +2782,51 @@ impl RenderCtx<'_> {
                                 field.link_open = false;
                             }
                             field.in_result = false;
+                            field.suppress_result = false;
                             field.instr.clear();
                         }
                         field.depth = field.depth.saturating_sub(1);
                     }
                     _ => {}
                 },
-                "instrText" => {
+                "instrText" | "delInstrText" => {
                     if field.depth > 0 && !field.in_result {
                         field.instr.push_str(&child.text());
                     }
                 }
-                "t" if !is_deleted => {
-                    if field.depth == 0 || field.in_result {
+                "t" => {
+                    if !field.suppress_result && (field.depth == 0 || field.in_result) {
                         push_text(&mut inner, &child.text());
                     }
                 }
                 "delText" if is_deleted => {
-                    push_text(&mut inner, &child.text());
+                    if !field.suppress_result && (field.depth == 0 || field.in_result) {
+                        push_text(&mut inner, &child.text());
+                    }
                 }
-                "tab" => inner.push_str("&#160;&#160;&#160;&#160;"),
+                "sym" => {
+                    let sym_font = attr_local(child, "font").unwrap_or_default();
+                    let sym_char = attr_local(child, "char").unwrap_or_default();
+                    if let Some(ch) = decode_w_sym(sym_font, sym_char) {
+                        let mut buf = [0_u8; 4];
+                        push_text(&mut inner, ch.encode_utf8(&mut buf));
+                    }
+                }
+                "tab" => {
+                    let stop = field.tabs.get(field.tab_index).copied();
+                    field.tab_index = field.tab_index.saturating_add(1);
+                    emit_tab_span(
+                        stop.map_or(TabLeader::None, |s| s.leader),
+                        stop.map(|s| s.align),
+                        stop.map(|s| s.pos_pt),
+                        &mut inner,
+                    );
+                }
+                "ptab" => {
+                    let leader = parse_tab_leader(attr_local(child, "leader"));
+                    let align = attr_local(child, "alignment");
+                    emit_tab_span(leader, align, None, &mut inner);
+                }
                 "br" | "cr" => {
                     if attr_local(child, "type") == Some("page") {
                         inner.push_str("<span style=\"display:block;break-before:page\"></span>");
@@ -1887,7 +2858,9 @@ impl RenderCtx<'_> {
                     }
                 }
                 "commentReference" => {
-                    if let Some(id) = attr_local(child, "id") {
+                    if self.include_comments
+                        && let Some(id) = attr_local(child, "id")
+                    {
                         let num = record_note_ref(self.used_comments, id);
                         let _ = write!(
                             inner,
@@ -1902,17 +2875,28 @@ impl RenderCtx<'_> {
                 "pict" => {
                     self.render_vml_pict(child, path, &mut inner, depth + 1);
                 }
+                "object" => {
+                    self.render_ole_object(child, path, &mut inner, depth + 1);
+                }
                 "AlternateContent" => {
-                    // Render Choice if it holds a drawing or textbox; otherwise Fallback (never both).
-                    let branch = child
-                        .child("Choice")
-                        .filter(|c| c.find("drawing").is_some() || c.find("txbxContent").is_some())
-                        .or_else(|| child.child("Fallback"));
-                    if let Some(branch) = branch {
+                    if let Some(branch) = choose_docx_mc_branch(child) {
                         for sub in branch.elements() {
                             match sub.local_name() {
                                 "drawing" => self.render_drawing(sub, path, &mut inner, depth + 1),
                                 "pict" => self.render_vml_pict(sub, path, &mut inner, depth + 1),
+                                "object" => {
+                                    self.render_ole_object(sub, path, &mut inner, depth + 1);
+                                }
+                                "r" => {
+                                    self.render_run(
+                                        sub,
+                                        path,
+                                        para_run,
+                                        field,
+                                        &mut inner,
+                                        depth + 1,
+                                    );
+                                }
                                 _ => {}
                             }
                         }
@@ -1932,6 +2916,10 @@ impl RenderCtx<'_> {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // DrawingML, Wordprocessing Shapes (`wps:wsp`), Groups (`wpg:wgp`) & VML
+    // -----------------------------------------------------------------------
+
     fn render_drawing(&mut self, drawing: Node<'_>, path: &str, out: &mut String, depth: usize) {
         if depth > MAX_DEPTH {
             return;
@@ -1939,7 +2927,7 @@ impl RenderCtx<'_> {
         let anchor = drawing.child("anchor");
         let container = drawing.child("inline").or(anchor).unwrap_or(drawing);
 
-        let extent = container.child("extent").and_then(|e| {
+        let top_extent = container.child("extent").and_then(|e| {
             let cx = attr_local(e, "cx")?.parse::<f32>().ok()?;
             let cy = attr_local(e, "cy")?.parse::<f32>().ok()?;
             Some((emu_to_pt(cx), emu_to_pt(cy)))
@@ -1961,84 +2949,299 @@ impl RenderCtx<'_> {
             }
         });
 
-        // Embedded text box (`wps:txbx` -> `w:txbxContent`).
-        if let Some(txbx) = container.find("txbxContent") {
-            let mut css = Css::default();
-            if let Some((w, _)) = extent
-                && w > 10.0
+        let top_alt = container
+            .child("docPr")
+            .and_then(|d| attr_local(d, "descr").or_else(|| attr_local(d, "name")))
+            .unwrap_or("");
+
+        if let Some(gd) = container
+            .child("graphic")
+            .and_then(|g| g.child("graphicData"))
+        {
+            self.render_graphic_data(gd, top_extent, float_side, top_alt, path, out, depth + 1);
+        } else {
+            self.render_drawing_subtree(
+                container,
+                top_extent,
+                float_side,
+                top_alt,
+                path,
+                out,
+                depth + 1,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_graphic_data(
+        &mut self,
+        gd: Node<'_>,
+        top_extent: Option<(f32, f32)>,
+        float_side: Option<&'static str>,
+        top_alt: &str,
+        path: &str,
+        out: &mut String,
+        depth: usize,
+    ) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let uri = attr_local(gd, "uri").unwrap_or_default();
+        if uri.contains("/diagram") {
+            self.package
+                .diagnostics
+                .warn("approximated or skipped SmartArt diagram in Word document");
+            return;
+        }
+        if uri.contains("/model3d") {
+            self.package
+                .diagnostics
+                .warn("skipped 3D model in Word document");
+            return;
+        }
+        if uri.contains("/chart")
+            && let Some(chart_ref) = gd.find("chart")
+            && let Some(rid) = attr_rel_id(chart_ref)
+            && let Some(rel) = self.rels.get(rid)
+            && !rel.is_external
+        {
+            self.package.diagnostics.warn(format!(
+                "approximated Word chart ({}) from cached text",
+                rel.target
+            ));
+            if let Some(cdoc) = self.package.xml(&rel.target)
+                && let Some(croot) = cdoc.root()
             {
-                css.set("width", Pt(w));
+                let title = croot
+                    .find("title")
+                    .map(|t| squeeze(&t.text()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Chart".to_owned());
+                out.push_str("<div class=\"textbox\"><strong>");
+                push_text(out, &title);
+                out.push_str("</strong></div>");
             }
-            if let Some(side) = float_side {
-                css.set("float", side);
-                css.set("margin", "4pt 8pt");
-            }
-            let _ = write!(out, "<div class=\"textbox\"{}>", css.attribute());
-            for child in txbx.elements() {
-                self.render_block(child, path, out, depth + 1);
-            }
-            out.push_str("</div>");
             return;
         }
 
-        // Embedded raster/SVG image (`a:blip r:embed="..."`).
-        if let Some(blip) = container.find("blip")
-            && let Some(rid) = attr_local(blip, "embed")
-            && let Some(rel) = self.rels.get(rid)
-            && !rel.is_external
-            && self.package.archive.contains(&rel.target)
-        {
-            let mut css = Css::default();
-            if let Some((w, h)) = extent
-                && w > 0.0
-                && h > 0.0
-            {
-                css.set("width", Pt(w));
-                css.set("height", Pt(h));
-            }
-            if let Some(side) = float_side {
-                css.set("float", side);
-                css.set("margin", "4pt 8pt");
-            }
-            let alt = container
-                .child("docPr")
-                .and_then(|d| attr_local(d, "descr").or_else(|| attr_local(d, "name")))
-                .unwrap_or("");
-            let _ = write!(
-                out,
-                "<img src=\"{}\" alt=\"{}\"{}/>",
-                escape_attribute(&address(&rel.target)),
-                escape_attribute(alt),
-                css.attribute()
-            );
+        self.render_drawing_subtree(gd, top_extent, float_side, top_alt, path, out, depth + 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_drawing_subtree(
+        &mut self,
+        node: Node<'_>,
+        inherited_extent: Option<(f32, f32)>,
+        float_side: Option<&'static str>,
+        alt_fallback: &str,
+        path: &str,
+        out: &mut String,
+        depth: usize,
+    ) {
+        if depth > MAX_DEPTH {
+            return;
         }
+        for child in node.elements() {
+            match child.local_name() {
+                "AlternateContent" => {
+                    if let Some(branch) = choose_docx_mc_branch(child) {
+                        self.render_drawing_subtree(
+                            branch,
+                            inherited_extent,
+                            float_side,
+                            alt_fallback,
+                            path,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
+                "wgp" | "grpSp" => {
+                    // Render ALL children inside `<wpg:wgp>` drawing groups!
+                    self.render_drawing_subtree(
+                        child,
+                        None,
+                        None,
+                        alt_fallback,
+                        path,
+                        out,
+                        depth + 1,
+                    );
+                }
+                "wsp" | "sp" => {
+                    let own_ext = shape_xfrm_extent(child).or(inherited_extent);
+                    if let Some(txbx) = child
+                        .child("txbx")
+                        .and_then(|t| t.child("txbxContent"))
+                        .or_else(|| child.find("txbxContent"))
+                    {
+                        let mut css = Css::default();
+                        if let Some((w, _)) = own_ext
+                            && w > 10.0
+                        {
+                            css.set("width", Pt(w));
+                        }
+                        if let Some(side) = float_side {
+                            css.set("float", side);
+                            css.set("margin", "4pt 8pt");
+                        }
+                        let _ = write!(out, "<div class=\"textbox\"{}>", css.attribute());
+                        for block in txbx.elements() {
+                            self.render_block(block, path, out, depth + 1);
+                        }
+                        out.push_str("</div>");
+                    }
+                    if let Some(blip) = child
+                        .child("spPr")
+                        .and_then(|s| s.child("blipFill"))
+                        .and_then(|b| b.child("blip"))
+                    {
+                        self.emit_blip_img(blip, own_ext, float_side, alt_fallback, out);
+                    }
+                }
+                "pic" => {
+                    let own_ext = shape_xfrm_extent(child).or(inherited_extent);
+                    let alt = child
+                        .child("nvPicPr")
+                        .and_then(|n| n.child("cNvPr"))
+                        .and_then(|c| attr_local(c, "descr").or_else(|| attr_local(c, "name")))
+                        .unwrap_or(alt_fallback);
+                    if let Some(blip) = child
+                        .child("blipFill")
+                        .and_then(|b| b.child("blip"))
+                        .or_else(|| child.find("blip"))
+                    {
+                        self.emit_blip_img(blip, own_ext, float_side, alt, out);
+                    }
+                }
+                "blip" => {
+                    self.emit_blip_img(child, inherited_extent, float_side, alt_fallback, out);
+                }
+                "txbxContent" => {
+                    out.push_str("<div class=\"textbox\">");
+                    for block in child.elements() {
+                        self.render_block(block, path, out, depth + 1);
+                    }
+                    out.push_str("</div>");
+                }
+                _ => {
+                    self.render_drawing_subtree(
+                        child,
+                        inherited_extent,
+                        float_side,
+                        alt_fallback,
+                        path,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+    }
+
+    fn emit_blip_img(
+        &self,
+        blip: Node<'_>,
+        extent: Option<(f32, f32)>,
+        float_side: Option<&'static str>,
+        alt: &str,
+        out: &mut String,
+    ) {
+        let Some(rid) = attr_local(blip, "embed") else {
+            return;
+        };
+        let Some(rel) = self.rels.get(rid) else {
+            return;
+        };
+        if rel.is_external || !self.package.archive.contains(&rel.target) {
+            return;
+        }
+        let mut css = Css::default();
+        if let Some((w, h)) = extent
+            && w > 0.0
+            && h > 0.0
+        {
+            css.set("width", Pt(w));
+            css.set("height", Pt(h));
+        }
+        if let Some(side) = float_side {
+            css.set("float", side);
+            css.set("margin", "4pt 8pt");
+        }
+        let _ = write!(
+            out,
+            "<img src=\"{}\" alt=\"{}\"{}/>",
+            escape_attribute(&address(&rel.target)),
+            escape_attribute(alt),
+            css.attribute()
+        );
     }
 
     fn render_vml_pict(&mut self, pict: Node<'_>, path: &str, out: &mut String, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
-        if let Some(txbx) = pict.find("txbxContent") {
-            out.push_str("<div class=\"textbox\">");
-            for child in txbx.elements() {
-                self.render_block(child, path, out, depth + 1);
+        let shape_dims = parse_vml_style_dims(attr_local(pict, "style"));
+        for child in pict.elements() {
+            match child.local_name() {
+                "txbxContent" => {
+                    out.push_str("<div class=\"textbox\">");
+                    for block in child.elements() {
+                        self.render_block(block, path, out, depth + 1);
+                    }
+                    out.push_str("</div>");
+                }
+                "imagedata" => {
+                    if let Some(rid) = attr_rel_id(child)
+                        && let Some(rel) = self.rels.get(rid)
+                        && !rel.is_external
+                        && self.package.archive.contains(&rel.target)
+                    {
+                        let mut css = Css::default();
+                        if let Some((w, h)) = shape_dims {
+                            if w > 0.0 {
+                                css.set("width", Pt(w));
+                            }
+                            if h > 0.0 {
+                                css.set("height", Pt(h));
+                            }
+                        }
+                        let alt = attr_local(child, "title").unwrap_or("");
+                        let _ = write!(
+                            out,
+                            "<img src=\"{}\" alt=\"{}\"{}/>",
+                            escape_attribute(&address(&rel.target)),
+                            escape_attribute(alt),
+                            css.attribute()
+                        );
+                    }
+                }
+                // Recurse into `<v:group>`, `<v:shape>`, `<v:rect>`, `<v:textbox>`, etc. so ALL
+                // children in a VML group are rendered!
+                _ => self.render_vml_pict(child, path, out, depth + 1),
             }
-            out.push_str("</div>");
-            return;
-        }
-        if let Some(img) = pict.find("imagedata")
-            && let Some(rid) = attr_local(img, "id")
-            && let Some(rel) = self.rels.get(rid)
-            && !rel.is_external
-            && self.package.archive.contains(&rel.target)
-        {
-            let _ = write!(
-                out,
-                "<img src=\"{}\" alt=\"\"/>",
-                escape_attribute(&address(&rel.target))
-            );
         }
     }
+
+    fn render_ole_object(&mut self, obj: Node<'_>, path: &str, out: &mut String, depth: usize) {
+        let before = out.len();
+        self.render_vml_pict(obj, path, out, depth + 1);
+        if out.len() == before {
+            if obj.child("control").is_some() {
+                self.package
+                    .diagnostics
+                    .warn("skipped ActiveX control inside w:object");
+            } else {
+                self.package
+                    .diagnostics
+                    .warn("skipped embedded OLE object without preview image");
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tables with Wrapper Descent & Conditional `tblStylePr` (`REF-06`, `REF-17`)
+    // -----------------------------------------------------------------------
 
     fn render_table(&mut self, tbl: Node<'_>, path: &str, out: &mut String, depth: usize) {
         if depth > MAX_DEPTH {
@@ -2048,7 +3251,11 @@ impl RenderCtx<'_> {
         let tbl_style_id = tbl_pr
             .and_then(|p| p.child("tblStyle"))
             .and_then(|s| attr_local(s, "val"));
-        let (mut borders, mut default_shd) = self.styles.resolve_table(tbl_style_id);
+        let resolved_tbl = self.styles.resolve_table(tbl_style_id);
+        let look = TableLook::from_tbl_pr(tbl_pr);
+        let mut borders = resolved_tbl.borders.clone();
+        let mut default_shd = resolved_tbl.shading.clone();
+
         let mut tbl_css = Css::default();
         if let Some(pr) = tbl_pr {
             if let Some(b) = pr.child("tblBorders") {
@@ -2099,19 +3306,24 @@ impl RenderCtx<'_> {
             .take(super::MAX_COLS)
             .collect();
 
+        // Collect `<w:tr>` rows descending through wrappers (`w:sdt`, `w:customXml`, tracked).
+        let mut rows: Vec<Node<'_>> = Vec::new();
+        collect_table_rows(tbl, self.tracked, &mut rows, 0);
+        if rows.len() > super::MAX_ROWS {
+            rows.truncate(super::MAX_ROWS);
+        }
+
         // Two-pass vertical merge resolution (`w:vMerge`).
-        let rows: Vec<Node<'_>> = tbl
-            .elements()
-            .filter(|n| n.matches("tr"))
-            .take(super::MAX_ROWS)
-            .collect();
         let mut cell_matrix: Vec<Vec<TableCellPlan<'_>>> = Vec::with_capacity(rows.len());
         let mut active_vmerge: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut total_cols = grid_cols.len();
 
         for (r_idx, &row) in rows.iter().enumerate() {
+            let mut raw_tcs: Vec<Node<'_>> = Vec::new();
+            collect_row_cells(row, self.tracked, &mut raw_tcs, 0);
             let mut row_cells = Vec::new();
             let mut col = 0_usize;
-            for tc in row.elements().filter(|n| n.matches("tc")) {
+            for tc in raw_tcs {
                 let tc_pr = tc.child("tcPr");
                 let colspan = tc_pr
                     .and_then(|p| p.child("gridSpan"))
@@ -2124,7 +3336,6 @@ impl RenderCtx<'_> {
                 });
                 match vmerge {
                     Some(false) => {
-                        // Continuation cell: extend the originating cell's rowspan.
                         if let Some(&(origin_r, origin_c)) = active_vmerge.get(&col)
                             && let Some(cell) = cell_matrix
                                 .get_mut(origin_r)
@@ -2140,6 +3351,7 @@ impl RenderCtx<'_> {
                         }
                         row_cells.push(TableCellPlan {
                             node: tc,
+                            col_idx: col,
                             colspan,
                             rowspan: 1,
                         });
@@ -2150,6 +3362,7 @@ impl RenderCtx<'_> {
                         }
                         row_cells.push(TableCellPlan {
                             node: tc,
+                            col_idx: col,
                             colspan,
                             rowspan: 1,
                         });
@@ -2157,6 +3370,7 @@ impl RenderCtx<'_> {
                 }
                 col += colspan;
             }
+            total_cols = total_cols.max(col);
             cell_matrix.push(row_cells);
         }
 
@@ -2177,6 +3391,7 @@ impl RenderCtx<'_> {
                     .is_some_and(on_off)
             })
             .count();
+        let num_rows = rows.len();
 
         for (r_idx, (row, cells)) in rows.iter().zip(cell_matrix).enumerate() {
             if r_idx == 0 && header_count > 0 {
@@ -2203,21 +3418,118 @@ impl RenderCtx<'_> {
                 }
             }
             let _ = write!(out, "<tr{}>", tr_css.attribute());
-            let cell_tag = if r_idx < header_count { "th" } else { "td" };
+            let is_first_row = look.first_row && (r_idx == 0 || r_idx < header_count);
+            let is_last_row =
+                look.last_row && num_rows > 1 && r_idx + 1 == num_rows && !is_first_row;
+            let cell_tag = if r_idx < header_count || (is_first_row && r_idx == 0) {
+                "th"
+            } else {
+                "td"
+            };
 
             for cell in cells {
+                let is_first_col = look.first_col && cell.col_idx == 0;
+                let is_last_col = look.last_col
+                    && total_cols > 1
+                    && cell.col_idx + cell.colspan >= total_cols
+                    && !is_first_col;
+
+                // Evaluate conditional table formatting (`w:tblStylePr`) in priority order.
+                let mut eff_cond = TableCondStyle {
+                    para: resolved_tbl.base_para.clone(),
+                    run: resolved_tbl.base_run.clone(),
+                    shading: default_shd.clone(),
+                    borders: TableBorders {
+                        top: borders.inside_h.clone(),
+                        bottom: borders.inside_h.clone(),
+                        left: borders.inside_v.clone(),
+                        right: borders.inside_v.clone(),
+                        ..TableBorders::default()
+                    },
+                    valign: None,
+                };
+
+                if look.v_band && !is_first_col && !is_last_col {
+                    let band_col = cell.col_idx.saturating_sub(usize::from(look.first_col));
+                    let band_idx = (band_col / resolved_tbl.col_band_size.max(1)) % 2;
+                    let key = if band_idx == 0 {
+                        "band1Vert"
+                    } else {
+                        "band2Vert"
+                    };
+                    if let Some(c) = resolved_tbl.conds.get(key) {
+                        eff_cond.merge_from(c);
+                    }
+                }
+                if look.h_band && !is_first_row && !is_last_row {
+                    let header_skip = if look.first_row {
+                        header_count.max(1)
+                    } else {
+                        0
+                    };
+                    let band_row = r_idx.saturating_sub(header_skip);
+                    let band_idx = (band_row / resolved_tbl.row_band_size.max(1)) % 2;
+                    let key = if band_idx == 0 {
+                        "band1Horz"
+                    } else {
+                        "band2Horz"
+                    };
+                    if let Some(c) = resolved_tbl.conds.get(key) {
+                        eff_cond.merge_from(c);
+                    }
+                }
+                if is_first_col && let Some(c) = resolved_tbl.conds.get("firstCol") {
+                    eff_cond.merge_from(c);
+                }
+                if is_last_col && let Some(c) = resolved_tbl.conds.get("lastCol") {
+                    eff_cond.merge_from(c);
+                }
+                if is_first_row && let Some(c) = resolved_tbl.conds.get("firstRow") {
+                    eff_cond.merge_from(c);
+                }
+                if is_last_row && let Some(c) = resolved_tbl.conds.get("lastRow") {
+                    eff_cond.merge_from(c);
+                }
+                let corner = match (is_first_row, is_last_row, is_first_col, is_last_col) {
+                    (true, _, true, _) => Some("nwCell"),
+                    (true, _, _, true) => Some("neCell"),
+                    (_, true, true, _) => Some("swCell"),
+                    (_, true, _, true) => Some("seCell"),
+                    _ => None,
+                };
+                if let Some(ck) = corner
+                    && let Some(c) = resolved_tbl.conds.get(ck)
+                {
+                    eff_cond.merge_from(c);
+                }
+
                 let mut td_css = Css::default();
-                if let Some(b) = &borders.inside_h {
+                if cell_tag == "th" && eff_cond.para.align.is_none() {
+                    // Override browser `th { text-align: center }` default unless style specifies it.
+                    td_css.set("text-align", "left");
+                }
+                if cell_tag == "th" && eff_cond.run.bold != Some(true) {
+                    td_css.set("font-weight", "normal");
+                }
+                if let Some(b) = &eff_cond.borders.top {
                     td_css.set("border-top", b);
+                }
+                if let Some(b) = &eff_cond.borders.bottom {
                     td_css.set("border-bottom", b);
                 }
-                if let Some(b) = &borders.inside_v {
+                if let Some(b) = &eff_cond.borders.left {
                     td_css.set("border-left", b);
+                }
+                if let Some(b) = &eff_cond.borders.right {
                     td_css.set("border-right", b);
                 }
-                if let Some(bg) = &default_shd {
+                if let Some(bg) = &eff_cond.shading {
                     td_css.set("background-color", bg);
                 }
+                if let Some(va) = eff_cond.valign {
+                    td_css.set("vertical-align", va);
+                }
+
                 if let Some(tc_pr) = cell.node.child("tcPr") {
                     if let Some(w) = tc_pr.child("tcW") {
                         apply_w_width(w, &mut td_css);
@@ -2261,11 +3573,15 @@ impl RenderCtx<'_> {
                 }
                 out.push_str(&td_css.attribute());
                 out.push('>');
+
+                let prev_cell_override = self.cell_override.replace((eff_cond.para, eff_cond.run));
                 for child in cell.node.elements() {
                     if !child.matches("tcPr") {
                         self.render_block(child, path, out, depth + 1);
                     }
                 }
+                self.cell_override = prev_cell_override;
+
                 let _ = write!(out, "</{cell_tag}>");
             }
             out.push_str("</tr>");
@@ -2279,8 +3595,329 @@ impl RenderCtx<'_> {
     }
 }
 
+fn collect_table_rows<'doc>(
+    parent: Node<'doc>,
+    tracked: TrackedChanges,
+    out: &mut Vec<Node<'doc>>,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    for child in parent.elements() {
+        match child.local_name() {
+            "tr" => out.push(child),
+            "sdt" => {
+                if let Some(c) = child.child("sdtContent") {
+                    collect_table_rows(c, tracked, out, depth + 1);
+                }
+            }
+            "customXml" | "smartTag" => collect_table_rows(child, tracked, out, depth + 1),
+            "ins" | "moveTo" if tracked != TrackedChanges::Reject => {
+                collect_table_rows(child, tracked, out, depth + 1);
+            }
+            "del" | "moveFrom" if tracked != TrackedChanges::Accept => {
+                collect_table_rows(child, tracked, out, depth + 1);
+            }
+            "AlternateContent" => {
+                if let Some(b) = choose_docx_mc_branch(child) {
+                    collect_table_rows(b, tracked, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_row_cells<'doc>(
+    parent: Node<'doc>,
+    tracked: TrackedChanges,
+    out: &mut Vec<Node<'doc>>,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    for child in parent.elements() {
+        match child.local_name() {
+            "tc" => out.push(child),
+            "sdt" => {
+                if let Some(c) = child.child("sdtContent") {
+                    collect_row_cells(c, tracked, out, depth + 1);
+                }
+            }
+            "customXml" | "smartTag" => collect_row_cells(child, tracked, out, depth + 1),
+            "ins" | "moveTo" if tracked != TrackedChanges::Reject => {
+                collect_row_cells(child, tracked, out, depth + 1);
+            }
+            "del" | "moveFrom" if tracked != TrackedChanges::Accept => {
+                collect_row_cells(child, tracked, out, depth + 1);
+            }
+            "AlternateContent" => {
+                if let Some(b) = choose_docx_mc_branch(child) {
+                    collect_row_cells(b, tracked, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn shape_xfrm_extent(shape: Node<'_>) -> Option<(f32, f32)> {
+    let ext = shape
+        .child("spPr")
+        .and_then(|s| s.child("xfrm"))
+        .and_then(|x| x.child("ext"))?;
+    let cx = attr_local(ext, "cx")?.parse::<f32>().ok()?;
+    let cy = attr_local(ext, "cy")?.parse::<f32>().ok()?;
+    Some((emu_to_pt(cx), emu_to_pt(cy)))
+}
+
+fn parse_vml_style_dims(style_str: Option<&str>) -> Option<(f32, f32)> {
+    let s = style_str?;
+    let mut w = 0.0_f32;
+    let mut h = 0.0_f32;
+    for part in s.split(';') {
+        let Some((k, v)) = part.split_once(':') else {
+            continue;
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "width" => w = length(v.trim()).unwrap_or(0.0),
+            "height" => h = length(v.trim()).unwrap_or(0.0),
+            _ => {}
+        }
+    }
+    (w > 0.0 || h > 0.0).then_some((w, h))
+}
+
+fn emit_tab_span(leader: TabLeader, align: Option<&str>, pos_pt: Option<f32>, out: &mut String) {
+    let border_style = match leader {
+        TabLeader::Dot => Some("dotted"),
+        TabLeader::Hyphen => Some("dashed"),
+        TabLeader::Underscore => Some("solid"),
+        TabLeader::None => None,
+    };
+    if border_style.is_none() && !matches!(align, Some("right" | "center")) {
+        out.push_str("&#160;&#160;&#160;&#160;");
+        return;
+    }
+    let width = pos_pt.map_or(36.0, |p| (p * 0.2).clamp(24.0, 140.0));
+    let mut css = Css::default();
+    css.set("display", "inline-block");
+    css.set("min-width", Pt(width));
+    if let Some(bs) = border_style {
+        css.set("border-bottom", format!("0.75pt {bs} currentColor"));
+    }
+    let _ = write!(
+        out,
+        "<span class=\"tab-leader\"{}>&#160;</span>",
+        css.attribute()
+    );
+}
+
+/// Maps `<w:sym w:font="..." w:char="F0xx"/>` (Symbol, Wingdings, Webdings PUA, or Unicode hex)
+/// to a standard Unicode character.
+fn decode_w_sym(font: &str, hex_code: &str) -> Option<char> {
+    let raw = u32::from_str_radix(hex_code.trim().trim_start_matches("0x"), 16).ok()?;
+    let font_lc = font.trim().to_ascii_lowercase();
+    let is_pua = (0xF020..=0xF0FF).contains(&raw);
+    let low = if is_pua {
+        (raw - 0xF000) as u8
+    } else if raw <= 0xFF {
+        raw as u8
+    } else {
+        0
+    };
+
+    if font_lc == "symbol" && (is_pua || (0x20..=0xFF).contains(&raw)) {
+        return Some(decode_symbol_byte(low));
+    }
+    if (font_lc.starts_with("wingdings") || font_lc == "webdings")
+        && (is_pua || (0x20..=0xFF).contains(&raw))
+        && let Some(mapped) = decode_dingbat_byte(&font_lc, low)
+    {
+        return Some(mapped);
+    }
+    if !is_pua && !(0xE000..=0xF8FF).contains(&raw) {
+        return char::from_u32(raw);
+    }
+    // Fallback for PUA characters when font name was omitted or custom.
+    if is_pua {
+        if let Some(mapped) = decode_dingbat_byte("wingdings", low) {
+            return Some(mapped);
+        }
+        if (0x20..=0x7E).contains(&low) {
+            return Some(low as char);
+        }
+        return Some('•');
+    }
+    None
+}
+
+fn decode_symbol_byte(b: u8) -> char {
+    match b {
+        0x22 => '∀',
+        0x24 => '∃',
+        0x27 => '∋',
+        0x2A => '∗',
+        0x2D => '−',
+        0x40 => '≅',
+        0x41 => 'Α',
+        0x42 => 'Β',
+        0x43 => 'Χ',
+        0x44 => 'Δ',
+        0x45 => 'Ε',
+        0x46 => 'Φ',
+        0x47 => 'Γ',
+        0x48 => 'Η',
+        0x49 => 'Ι',
+        0x4A => 'ϑ',
+        0x4B => 'Κ',
+        0x4C => 'Λ',
+        0x4D => 'Μ',
+        0x4E => 'Ν',
+        0x4F => 'Ο',
+        0x50 => 'Π',
+        0x51 => 'Θ',
+        0x52 => 'Ρ',
+        0x53 => 'Σ',
+        0x54 => 'Τ',
+        0x55 => 'Υ',
+        0x56 => 'ς',
+        0x57 => 'Ω',
+        0x58 => 'Ξ',
+        0x59 => 'Ψ',
+        0x5A => 'Ζ',
+        0x5C => '∴',
+        0x5E => '⊥',
+        0x61 => 'α',
+        0x62 => 'β',
+        0x63 => 'χ',
+        0x64 => 'δ',
+        0x65 => 'ε',
+        0x66 => 'φ',
+        0x67 => 'γ',
+        0x68 => 'η',
+        0x69 => 'ι',
+        0x6A => 'ϕ',
+        0x6B => 'κ',
+        0x6C => 'λ',
+        0x6D => 'μ',
+        0x6E => 'ν',
+        0x6F => 'ο',
+        0x70 => 'π',
+        0x71 => 'θ',
+        0x72 => 'ρ',
+        0x73 => 'σ',
+        0x74 => 'τ',
+        0x75 => 'υ',
+        0x76 => 'ϖ',
+        0x77 => 'ω',
+        0x78 => 'ξ',
+        0x79 => 'ψ',
+        0x7A => 'ζ',
+        0x7E => '∼',
+        0xA0 => '€',
+        0xA2 => '′',
+        0xA3 => '≤',
+        0xA4 => '⁄',
+        0xA5 => '∞',
+        0xA6 => 'ƒ',
+        0xA7 => '♣',
+        0xA8 => '♦',
+        0xA9 => '♥',
+        0xAA => '♠',
+        0xAB => '↔',
+        0xAC => '←',
+        0xAD => '↑',
+        0xAE => '→',
+        0xAF => '↓',
+        0xB0 => '°',
+        0xB1 => '±',
+        0xB2 => '″',
+        0xB3 => '≥',
+        0xB4 => '×',
+        0xB5 => '∝',
+        0xB6 => '∂',
+        0xB7 => '•',
+        0xB8 => '÷',
+        0xB9 => '≠',
+        0xBA => '≡',
+        0xBB => '≈',
+        0xBC => '…',
+        0xC4 => '⊗',
+        0xC5 => '⊕',
+        0xC6 => '∅',
+        0xC7 => '∩',
+        0xC8 => '∪',
+        0xC9 => '⊃',
+        0xCA => '⊇',
+        0xCB => '⊄',
+        0xCC => '⊂',
+        0xCD => '⊆',
+        0xCE => '∈',
+        0xCF => '∉',
+        0xD0 => '∠',
+        0xD1 => '∇',
+        0xD2 | 0xE2 => '®',
+        0xD3 | 0xE3 => '©',
+        0xD4 | 0xE4 => '™',
+        0xD5 => '∏',
+        0xD6 => '√',
+        0xD7 => '⋅',
+        0xD8 => '¬',
+        0xD9 => '∧',
+        0xDA => '∨',
+        0xDB => '⇔',
+        0xDC => '⇐',
+        0xDD => '⇑',
+        0xDE => '⇒',
+        0xDF => '⇓',
+        0xE0 => '◊',
+        0xE5 => '∑',
+        0xF2 => '∫',
+        0x20..=0x7D => b as char,
+        _ => '•',
+    }
+}
+
+fn decode_dingbat_byte(font_lc: &str, b: u8) -> Option<char> {
+    if font_lc == "wingdings 2" {
+        return Some(match b {
+            0x50 => '✓',
+            0x4F => '✗',
+            0x52 => '☑',
+            0xA3 => '☐',
+            0x97 | 0x98 => '•',
+            _ => return None,
+        });
+    }
+    Some(match b {
+        0x28 => '☎',
+        0x2A => '✉',
+        0x4A => '☺',
+        0x4C => '☹',
+        0x6C | 0x9F | 0xB7 => '•',
+        0x6E | 0xA7 => '▪',
+        0x6F | 0xA8 => '☐',
+        0x75 | 0x77 => '◆',
+        0x76 => '❖',
+        0xAB => '★',
+        0xD8 | 0xE8 => '➢',
+        0xDF => '←',
+        0xE0 => '→',
+        0xE1 => '↑',
+        0xE2 => '↓',
+        0xFB | 0xFD => '✗',
+        0xFC => '✓',
+        0xFE => '☑',
+        _ => return None,
+    })
+}
+
 struct TableCellPlan<'doc> {
     node: Node<'doc>,
+    col_idx: usize,
     colspan: usize,
     rowspan: usize,
 }
@@ -2289,9 +3926,12 @@ struct TableCellPlan<'doc> {
 struct FieldState {
     depth: usize,
     in_result: bool,
+    suppress_result: bool,
     instr: String,
     link_open: bool,
     in_deleted: bool,
+    tabs: Vec<TabStop>,
+    tab_index: usize,
 }
 
 fn apply_w_width(node: Node<'_>, css: &mut Css) {
@@ -2360,8 +4000,39 @@ fn first_field_arg(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use rupdf_core::CancelToken;
+    use rupdf_display::{Event, PageOptions};
+    use rupdf_font::FontLibrary;
+
     use super::super::super::package::testing::zip;
     use super::*;
+
+    fn test_options() -> OpenOptions {
+        OpenOptions {
+            fonts: Arc::new(FontLibrary::bundled()),
+            ..OpenOptions::default()
+        }
+    }
+
+    fn collect_all_text(doc: &dyn PagedDocument) -> String {
+        let pages = doc.page_count(&CancelToken::new()).expect("page count");
+        let mut out = String::new();
+        for p in 0..pages {
+            let list = doc
+                .display_list(p, &PageOptions::default())
+                .expect("page renders");
+            for event in list.events() {
+                if let Event::FillText { text, .. } = event {
+                    for span in &text.spans {
+                        out.push_str(span.text());
+                    }
+                    out.push(' ');
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
 
     fn sample_docx() -> Arc<[u8]> {
         let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
@@ -2432,27 +4103,221 @@ mod tests {
     #[test]
     fn docx_opens_with_metadata_outline_and_tracked_changes() {
         let data = sample_docx();
-        let doc = open(Arc::clone(&data), &OpenOptions::default()).expect("opens DOCX");
+        let accept_opts = test_options();
+        let doc = open(Arc::clone(&data), &accept_opts).expect("opens DOCX");
         assert_eq!(doc.format(), DocumentFormat::Docx);
         assert_eq!(doc.metadata(MetadataKey::Title).as_deref(), Some("Report"));
         assert_eq!(doc.metadata(MetadataKey::Author).as_deref(), Some("Ada"));
         let outline = doc.outline();
         assert_eq!(outline.len(), 1);
         assert_eq!(outline[0].title, "Intro");
+        let accepted_text = collect_all_text(doc.as_ref());
+        assert!(accepted_text.contains("added"), "got: {accepted_text}");
+        assert!(!accepted_text.contains("removed"), "got: {accepted_text}");
 
-        let shown = open_with(
-            data,
-            &DocxOptions {
-                tracked_changes: TrackedChanges::Show,
-            },
-            &OpenOptions::default(),
-        )
-        .expect("opens with tracked changes shown");
-        assert_eq!(shown.format(), DocumentFormat::Docx);
+        let mut reject_opts = test_options();
+        reject_opts.office.tracked_changes = crate::TrackedChanges::Reject;
+        let rejected = open(Arc::clone(&data), &reject_opts).expect("opens rejected");
+        let rejected_text = collect_all_text(rejected.as_ref());
+        assert!(!rejected_text.contains("added"), "got: {rejected_text}");
+        assert!(rejected_text.contains("removed"), "got: {rejected_text}");
+
+        let mut markup_opts = test_options();
+        markup_opts.office.tracked_changes = crate::TrackedChanges::ShowMarkup;
+        let shown = open(data, &markup_opts).expect("opens with markup");
+        let shown_text = collect_all_text(shown.as_ref());
+        assert!(shown_text.contains("added"), "got: {shown_text}");
+        assert!(shown_text.contains("removed"), "got: {shown_text}");
     }
 
     #[test]
-    fn field_hyperlink_parses_external_and_bookmark_targets() {
+    fn docx_wrappers_continuous_columns_inherited_headers_tblstylepr_and_comments() {
+        let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+        </Relationships>"#;
+        let doc_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+            <Relationship Id="rIdSet" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+            <Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>
+            <Relationship Id="rIdHDef" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+            <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/icon1.svg"/>
+            <Relationship Id="rIdImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/icon2.svg"/>
+        </Relationships>"#;
+        let styles =
+            br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:style w:type="table" w:styleId="GridAccent">
+              <w:name w:val="Grid Table Accent"/>
+              <w:tblPr>
+                <w:tblStyleRowBandSize w:val="1"/>
+                <w:tblBorders>
+                  <w:top w:val="single" w:sz="4" w:color="2F5597"/>
+                  <w:bottom w:val="single" w:sz="4" w:color="2F5597"/>
+                </w:tblBorders>
+              </w:tblPr>
+              <w:tblStylePr w:type="firstRow">
+                <w:rPr><w:b/><w:color w:val="FFFFFF"/></w:rPr>
+                <w:tcPr><w:shd w:val="clear" w:fill="2F5597"/></w:tcPr>
+              </w:tblStylePr>
+              <w:tblStylePr w:type="band1Horz">
+                <w:tcPr><w:shd w:val="clear" w:fill="D9E2F3"/></w:tcPr>
+              </w:tblStylePr>
+            </w:style>
+        </w:styles>"#;
+        let settings =
+            br#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:evenAndOddHeaders/>
+        </w:settings>"#;
+        let header1 =
+            br#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:tbl><w:tr>
+              <w:tc><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>RichCorp Header</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>SecPage </w:t></w:r><w:fldSimple w:instr=" PAGE "/></w:p></w:tc>
+            </w:tr></w:tbl>
+        </w:hdr>"#;
+        let comments = br#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:comment w:id="7" w:author="Reviewer"><w:p><w:r><w:t>Verify figures.</w:t></w:r></w:p></w:comment>
+        </w:comments>"#;
+        let svg_img = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#2f5597"/></svg>"##;
+        let document = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:wpg="http://schemas.openxmlformats.org/office/word/2010/wordprocessingGroup"
+            xmlns:wps="http://schemas.openxmlformats.org/office/word/2010/wordprocessingShape"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+            <w:body>
+              <w:customXml w:element="banner">
+                <w:p>
+                  <w:pPr>
+                    <w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8640"/></w:tabs>
+                    <w:sectPr>
+                      <w:headerReference w:type="default" r:id="rIdHDef"/>
+                      <w:pgSz w:w="12240" w:h="15840"/>
+                      <w:cols w:num="1"/>
+                    </w:sectPr>
+                  </w:pPr>
+                  <w:r><w:t>Executive Summary</w:t><w:tab/><w:sym w:font="Symbol" w:char="F061"/></w:r>
+                </w:p>
+              </w:customXml>
+              <w:sdt>
+                <w:sdtContent>
+                  <w:p>
+                    <w:smartTag w:element="person">
+                      <w:r><w:t>Two-Column Body </w:t></w:r>
+                    </w:smartTag>
+                    <w:ruby>
+                      <w:rt><w:r><w:t>kan</w:t></w:r></w:rt>
+                      <w:rubyBase><w:r><w:t>BaseKanji</w:t></w:r></w:rubyBase>
+                    </w:ruby>
+                    <w:commentReference w:id="7"/>
+                  </w:p>
+                  <w:p>
+                    <w:r>
+                      <mc:AlternateContent>
+                        <mc:Choice Requires="wpg">
+                          <w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/>
+                            <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup">
+                              <wpg:wgp>
+                                <pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic>
+                                <pic:pic><pic:blipFill><a:blip r:embed="rIdImg2"/></pic:blipFill></pic:pic>
+                                <wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>GroupBoxText</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp>
+                              </wpg:wgp>
+                            </a:graphicData></a:graphic>
+                          </wp:inline></w:drawing>
+                        </mc:Choice>
+                      </mc:AlternateContent>
+                    </w:r>
+                  </w:p>
+                  <w:tbl>
+                    <w:tblPr>
+                      <w:tblStyle w:val="GridAccent"/>
+                      <w:tblLook w:firstRow="1" w:noHBand="0"/>
+                    </w:tblPr>
+                    <w:tr><w:tc><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Score</w:t></w:r></w:p></w:tc></w:tr>
+                    <w:tr><w:tc><w:p><w:r><w:t>Latency</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>12ms</w:t></w:r></w:p></w:tc></w:tr>
+                  </w:tbl>
+                </w:sdtContent>
+              </w:sdt>
+              <w:p>
+                <w:pPr>
+                  <w:sectPr>
+                    <w:type w:val="continuous"/>
+                    <w:pgSz w:w="12240" w:h="15840"/>
+                    <w:cols w:num="2" w:space="720"/>
+                  </w:sectPr>
+                </w:pPr>
+                <w:r><w:t>End of continuous columns.</w:t></w:r>
+              </w:p>
+              <w:p><w:r><w:t>Appendix Section</w:t></w:r><w:r><w:control/></w:r></w:p>
+              <w:sectPr>
+                <w:type w:val="nextPage"/>
+                <w:pgSz w:w="12240" w:h="15840"/>
+                <w:pgNumType w:start="4" w:fmt="lowerRoman"/>
+              </w:sectPr>
+            </w:body>
+        </w:document>"#;
+
+        let file = zip(&[
+            ("_rels/.rels", rels),
+            ("word/_rels/document.xml.rels", doc_rels),
+            ("word/styles.xml", styles),
+            ("word/settings.xml", settings),
+            ("word/header1.xml", header1),
+            ("word/comments.xml", comments),
+            ("word/media/icon1.svg", svg_img),
+            ("word/media/icon2.svg", svg_img),
+            ("word/document.xml", document),
+        ]);
+
+        // 1) Default options (`include_comments = false`):
+        // Continuous 1-col -> 2-col sections stay on page 0; `nextPage` Appendix starts on page 1
+        // and inherits `header1.xml` with `pgNumType start=4 lowerRoman` -> `SecPage iv`!
+        let doc = open(Arc::clone(&file), &test_options()).expect("opens DOCX");
+        assert_eq!(
+            doc.page_count(&CancelToken::new()).expect("pages"),
+            2,
+            "continuous section must stay on same page, nextPage section on page 2"
+        );
+        let all_text = collect_all_text(doc.as_ref());
+        assert!(all_text.contains("RichCorp Header"), "got: {all_text}");
+        assert!(all_text.contains("Executive Summary"), "got: {all_text}");
+        assert!(all_text.contains("Two-Column Body"), "got: {all_text}");
+        assert!(all_text.contains("BaseKanji"), "got: {all_text}");
+        assert!(all_text.contains("kan"), "got: {all_text}");
+        assert!(all_text.contains("GroupBoxText"), "got: {all_text}");
+        assert!(all_text.contains("Metric"), "got: {all_text}");
+        assert!(all_text.contains("12ms"), "got: {all_text}");
+        assert!(
+            all_text.contains("SecPage iv"),
+            "appendix should inherit header1 and format page 4 as lowerRoman iv: {all_text}"
+        );
+        assert!(
+            !all_text.contains("Verify figures."),
+            "comments omitted when include_comments is false: {all_text}"
+        );
+        let warnings = doc.take_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("ActiveX")),
+            "expected diagnostic warning for ActiveX control, got: {warnings:?}"
+        );
+
+        // 2) With `include_comments = true`: comments chapter is appended and linked!
+        let mut cm_opts = test_options();
+        cm_opts.office.include_comments = true;
+        let doc_cm = open(file, &cm_opts).expect("opens with comments");
+        let cm_text = collect_all_text(doc_cm.as_ref());
+        assert!(cm_text.contains("[c1]"), "got: {cm_text}");
+        assert!(cm_text.contains("Verify figures."), "got: {cm_text}");
+    }
+
+    #[test]
+    fn symbol_decoding_and_field_hyperlinks_work() {
+        assert_eq!(decode_w_sym("Symbol", "F061"), Some('α'));
+        assert_eq!(decode_w_sym("Symbol", "F0B1"), Some('±'));
+        assert_eq!(decode_w_sym("Wingdings", "F0FC"), Some('✓'));
+        assert_eq!(decode_w_sym("Calibri", "20AC"), Some('€'));
+
         let mut bm = HashMap::new();
         bm.insert("sec1".to_owned(), "/text/sec0.xhtml#bm-sec1".to_owned());
         assert_eq!(
@@ -2462,6 +4327,138 @@ mod tests {
         assert_eq!(
             parse_field_hyperlink("HYPERLINK \\l \"sec1\"", &bm).as_deref(),
             Some("/text/sec0.xhtml#bm-sec1")
+        );
+    }
+
+    #[test]
+    fn docx_html_verifies_tracked_markup_tblstylepr_leaders_ole_and_group_images() {
+        let doc_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+            <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/one.svg"/>
+            <Relationship Id="rIdImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/two.svg"/>
+            <Relationship Id="rIdOle" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ole.svg"/>
+        </Relationships>"#;
+        let styles_xml =
+            br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:style w:type="table" w:styleId="GridAccent">
+              <w:tblStylePr w:type="firstRow">
+                <w:rPr><w:b/><w:color w:val="FFFFFF"/></w:rPr>
+                <w:tcPr><w:shd w:val="clear" w:fill="2F5597"/></w:tcPr>
+              </w:tblStylePr>
+              <w:tblStylePr w:type="band1Horz">
+                <w:tcPr><w:shd w:val="clear" w:fill="D9E2F3"/></w:tcPr>
+              </w:tblStylePr>
+            </w:style>
+        </w:styles>"#;
+        let svg_img = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"#;
+        let doc_xml = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:v="urn:schemas-microsoft-com:vml"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:wpg="http://schemas.openxmlformats.org/office/word/2010/wordprocessingGroup"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+            <w:body>
+              <w:p>
+                <w:ins><w:r><w:t>NewText</w:t></w:r></w:ins>
+                <w:del><w:r><w:delText>OldText</w:delText></w:r></w:del>
+                <w:r><w:ptab w:alignment="right" w:leader="hyphen"/></w:r>
+                <w:ruby><w:rt><w:r><w:t>rt</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>base</w:t></w:r></w:rubyBase></w:ruby>
+                <w:r><w:object><v:shape style="width:30pt;height:20pt"><v:imagedata r:id="rIdOle"/></v:shape></w:object></w:r>
+                <w:r><w:drawing><wp:inline><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup">
+                  <wpg:wgp>
+                    <pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic>
+                    <pic:pic><pic:blipFill><a:blip r:embed="rIdImg2"/></pic:blipFill></pic:pic>
+                  </wpg:wgp>
+                </a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+              </w:p>
+              <w:tbl>
+                <w:tblPr><w:tblStyle w:val="GridAccent"/><w:tblLook w:firstRow="1" w:noHBand="0"/></w:tblPr>
+                <w:tr><w:tc><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:tc></w:tr>
+                <w:tr><w:tc><w:p><w:r><w:t>R1</w:t></w:r></w:p></w:tc></w:tr>
+              </w:tbl>
+            </w:body>
+        </w:document>"#;
+
+        let file = zip(&[
+            ("word/_rels/document.xml.rels", doc_rels),
+            ("word/styles.xml", styles_xml),
+            ("word/media/one.svg", svg_img),
+            ("word/media/two.svg", svg_img),
+            ("word/media/ole.svg", svg_img),
+            ("word/document.xml", doc_xml),
+        ]);
+        let pkg = Package::open(file, &OpenOptions::default()).expect("pkg");
+        let rels = pkg.relationships("word/document.xml");
+        let theme = Theme::default();
+        let styles = Styles::read(&pkg, "word/styles.xml", &theme);
+        let numbering = Numbering::default();
+        let bookmarks = HashMap::new();
+        let mut counters = ListCounters::default();
+        let (mut fns, mut ens, mut cms, mut toc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut hid = 0_usize;
+        let mut ctx = RenderCtx {
+            package: &pkg,
+            rels: &rels,
+            theme: &theme,
+            styles: &styles,
+            numbering: &numbering,
+            bookmarks: &bookmarks,
+            tracked: TrackedChanges::Show,
+            include_comments: false,
+            in_deleted_block: false,
+            cell_override: None,
+            page_fields: None,
+            counters: &mut counters,
+            used_footnotes: &mut fns,
+            used_endnotes: &mut ens,
+            used_comments: &mut cms,
+            toc: &mut toc,
+            heading_id: &mut hid,
+            blocks_left: MAX_BLOCKS,
+        };
+        let parsed = pkg.xml("word/document.xml").expect("doc xml");
+        let body = parsed.root().and_then(|r| r.child("body")).expect("body");
+        let mut out = String::new();
+        for node in body.elements() {
+            ctx.render_block(node, "text/sec0.xhtml", &mut out, 0);
+        }
+
+        assert!(
+            out.contains("<ins class=\"tracked\">NewText</ins>"),
+            "got: {out}"
+        );
+        assert!(
+            out.contains("<del class=\"tracked\">OldText</del>"),
+            "got: {out}"
+        );
+        assert!(
+            out.contains("0.75pt dashed currentColor"),
+            "ptab hyphen leader missing: {out}"
+        );
+        assert!(
+            out.contains("<ruby><rb>base</rb><rt>rt</rt></ruby>"),
+            "ruby order wrong: {out}"
+        );
+        assert!(
+            out.contains("/word/media/ole.svg"),
+            "OLE preview image missing: {out}"
+        );
+        assert!(
+            out.contains("/word/media/one.svg") && out.contains("/word/media/two.svg"),
+            "all wpg:wgp group images must render: {out}"
+        );
+        assert!(
+            out.contains("background-color:#2f5597;"),
+            "firstRow shading missing: {out}"
+        );
+        assert!(
+            out.contains("color:#ffffff;font-weight:bold;"),
+            "firstRow text style missing: {out}"
+        );
+        assert!(
+            out.contains("background-color:#d9e2f3;"),
+            "band1Horz shading missing: {out}"
         );
     }
 }

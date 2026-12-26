@@ -4,12 +4,15 @@ use crate::error::ScriptError;
 
 /// The effects a script can ask for, and the clock it reads.
 ///
-/// Every effect is refused unless the application implements it, and the clock stands still at the
-/// start of 1970 in UTC. Scripts therefore give the same result each time by default.
+/// Every effect is refused unless the application implements it. By default [`ScriptHost::now`]
+/// returns the real wall-clock time in milliseconds since the Unix epoch; implementations may
+/// override it for deterministic tests.
 pub trait ScriptHost {
     /// The current time in milliseconds since 1970 in UTC.
     fn now(&self) -> i64 {
-        0
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0) as i64
     }
 
     /// Seconds to add to UTC to get local time at a moment, given in seconds since 1970.

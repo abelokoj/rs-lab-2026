@@ -148,7 +148,37 @@ pub(super) fn target_entry<L: PageLocator + ?Sized>(
 fn remote_dest_object(target: &LinkTarget) -> Option<Object> {
     match target {
         LinkTarget::Named(name) => Some(PdfString::from_text(name).into()),
-        LinkTarget::Internal(dest) => Some(vec![int(dest.page), Object::name("Fit")].into()),
+        LinkTarget::Internal(dest) => {
+            let page = int(dest.page);
+            let items: Vec<Object> = match dest.view {
+                DestinationView::Position { x, y, zoom } => vec![
+                    page,
+                    Object::name("XYZ"),
+                    x.map_or(Object::Null, real32),
+                    y.map_or(Object::Null, real32),
+                    zoom.map_or(Object::Null, real32),
+                ],
+                DestinationView::Fit => vec![page, Object::name("Fit")],
+                DestinationView::FitWidth(top) => {
+                    vec![page, Object::name("FitH"), top.map_or(Object::Null, real32)]
+                }
+                DestinationView::FitHeight(left) => vec![
+                    page,
+                    Object::name("FitV"),
+                    left.map_or(Object::Null, real32),
+                ],
+                DestinationView::FitArea(rect) => vec![
+                    page,
+                    Object::name("FitR"),
+                    real32(rect.x0),
+                    real32(rect.y0),
+                    real32(rect.x1),
+                    real32(rect.y1),
+                ],
+                _ => vec![page, Object::name("Fit")],
+            };
+            Some(items.into())
+        }
         _ => None,
     }
 }
@@ -471,7 +501,7 @@ pub(super) fn viewer_preferences_dict(prefs: &ViewerPreferences) -> Option<Dict>
 /// stays conformant with PDF 2.0 deprecation rules.
 pub(super) fn info_dict(meta: &DocumentMetadata, pdf_a: Option<PdfALevel>) -> Option<Dict> {
     let mut dict = Dict::new();
-    if pdf_a == Some(PdfALevel::A4) {
+    if matches!(pdf_a, Some(PdfALevel::A4 | PdfALevel::A4f)) {
         if let Some(created) = meta.created {
             dict.set("CreationDate", created.to_pdf_string());
         }

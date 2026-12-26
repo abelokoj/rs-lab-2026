@@ -14,7 +14,7 @@ use super::asn1::Element;
 use super::certificate::Certificate;
 use super::chain::{self, CertificateChain, Usage};
 use super::cms::{self, MessageOptions, SignedMessage, Timestamp};
-use super::dss::{DssData, VriEntry, collect_validation, merge_dss, read_dss, vri_key};
+use super::dss::{DssData, collect_validation, merge_dss, read_dss, vri_key};
 use super::key::{DigestAlgorithm, SignatureCheck};
 use super::revisions::{RevisionChange, diff_revisions, find_revision_ends, read_byte_range};
 use super::signer::{Signer, TimestampSource, ValidationSource};
@@ -260,6 +260,15 @@ pub fn sign_document(
             "a TimestampSource is required for B-T and LTA signatures",
         ));
     }
+    if matches!(
+        options.level,
+        SignatureLevel::PadesLt | SignatureLevel::PadesLta
+    ) && options.validation.is_none()
+    {
+        return Err(ProtectError::InvalidInput(
+            "a ValidationSource is required for B-LT and B-LTA signatures",
+        ));
+    }
 
     let base = materialize_base(file, options.password.as_deref())?;
     let existing_sigs = collect_existing_signatures(&base);
@@ -492,21 +501,22 @@ pub fn sign_document(
                 }
             }
         }
-        let vri = match options.validation {
-            Some(source) => collect_validation(&chain_certs, &options.extra_certificates, source),
-            None => {
-                let mut certs = chain_certs;
-                for extra in &options.extra_certificates {
-                    if !certs.contains(extra) {
-                        certs.push(extra.clone());
-                    }
-                }
-                VriEntry {
-                    certificates: certs,
-                    ..VriEntry::default()
-                }
-            }
-        };
+        let val_source = options.validation.ok_or(ProtectError::InvalidInput(
+            "a ValidationSource is required for B-LT and B-LTA signatures",
+        ))?;
+        let existing_dss = super::dss::read_dss(&signed);
+        let existing_has_ltv = !existing_dss.certificates.is_empty()
+            || !existing_dss.crls.is_empty()
+            || !existing_dss.ocsps.is_empty();
+        let vri = collect_validation(&chain_certs, &options.extra_certificates, val_source);
+        let has_revocation = !vri.ocsps.is_empty() || !vri.crls.is_empty();
+        let has_extra_certs =
+            vri.certificates.len() > chain_certs.len() || !options.extra_certificates.is_empty();
+        if !has_revocation && !has_extra_certs && !existing_has_ltv {
+            return Err(ProtectError::InvalidInput(
+                "ValidationSource returned no LTV validation material (OCSP, CRL, or issuer certificates) for B-LT/B-LTA",
+            ));
+        }
         vri_entries.push((vri_key(&cms_der), vri));
         let mut dss_edit = Edit::new(&signed);
         merge_dss(
@@ -1188,11 +1198,26 @@ fn verify_one(
                         Usage::Timestamps,
                     )
                 });
-                if ts_digest_ok
-                    && ts_check == SignatureCheck::Valid
-                    && options.validation_time.is_none()
-                {
-                    validation_time = ts.time;
+                let ts_trusted = ts_chain
+                    .as_ref()
+                    .is_some_and(CertificateChain::leads_to_supplied_root);
+                if ts_digest_ok && ts_check == SignatureCheck::Valid {
+                    if ts_trusted {
+                        if options.validation_time.is_none() {
+                            validation_time = ts.time;
+                        }
+                    } else {
+                        warnings.push(
+                            "signature time stamp authority certificate chain is not trusted; \
+                             time stamp signing time was not used to anchor certificate validity"
+                                .into(),
+                        );
+                        if options.validation_time.is_none() {
+                            validation_time = current_unix_time();
+                        }
+                    }
+                } else if options.validation_time.is_none() {
+                    validation_time = current_unix_time();
                 }
                 timestamp_report = Some(TimestampReport {
                     time: ts.time,
@@ -2010,5 +2035,90 @@ mod tests {
         ));
         // Normal default reserved size succeeds.
         assert!(sign_document(&doc, &signer, &SignOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn pades_lt_and_lta_reject_missing_or_empty_validation_material() {
+        struct EmptyValidation;
+        impl super::super::signer::ValidationSource for EmptyValidation {
+            fn fetch(&self, _url: &str) -> Result<Vec<u8>, super::super::signer::SignError> {
+                Err(super::super::signer::SignError::new("no network"))
+            }
+        }
+
+        let doc = page_file("", "BT ET", "");
+        let signer = testing::signer();
+
+        // Missing ValidationSource for B-LT must return an error rather than writing B-B.
+        let err_none = sign_document(
+            &doc,
+            &signer,
+            &SignOptions {
+                level: SignatureLevel::PadesLt,
+                signing_time: Some(testing::NOW),
+                timestamps: Some(&testing::TestAuthority),
+                validation: None,
+                ..SignOptions::default()
+            },
+        );
+        assert!(matches!(err_none, Err(ProtectError::InvalidInput(_))));
+
+        // ValidationSource returning zero OCSP/CRL/issuer material with no existing DSS must fail.
+        let err_empty = sign_document(
+            &doc,
+            &signer,
+            &SignOptions {
+                level: SignatureLevel::PadesLt,
+                signing_time: Some(testing::NOW),
+                timestamps: Some(&testing::TestAuthority),
+                validation: Some(&EmptyValidation),
+                ..SignOptions::default()
+            },
+        );
+        assert!(matches!(err_empty, Err(ProtectError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn untrusted_timestamp_does_not_anchor_expired_signer_certificate() {
+        let doc = page_file("", "BT ET", "");
+        // Expired signer certificate: valid way in the past (before NOW), expired at NOW and today.
+        let expired = testing::expired_signer();
+        let signed = sign_document(
+            &doc,
+            &expired,
+            &SignOptions {
+                level: SignatureLevel::PadesBT,
+                signing_time: Some(1_580_000_000),
+                timestamps: Some(&testing::TestAuthority),
+                ..SignOptions::default()
+            },
+        )
+        .expect("signs B-T");
+
+        // Supplying signer root in `roots` while `timestamp_roots` is empty means the TSA chain is
+        // NOT trusted (`ChainEnd::UnknownRoot`), so `genTime` must NOT make the expired cert valid!
+        let reports = verify(
+            &signed,
+            &VerifyOptions {
+                roots: vec![test_root()],
+                timestamp_roots: Some(Vec::new()),
+                validation_time: None,
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("verifies");
+        assert_eq!(reports.len(), 1);
+        let rep = &reports[0];
+        let chain = rep.chain.as_ref().expect("signer chain");
+        assert!(
+            chain.problems.contains(&ChainProblem::Expired { index: 0 }),
+            "expired signer cert must not be rescued by untrusted TSA: {:?}",
+            chain.problems
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("not trusted")),
+            "expected untrusted TSA warning, got {:?}",
+            rep.warnings
+        );
     }
 }

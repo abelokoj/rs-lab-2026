@@ -310,6 +310,11 @@ impl Security {
         })
     }
 
+    /// Returns whether `dict` matches the encryption dictionary this security state opened.
+    pub(crate) fn matches_dict(&self, dict: &Dict) -> bool {
+        &self.dict == dict
+    }
+
     pub(crate) fn permissions(&self) -> Permissions {
         match self.access {
             Access::Owner => Permissions::ALL,

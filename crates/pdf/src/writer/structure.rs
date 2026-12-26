@@ -12,7 +12,9 @@ use super::conformance::WriterConformanceState;
 use super::error::WritePdfError;
 use super::objects::{Target, write_number_tree_target};
 use crate::syntax::object::int;
-use crate::syntax::{Dict, Name, ObjRef, Object, PdfString};
+use crate::syntax::{
+    Dict, Edit, Name, ObjRef, Object, PdfString, read_number_tree, write_number_tree,
+};
 
 /// Scope of a table header cell (`TH`) for accessibility (ISO 32000-2, Table 384).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,8 +74,15 @@ pub struct StructureNodeId(pub(super) usize);
 #[derive(Debug, Clone)]
 enum Kid {
     Element(usize),
-    Mcid { page_ref: ObjRef, mcid: i64 },
-    ObjectRef { page_ref: ObjRef, annot_ref: ObjRef },
+    Mcid {
+        page_ref: ObjRef,
+        stm_ref: Option<ObjRef>,
+        mcid: i64,
+    },
+    ObjectRef {
+        page_ref: ObjRef,
+        annot_ref: ObjRef,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +118,16 @@ impl StructureBuilder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a structure builder whose `/ParentTree` keys begin at `start_key` so newly inserted
+    /// pages and objects never collide with an existing document's `/ParentTree`.
+    #[must_use]
+    pub(super) fn with_start_key(start_key: i64) -> Self {
+        Self {
+            next_parent_key: start_key.max(0),
+            ..Self::default()
+        }
     }
 
     /// Returns `true` when at least one structure element has been added.
@@ -236,11 +255,17 @@ impl StructureBuilder {
         }
     }
 
-    /// Records a marked-content identifier (`MCID`) on `page_ref` under the current element and
-    /// registers it in the page's `/ParentTree` array.
-    pub(super) fn add_mcid(&mut self, page_key: i64, page_ref: ObjRef, mcid: i64) -> Option<&str> {
+    /// Records a marked-content identifier (`MCID`) on `page_ref` (or inside Form `XObject`
+    /// `stm_ref` when `Some`) under the current element and registers it in `/ParentTree`.
+    pub(super) fn add_mcid_in_stream(
+        &mut self,
+        stream_key: i64,
+        page_ref: ObjRef,
+        stm_ref: Option<ObjRef>,
+        mcid: i64,
+    ) -> Option<&str> {
         let idx = self.current()?;
-        let entries = self.page_parents.entry(page_key).or_default();
+        let entries = self.page_parents.entry(stream_key).or_default();
         let slot = usize::try_from(mcid).ok()?;
         if entries.len() <= slot {
             entries.resize(slot + 1, idx);
@@ -251,7 +276,11 @@ impl StructureBuilder {
         if node.page_ref.is_none() {
             node.page_ref = Some(page_ref);
         }
-        node.kids.push(Kid::Mcid { page_ref, mcid });
+        node.kids.push(Kid::Mcid {
+            page_ref,
+            stm_ref,
+            mcid,
+        });
         Some(node.name.as_str())
     }
 
@@ -407,13 +436,20 @@ impl StructureBuilder {
                 .iter()
                 .map(|kid| match *kid {
                     Kid::Element(child_idx) => Object::Reference(elem_refs[child_idx]),
-                    Kid::Mcid { page_ref, mcid } => {
-                        if node.page_ref == Some(page_ref) {
+                    Kid::Mcid {
+                        page_ref,
+                        stm_ref,
+                        mcid,
+                    } => {
+                        if stm_ref.is_none() && node.page_ref == Some(page_ref) {
                             Object::Int(mcid)
                         } else {
                             let mut mcr = Dict::new();
                             mcr.set("Type", Object::name("MCR"));
                             mcr.set("Pg", page_ref);
+                            if let Some(stm) = stm_ref {
+                                mcr.set("Stm", stm);
+                            }
                             mcr.set("MCID", mcid);
                             mcr.into()
                         }
@@ -467,6 +503,201 @@ impl StructureBuilder {
             root_dict.set("RoleMap", rm);
         }
         target.put(struct_root_ref, root_dict.into())?;
+        Ok(Some(struct_root_ref))
+    }
+
+    /// Writes a new `/StructTreeRoot` or merges newly created structure elements, `/ParentTree`
+    /// entries, and `/RoleMap` mappings into an existing `/StructTreeRoot` on `edit`.
+    pub(super) fn write_or_merge(&self, edit: &mut Edit) -> Result<Option<ObjRef>, WritePdfError> {
+        if self.nodes.is_empty() {
+            return Ok(None);
+        }
+        let snap = edit.file().clone();
+        let catalog = snap.root();
+        let existing_sr_entry = catalog.get("StructTreeRoot").cloned();
+        let Some(existing_sr) = existing_sr_entry
+            .as_ref()
+            .and_then(|o| snap.resolve(o).as_dict().cloned())
+        else {
+            return self.write(edit);
+        };
+
+        let struct_root_ref = match existing_sr_entry.as_ref().and_then(Object::as_reference) {
+            Some(id) if snap.object(id).as_dict().is_some() => id,
+            _ => edit.allocate(),
+        };
+
+        let mut elem_refs = Vec::with_capacity(self.nodes.len());
+        for _ in 0..self.nodes.len() {
+            elem_refs.push(edit.allocate());
+        }
+
+        // If node 0 is our synthetic Document wrapper without direct MCIDs/attributes, attach its
+        // top-level child elements straight onto the existing StructTreeRoot so we don't nest a
+        // duplicate Document node when editing an already-tagged document.
+        let unwrap_synthetic_doc = self.nodes[0].name == "Document"
+            && self.nodes[0].attrs == StructureAttributes::default()
+            && self.nodes[0]
+                .kids
+                .iter()
+                .all(|k| matches!(k, Kid::Element(_)));
+
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if idx == 0 && unwrap_synthetic_doc {
+                continue;
+            }
+            let mut dict = Dict::new();
+            dict.set("Type", Object::name("StructElem"));
+            dict.set("S", Object::name(&node.name));
+            let parent_ref = match node.parent {
+                Some(0) if unwrap_synthetic_doc => struct_root_ref,
+                Some(p) => elem_refs[p],
+                None => struct_root_ref,
+            };
+            dict.set("P", parent_ref);
+            if let Some(pg) = node.page_ref {
+                dict.set("Pg", pg);
+            }
+            if let Some(alt) = &node.attrs.alt {
+                dict.set("Alt", PdfString::from_text(alt));
+            }
+            if let Some(actual) = &node.attrs.actual_text {
+                dict.set("ActualText", PdfString::from_text(actual));
+            }
+            if let Some(exp) = &node.attrs.expansion {
+                dict.set("E", PdfString::from_text(exp));
+            }
+            if let Some(title) = &node.attrs.title {
+                dict.set("T", PdfString::from_text(title));
+            }
+            if let Some(lang) = &node.attrs.language {
+                dict.set("Lang", PdfString::from_text(lang));
+            }
+            if let Some(elem_id) = &node.attrs.id {
+                dict.set("ID", PdfString::new(elem_id.as_bytes()));
+            }
+            if let Some(table_attr) = build_table_attributes(&node.attrs) {
+                dict.set("A", table_attr);
+            }
+
+            let kids: Vec<Object> = node
+                .kids
+                .iter()
+                .map(|kid| match *kid {
+                    Kid::Element(child_idx) => Object::Reference(elem_refs[child_idx]),
+                    Kid::Mcid {
+                        page_ref,
+                        stm_ref,
+                        mcid,
+                    } => {
+                        if stm_ref.is_none() && node.page_ref == Some(page_ref) {
+                            Object::Int(mcid)
+                        } else {
+                            let mut mcr = Dict::new();
+                            mcr.set("Type", Object::name("MCR"));
+                            mcr.set("Pg", page_ref);
+                            if let Some(stm) = stm_ref {
+                                mcr.set("Stm", stm);
+                            }
+                            mcr.set("MCID", mcid);
+                            mcr.into()
+                        }
+                    }
+                    Kid::ObjectRef {
+                        page_ref,
+                        annot_ref,
+                    } => {
+                        let mut objr = Dict::new();
+                        objr.set("Type", Object::name("OBJR"));
+                        objr.set("Pg", page_ref);
+                        objr.set("Obj", annot_ref);
+                        objr.into()
+                    }
+                })
+                .collect();
+            if kids.len() == 1 {
+                dict.set("K", kids[0].clone());
+            } else if !kids.is_empty() {
+                dict.set("K", kids);
+            }
+            edit.set(elem_refs[idx], dict);
+        }
+
+        let new_top_kids: Vec<Object> = if unwrap_synthetic_doc {
+            self.nodes[0]
+                .kids
+                .iter()
+                .filter_map(|k| match *k {
+                    Kid::Element(c) => Some(Object::Reference(elem_refs[c])),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            vec![Object::Reference(elem_refs[0])]
+        };
+
+        let mut merged_k: Vec<Object> = match existing_sr.get("K") {
+            None => Vec::new(),
+            Some(k_obj) => match snap.resolve(k_obj) {
+                Object::Array(arr) => arr.to_vec(),
+                Object::Null => Vec::new(),
+                _ => vec![k_obj.clone()],
+            },
+        };
+        merged_k.extend(new_top_kids);
+
+        let mut parent_entries: Vec<(i64, Object)> = existing_sr
+            .get("ParentTree")
+            .map(|pt| read_number_tree(&snap, pt))
+            .unwrap_or_default();
+        for (&page_key, elem_indices) in &self.page_parents {
+            let arr: Vec<Object> = elem_indices
+                .iter()
+                .map(|&idx| Object::Reference(elem_refs[idx]))
+                .collect();
+            let arr_ref = edit.add(arr);
+            parent_entries.retain(|(k, _)| *k != page_key);
+            parent_entries.push((page_key, arr_ref.into()));
+        }
+        for (&obj_key, &elem_idx) in &self.object_parents {
+            parent_entries.retain(|(k, _)| *k != obj_key);
+            parent_entries.push((obj_key, Object::Reference(elem_refs[elem_idx])));
+        }
+        let parent_tree_obj = write_number_tree(edit, parent_entries);
+        let parent_tree_ref = match parent_tree_obj {
+            Object::Reference(r) => r,
+            other => edit.add(other),
+        };
+
+        let mut updated_sr = existing_sr;
+        updated_sr.set("Type", Object::name("StructTreeRoot"));
+        if merged_k.len() == 1 {
+            updated_sr.set("K", merged_k.remove(0));
+        } else if !merged_k.is_empty() {
+            updated_sr.set("K", merged_k);
+        }
+        updated_sr.set("ParentTree", parent_tree_ref);
+        let prev_next = snap
+            .get(&updated_sr, "ParentTreeNextKey")
+            .as_int()
+            .unwrap_or(0);
+        updated_sr.set("ParentTreeNextKey", prev_next.max(self.next_parent_key));
+
+        if !self.role_map.is_empty() {
+            let mut rm = snap
+                .get(&updated_sr, "RoleMap")
+                .as_dict()
+                .cloned()
+                .unwrap_or_default();
+            for (custom, std_name) in &self.role_map {
+                if !rm.contains_key(custom) {
+                    rm.insert(Name::new(custom), Object::name(std_name));
+                }
+            }
+            updated_sr.set("RoleMap", rm);
+        }
+
+        edit.set(struct_root_ref, updated_sr);
         Ok(Some(struct_root_ref))
     }
 }

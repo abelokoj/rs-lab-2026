@@ -73,6 +73,33 @@ pub enum ExportFilter {
     All,
 }
 
+/// HTTP request method used for a `/SubmitForm` action (ISO 32000-2, table 241).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HttpMethod {
+    /// HTTP `GET` (used when [`SubmitFlags::GET_METHOD`] is set and not submitting a full PDF).
+    Get,
+    /// HTTP `POST` (default, and always used when [`SubmitFlags::SUBMIT_PDF`] is set).
+    #[default]
+    Post,
+}
+
+impl HttpMethod {
+    /// Returns the uppercase HTTP verb (`"GET"` or `"POST"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+        }
+    }
+}
+
+impl std::fmt::Display for HttpMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Output format produced by [`submit_data`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SubmitFormat {
@@ -85,6 +112,8 @@ pub enum SubmitFormat {
     Xfdf,
     /// JSON object mapping field names to values (`application/json`).
     Json,
+    /// Entire PDF document (`application/pdf`, when [`SubmitFlags::SUBMIT_PDF`] is set).
+    Pdf,
 }
 
 flags! {
@@ -119,6 +148,40 @@ flags! {
     }
 }
 
+impl SubmitFlags {
+    /// Returns whether [`Self::SUBMIT_PDF`] (bit 9, `1 << 8`) is set.
+    #[must_use]
+    pub const fn submit_pdf(self) -> bool {
+        self.contains(Self::SUBMIT_PDF)
+    }
+
+    /// Returns the HTTP request method implied by these flags: [`HttpMethod::Get`] when
+    /// [`Self::GET_METHOD`] (bit 4, `1 << 3`) is set and [`Self::SUBMIT_PDF`] is not set,
+    /// otherwise [`HttpMethod::Post`].
+    #[must_use]
+    pub const fn http_method(self) -> HttpMethod {
+        if self.contains(Self::GET_METHOD) && !self.contains(Self::SUBMIT_PDF) {
+            HttpMethod::Get
+        } else {
+            HttpMethod::Post
+        }
+    }
+
+    /// Returns the submission payload format implied by these flags.
+    #[must_use]
+    pub const fn format(self) -> SubmitFormat {
+        if self.contains(Self::SUBMIT_PDF) {
+            SubmitFormat::Pdf
+        } else if self.contains(Self::XFDF) {
+            SubmitFormat::Xfdf
+        } else if self.contains(Self::EXPORT_FORMAT) {
+            SubmitFormat::UrlEncoded
+        } else {
+            SubmitFormat::Fdf
+        }
+    }
+}
+
 /// Options for [`submit_data`]. Data is returned to the caller and never sent over a network.
 #[derive(Debug, Clone, Default)]
 pub struct SubmitOptions<'a> {
@@ -137,6 +200,10 @@ pub struct SubmitOptions<'a> {
 pub struct SubmittedData {
     /// Target URL from the action or options, if any.
     pub target_url: Option<String>,
+    /// HTTP request method (`GET` or `POST`).
+    pub http_method: HttpMethod,
+    /// Whether this submission transmits the entire PDF document (`SubmitPDF`).
+    pub submit_pdf: bool,
     /// MIME content type for `payload`.
     pub content_type: &'static str,
     /// Encoded payload bytes.
@@ -423,6 +490,17 @@ impl<'a> FormEdit<'a> {
         group_name: &str,
         field_ids: &[ObjRef],
     ) -> Result<ObjRef, InteractiveError> {
+        split_field_name(group_name)?;
+        {
+            let form = Form::new(self.edit.file());
+            for &id in field_ids {
+                let field = form.find_by_id(id).ok_or(InteractiveError::NotAField)?;
+                let full = field.full_name();
+                if group_name == full || group_name.starts_with(&format!("{full}.")) {
+                    return Err(InteractiveError::InvalidName(group_name.to_owned()));
+                }
+            }
+        }
         let group_id = self.create_group(group_name)?;
         for &id in field_ids {
             let field = Form::new(self.edit.file())
@@ -445,12 +523,59 @@ impl<'a> FormEdit<'a> {
         Ok(group_id)
     }
 
+    /// Renames a non-terminal field group `from` to `to` (reparenting it if `to` has a different
+    /// dot-separated prefix).
+    ///
+    /// Rejects renaming a group to itself (`to == from`) or under any of its own descendants
+    /// (`to.starts_with("{from}.")`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InteractiveError::InvalidName`] if `from` or `to` is invalid or `to` equals or is
+    /// nested under `from`, [`InteractiveError::NoSuchField`] if `from` does not exist,
+    /// [`InteractiveError::WrongType`] if `from` is a terminal widget field, or
+    /// [`InteractiveError::NameTaken`] if `to` already exists.
+    pub fn rename_group(&mut self, from: &str, to: &str) -> Result<(), InteractiveError> {
+        split_field_name(from)?;
+        let segments = split_field_name(to)?;
+        if to == from || to.starts_with(&format!("{from}.")) {
+            return Err(InteractiveError::InvalidName(to.to_owned()));
+        }
+        let form = Form::new(self.edit.file());
+        let group = form
+            .find(from)
+            .ok_or_else(|| InteractiveError::NoSuchField(from.to_owned()))?;
+        if group.is_terminal() && !group.widgets().is_empty() {
+            return Err(InteractiveError::WrongType("not a field group"));
+        }
+        let group_id = group.id().ok_or(InteractiveError::NotAField)?;
+        if form.find(to).is_some() {
+            return Err(InteractiveError::NameTaken(to.to_owned()));
+        }
+        let (parent_segments, leaf_name) = segments.split_at(segments.len() - 1);
+        let new_parent = if parent_segments.is_empty() {
+            None
+        } else {
+            Some(self.ensure_parent_chain(parent_segments)?)
+        };
+        if new_parent == Some(group_id) {
+            return Err(InteractiveError::InvalidName(to.to_owned()));
+        }
+        if new_parent != group.parent() {
+            self.reparent_field(group_id, group.parent(), new_parent)?;
+        }
+        self.edit.update_dict(group_id, |dict| {
+            dict.set("T", read::text_object(leaf_name[0]));
+        })?;
+        Ok(())
+    }
+
     /// Renames a field (or moves it to a different dot-separated group path).
     ///
     /// # Errors
     ///
     /// Returns [`InteractiveError::NotAField`] if `id` is not a field,
-    /// [`InteractiveError::InvalidName`] if `new_name` is invalid, or
+    /// [`InteractiveError::InvalidName`] if `new_name` is invalid or under `id`'s own subtree, or
     /// [`InteractiveError::NameTaken`] if another field already has `new_name`.
     pub fn rename_field(&mut self, id: ObjRef, new_name: &str) -> Result<(), InteractiveError> {
         let segments = split_field_name(new_name)?;
@@ -459,6 +584,9 @@ impl<'a> FormEdit<'a> {
         let field_id = field.id().ok_or(InteractiveError::NotAField)?;
         if field.full_name() == new_name {
             return Ok(());
+        }
+        if new_name.starts_with(&format!("{}.", field.full_name())) {
+            return Err(InteractiveError::InvalidName(new_name.to_owned()));
         }
         if form.find(new_name).is_some() {
             return Err(InteractiveError::NameTaken(new_name.to_owned()));
@@ -733,7 +861,12 @@ impl<'a> FormEdit<'a> {
         let on_state = widget.on_state();
         match kind {
             FieldKind::CheckBox => {
-                let next = if field.is_checked() {
+                let is_this_on = if field.widgets().len() > 1 {
+                    widget.appearance_state().as_deref() == Some(on_state.as_str())
+                } else {
+                    field.is_checked()
+                };
+                let next = if is_this_on {
                     FieldValue::Button("Off".to_owned())
                 } else {
                     FieldValue::Button(on_state)
@@ -954,13 +1087,17 @@ impl<'a> FormEdit<'a> {
                 self.edit.update_dict(field_id, |dict| {
                     dict.set("V", Object::Name(Name::new(&state)));
                 })?;
-                for widget in field.widgets() {
+                let exports = field.export_values();
+                for (index, widget) in field.widgets().iter().enumerate() {
                     if let Some(wid) = widget.id() {
-                        let widget_state = if state == "Off" {
-                            "Off".to_owned()
-                        } else {
-                            widget.on_state()
-                        };
+                        let on_state = widget.on_state();
+                        let export_matches = exports.get(index).is_some_and(|exp| exp == &state);
+                        let widget_state =
+                            if state != "Off" && (on_state == state || export_matches) {
+                                on_state
+                            } else {
+                                "Off".to_owned()
+                            };
                         let _ = self.edit.update_dict(wid, |dict| {
                             dict.set("AS", Object::Name(Name::new(&widget_state)));
                         });
@@ -1597,8 +1734,15 @@ impl<'a> FieldEdit<'a> {
         if redraw {
             let form = Form::new(edit.file());
             if let Some(field) = form.find_by_id(id) {
+                let is_toggle = matches!(
+                    field.kind(),
+                    Some(FieldKind::CheckBox | FieldKind::RadioGroup)
+                );
                 for widget in field.widgets() {
                     if let Some(wid) = widget.id() {
+                        if is_toggle {
+                            invalidate_toggle_ap_streams(edit, wid);
+                        }
                         appearances.update(edit, wid)?;
                     }
                 }
@@ -1608,11 +1752,33 @@ impl<'a> FieldEdit<'a> {
                 .as_dict()
                 .is_some_and(|d| d.contains_key("Subtype"))
             {
+                invalidate_toggle_ap_streams(edit, id);
                 appearances.update(edit, id)?;
             }
         }
         Ok(id)
     }
+}
+
+fn invalidate_toggle_ap_streams(edit: &mut Edit, widget_id: ObjRef) {
+    let file = edit.file().clone();
+    let Some(wdict) = file.object(widget_id).as_dict().cloned() else {
+        return;
+    };
+    let ap = read::dict(&file, &wdict, "AP");
+    let normal = file.get(&ap, "N");
+    let Some(states) = normal.as_dict() else {
+        return;
+    };
+    let mut nulled = Dict::new();
+    for (key, _) in states.iter() {
+        nulled.insert(key.clone(), Object::Null);
+    }
+    let mut next_ap = Dict::new();
+    next_ap.set("N", nulled);
+    let _ = edit.update_dict(widget_id, |dict| {
+        dict.set("AP", next_ap);
+    });
 }
 
 /// Removes a deleted widget annotation from its owning form field. If that was the field's last
@@ -1743,7 +1909,19 @@ pub fn submit_data(
         values.insert(key, value);
     }
 
-    let (content_type, payload) = match options.format {
+    let submit_pdf = options.flags.submit_pdf() || options.format == SubmitFormat::Pdf;
+    let effective_format = if submit_pdf {
+        SubmitFormat::Pdf
+    } else {
+        options.format
+    };
+    let http_method = if submit_pdf {
+        HttpMethod::Post
+    } else {
+        options.flags.http_method()
+    };
+
+    let (content_type, payload) = match effective_format {
         SubmitFormat::UrlEncoded => (
             "application/x-www-form-urlencoded",
             encode_url_form(&values).into_bytes(),
@@ -1754,10 +1932,16 @@ pub fn submit_data(
         ),
         SubmitFormat::Fdf => ("application/vnd.fdf", encode_fdf(&values)),
         SubmitFormat::Json => ("application/json", encode_json(&values).into_bytes()),
+        SubmitFormat::Pdf => (
+            "application/pdf",
+            crate::syntax::write::write(file, &crate::syntax::write::WriteOptions::default())?,
+        ),
     };
 
     Ok(SubmittedData {
         target_url: options.target_url.map(str::to_owned),
+        http_method,
+        submit_pdf,
         content_type,
         payload,
         values,
@@ -1939,56 +2123,96 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+#[derive(Default)]
+struct FieldExportNode<'a> {
+    value: Option<&'a FieldValue>,
+    kids: BTreeMap<&'a str, Self>,
+}
+
+impl<'a> FieldExportNode<'a> {
+    fn from_values(values: &'a BTreeMap<String, FieldValue>) -> Self {
+        let mut root = Self::default();
+        for (name, value) in values {
+            let mut node = &mut root;
+            for segment in name.split('.') {
+                node = node.kids.entry(segment).or_default();
+            }
+            node.value = Some(value);
+        }
+        root
+    }
+
+    fn write_xfdf_children(&self, out: &mut String) {
+        for (name, child) in &self.kids {
+            let _ = write!(out, "<field name=\"{}\">", escape_attribute(name));
+            if let Some(value) = child.value {
+                match value {
+                    FieldValue::None => {}
+                    FieldValue::Text(s) | FieldValue::Button(s) => {
+                        let _ = write!(out, "<value>{}</value>", escape_text(s));
+                    }
+                    FieldValue::Choices(items) => {
+                        for item in items {
+                            let _ = write!(out, "<value>{}</value>", escape_text(item));
+                        }
+                    }
+                }
+            }
+            child.write_xfdf_children(out);
+            out.push_str("</field>\n");
+        }
+    }
+
+    fn write_fdf_children(&self, out: &mut Vec<u8>) {
+        for (name, child) in &self.kids {
+            out.extend_from_slice(b"<< /T ");
+            write_object(out, &Object::String(PdfString::from_text(name)));
+            if let Some(value) = child.value {
+                match value {
+                    FieldValue::None => {}
+                    FieldValue::Text(s) => {
+                        out.extend_from_slice(b" /V ");
+                        write_object(out, &Object::String(PdfString::from_text(s)));
+                    }
+                    FieldValue::Button(s) => {
+                        out.extend_from_slice(b" /V ");
+                        write_object(out, &Object::Name(Name::new(s)));
+                    }
+                    FieldValue::Choices(items) => {
+                        out.extend_from_slice(b" /V [");
+                        for item in items {
+                            write_object(out, &Object::String(PdfString::from_text(item)));
+                        }
+                        out.push(b']');
+                    }
+                }
+            }
+            if !child.kids.is_empty() {
+                out.extend_from_slice(b" /Kids [");
+                child.write_fdf_children(out);
+                out.push(b']');
+            }
+            out.extend_from_slice(b" >>\n");
+        }
+    }
+}
+
 fn encode_xfdf(values: &BTreeMap<String, FieldValue>) -> String {
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <xfdf xmlns=\"http://ns.adobe.com/xfdf/\" xml:space=\"preserve\">\n\
          <fields>\n",
     );
-    for (name, value) in values {
-        let _ = write!(out, "<field name=\"{}\">", escape_attribute(name));
-        match value {
-            FieldValue::None => {}
-            FieldValue::Text(s) | FieldValue::Button(s) => {
-                let _ = write!(out, "<value>{}</value>", escape_text(s));
-            }
-            FieldValue::Choices(items) => {
-                for item in items {
-                    let _ = write!(out, "<value>{}</value>", escape_text(item));
-                }
-            }
-        }
-        out.push_str("</field>\n");
-    }
+    let tree = FieldExportNode::from_values(values);
+    tree.write_xfdf_children(&mut out);
     out.push_str("</fields>\n</xfdf>\n");
     out
 }
 
 fn encode_fdf(values: &BTreeMap<String, FieldValue>) -> Vec<u8> {
     let mut out = Vec::from(&b"%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [\n"[..]);
-    for (name, value) in values {
-        out.extend_from_slice(b"<< /T ");
-        write_object(&mut out, &Object::String(PdfString::from_text(name)));
-        match value {
-            FieldValue::None => {}
-            FieldValue::Text(s) => {
-                out.extend_from_slice(b" /V ");
-                write_object(&mut out, &Object::String(PdfString::from_text(s)));
-            }
-            FieldValue::Button(s) => {
-                out.extend_from_slice(b" /V ");
-                write_object(&mut out, &Object::Name(Name::new(s)));
-            }
-            FieldValue::Choices(items) => {
-                out.extend_from_slice(b" /V [");
-                for item in items {
-                    write_object(&mut out, &Object::String(PdfString::from_text(item)));
-                }
-                out.push(b']');
-            }
-        }
-        out.extend_from_slice(b" >>\n");
-    }
+    let tree = FieldExportNode::from_values(values);
+    tree.write_fdf_children(&mut out);
     out.extend_from_slice(b"] >> >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
     out
 }
@@ -2093,4 +2317,320 @@ fn default_widget_dict(page_id: ObjRef, rect: Rect, kind: FieldKind) -> Dict {
         dict.set("MK", mk_dict);
     }
     dict
+}
+
+#[cfg(test)]
+mod tests {
+    use rupdf_core::Rect;
+
+    use super::*;
+    use crate::interactive::testing::{appearances, one_page};
+    use crate::protect::xfdf::{ImportOptions, import_fdf};
+    use crate::syntax::Stream;
+
+    fn custom_form_stream(edit: &mut Edit, content: &[u8]) -> ObjRef {
+        let mut dict = Dict::new();
+        dict.set("Type", Object::name("XObject"));
+        dict.set("Subtype", Object::name("Form"));
+        dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(20),
+                Object::Int(20),
+            ],
+        );
+        edit.add(Stream::new(dict, content.to_vec()))
+    }
+
+    #[test]
+    fn multi_widget_buttons_preserve_existing_ap_and_set_per_widget_as() {
+        let mut edit = Edit::new(&one_page());
+        let mut looks = appearances();
+        let chk = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "prefs",
+                FieldKind::CheckBox,
+                Rect::new(10.0, 10.0, 30.0, 30.0),
+                &mut looks,
+            )
+            .expect("checkbox");
+        let w1 = FormEdit::new(&mut edit)
+            .add_widget(
+                chk,
+                0,
+                Rect::new(40.0, 10.0, 60.0, 30.0),
+                Some("Sms"),
+                &mut looks,
+            )
+            .expect("second checkbox widget");
+        let field = Form::new(edit.file()).find_by_id(chk).expect("field");
+        let w0 = field.widgets()[0].id().expect("w0");
+
+        // Install custom appearance streams on both widgets (/Email + /Off and /Sms + /Off).
+        let s_email = custom_form_stream(&mut edit, b"0 1 0 rg 0 0 20 20 re f");
+        let s_off0 = custom_form_stream(&mut edit, b"0.9 g 0 0 20 20 re f");
+        let s_sms = custom_form_stream(&mut edit, b"0 0 1 rg 0 0 20 20 re f");
+        let s_off1 = custom_form_stream(&mut edit, b"0.8 g 0 0 20 20 re f");
+
+        let set_ap =
+            |edit: &mut Edit, wid: ObjRef, on_key: &str, on_ref: ObjRef, off_ref: ObjRef| {
+                let mut n = Dict::new();
+                n.set(on_key, on_ref);
+                n.set("Off", off_ref);
+                let mut ap = Dict::new();
+                ap.set("N", n);
+                edit.update_dict(wid, |d| {
+                    d.set("AP", ap);
+                    d.set("AS", Object::name("Off"));
+                })
+                .expect("set custom ap");
+            };
+        set_ap(&mut edit, w0, "Email", s_email, s_off0);
+        set_ap(&mut edit, w1, "Sms", s_sms, s_off1);
+
+        // Selecting "Sms" must set w0 to /Off, w1 to /Sms, and preserve custom /AP streams.
+        FormEdit::new(&mut edit)
+            .set_value(
+                chk,
+                &FieldValue::Button("Sms".into()),
+                WritePolicy::EnforceReadOnly,
+                &mut looks,
+            )
+            .expect("select Sms");
+        let updated = Form::new(edit.file()).find("prefs").expect("prefs");
+        assert_eq!(
+            updated.widgets()[0].appearance_state().as_deref(),
+            Some("Off")
+        );
+        assert_eq!(
+            updated.widgets()[1].appearance_state().as_deref(),
+            Some("Sms")
+        );
+
+        let check_ap_refs =
+            |file: &File, wid: ObjRef, on_key: &str, want_on: ObjRef, want_off: ObjRef| {
+                let dict = file.object(wid).as_dict().cloned().expect("widget dict");
+                let ap = read::dict(file, &dict, "AP");
+                let n = read::dict(file, &ap, "N");
+                assert_eq!(n.get(on_key).and_then(Object::as_reference), Some(want_on));
+                assert_eq!(n.get("Off").and_then(Object::as_reference), Some(want_off));
+            };
+        check_ap_refs(edit.file(), w0, "Email", s_email, s_off0);
+        check_ap_refs(edit.file(), w1, "Sms", s_sms, s_off1);
+
+        // Importing XFDF value "Email" flips w0 to /Email and w1 to /Off while preserving /AP.
+        let xfdf =
+            b"<xfdf><fields><field name=\"prefs\"><value>Email</value></field></fields></xfdf>";
+        let imported_vals = parse_xfdf_values(xfdf).expect("xfdf values");
+        FormEdit::new(&mut edit)
+            .import_values(&imported_vals, WritePolicy::EnforceReadOnly, &mut looks)
+            .expect("import xfdf");
+        let after_import = Form::new(edit.file()).find("prefs").expect("prefs");
+        assert_eq!(
+            after_import.widgets()[0].appearance_state().as_deref(),
+            Some("Email")
+        );
+        assert_eq!(
+            after_import.widgets()[1].appearance_state().as_deref(),
+            Some("Off")
+        );
+        check_ap_refs(edit.file(), w0, "Email", s_email, s_off0);
+        check_ap_refs(edit.file(), w1, "Sms", s_sms, s_off1);
+
+        // If /AP /N lacks /Off when switching to /Off, /AP is regenerated with valid streams.
+        edit.update_dict(w0, |d| {
+            let mut n = Dict::new();
+            n.set("Email", s_email);
+            let mut ap = Dict::new();
+            ap.set("N", n);
+            d.set("AP", ap);
+        })
+        .expect("strip Off");
+        FormEdit::new(&mut edit)
+            .set_value(
+                chk,
+                &FieldValue::Button("Off".into()),
+                WritePolicy::EnforceReadOnly,
+                &mut looks,
+            )
+            .expect("set Off");
+        let w0_dict = edit.file().object(w0).as_dict().cloned().expect("w0 dict");
+        let ap = read::dict(edit.file(), &w0_dict, "AP");
+        let n = read::dict(edit.file(), &ap, "N");
+        assert!(
+            n.get("Off")
+                .is_some_and(|o| edit.file().resolve(o).as_stream().is_some())
+        );
+    }
+
+    #[test]
+    fn submit_form_exposes_submit_pdf_http_method_and_hierarchical_fdf() {
+        assert_eq!(SubmitFlags::GET_METHOD.bits(), 1 << 3);
+        assert_eq!(SubmitFlags::SUBMIT_PDF.bits(), 1 << 8);
+        assert_eq!(SubmitFlags::NONE.http_method(), HttpMethod::Post);
+        assert_eq!(SubmitFlags::GET_METHOD.http_method(), HttpMethod::Get);
+        assert_eq!(
+            SubmitFlags::GET_METHOD
+                .with(SubmitFlags::SUBMIT_PDF)
+                .http_method(),
+            HttpMethod::Post
+        );
+        assert!(SubmitFlags::SUBMIT_PDF.submit_pdf());
+
+        let mut edit = Edit::new(&one_page());
+        let mut looks = appearances();
+        let first = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "person.first",
+                FieldKind::Text,
+                Rect::new(10.0, 10.0, 100.0, 30.0),
+                &mut looks,
+            )
+            .expect("first");
+        let last = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "person.last",
+                FieldKind::Text,
+                Rect::new(10.0, 40.0, 100.0, 60.0),
+                &mut looks,
+            )
+            .expect("last");
+        FormEdit::new(&mut edit)
+            .set_value(
+                first,
+                &FieldValue::Text("Ada".into()),
+                WritePolicy::EnforceReadOnly,
+                &mut looks,
+            )
+            .expect("set first");
+        FormEdit::new(&mut edit)
+            .set_value(
+                last,
+                &FieldValue::Text("Lovelace".into()),
+                WritePolicy::EnforceReadOnly,
+                &mut looks,
+            )
+            .expect("set last");
+        let file = edit.commit();
+
+        let fdf = submit_data(
+            &file,
+            &SubmitOptions {
+                format: SubmitFormat::Fdf,
+                ..SubmitOptions::default()
+            },
+        )
+        .expect("fdf");
+        assert_eq!(fdf.http_method, HttpMethod::Post);
+        assert!(!fdf.submit_pdf);
+        let fdf_text = String::from_utf8_lossy(&fdf.payload);
+        assert!(fdf_text.contains("/T (person) /Kids ["));
+        assert!(!fdf_text.contains("/T (person.first)"));
+
+        // Hierarchical FDF round-trips into a fresh form with empty values.
+        let mut target_edit = Edit::new(&file);
+        FormEdit::new(&mut target_edit)
+            .reset(ResetScope::All, &mut looks)
+            .expect("reset");
+        let blank_file = target_edit.commit();
+        let (reimported, report) =
+            import_fdf(&blank_file, &fdf.payload, &ImportOptions::default()).expect("import fdf");
+        assert_eq!(report.fields_updated, 2);
+        assert_eq!(
+            Form::new(&reimported)
+                .find("person.first")
+                .expect("first")
+                .value(),
+            FieldValue::Text("Ada".into())
+        );
+
+        let get_html = submit_data(
+            &file,
+            &SubmitOptions {
+                format: SubmitFormat::UrlEncoded,
+                flags: SubmitFlags::EXPORT_FORMAT.with(SubmitFlags::GET_METHOD),
+                ..SubmitOptions::default()
+            },
+        )
+        .expect("get html");
+        assert_eq!(get_html.http_method, HttpMethod::Get);
+        assert!(!get_html.submit_pdf);
+
+        let full_pdf = submit_data(
+            &file,
+            &SubmitOptions {
+                flags: SubmitFlags::GET_METHOD.with(SubmitFlags::SUBMIT_PDF),
+                ..SubmitOptions::default()
+            },
+        )
+        .expect("submit pdf");
+        assert_eq!(full_pdf.http_method, HttpMethod::Post);
+        assert!(full_pdf.submit_pdf);
+        assert_eq!(full_pdf.content_type, "application/pdf");
+        assert!(full_pdf.payload.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn rename_group_rejects_self_and_descendants_and_form_index_resolves() {
+        let mut edit = Edit::new(&one_page());
+        let mut looks = appearances();
+        let member = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "org.team.member",
+                FieldKind::Text,
+                Rect::new(10.0, 10.0, 100.0, 30.0),
+                &mut looks,
+            )
+            .expect("member");
+
+        let form = Form::new(edit.file());
+        assert_eq!(form.widget_page(member), Some(0));
+        assert_eq!(
+            form.find_by_widget(member)
+                .map(|(f, idx)| (f.full_name().to_owned(), idx)),
+            Some(("org.team.member".to_owned(), 0))
+        );
+        let org_id = form.find("org").and_then(|g| g.id()).expect("org group");
+
+        assert!(FormEdit::new(&mut edit).rename_group("org", "org").is_err());
+        assert!(
+            FormEdit::new(&mut edit)
+                .rename_group("org", "org.team")
+                .is_err()
+        );
+        assert!(
+            FormEdit::new(&mut edit)
+                .rename_group("org", "org.team.sub")
+                .is_err()
+        );
+        assert!(
+            FormEdit::new(&mut edit)
+                .rename_field(org_id, "org.team.sub")
+                .is_err()
+        );
+        assert!(
+            FormEdit::new(&mut edit)
+                .group_fields("org.team.sub", &[org_id])
+                .is_err()
+        );
+
+        // Group and descendant field remain attached after rejected cycle renames.
+        let form_after = Form::new(edit.file());
+        assert!(form_after.find("org").is_some());
+        assert!(form_after.find("org.team.member").is_some());
+
+        // Valid group rename moves descendants cleanly.
+        FormEdit::new(&mut edit)
+            .rename_group("org.team", "dept.unit")
+            .expect("valid rename_group");
+        let renamed_form = Form::new(edit.file());
+        assert!(renamed_form.find("org.team.member").is_none());
+        assert!(renamed_form.find("dept.unit.member").is_some());
+    }
 }

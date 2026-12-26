@@ -362,6 +362,16 @@ pub fn read_invoice(file: &File) -> Result<Option<InvoiceInfo>, ProtectError> {
 ///
 /// Returns [`ProtectError::InvalidInput`] if `options.xml` is not well-formed XML.
 pub fn embed_invoice(file: &File, options: &EmbedInvoiceOptions) -> Result<File, ProtectError> {
+    if file.is_encrypted() || file.trailer().contains_key("Encrypt") {
+        return Err(ProtectError::InvalidInput(
+            "cannot embed an invoice into an encrypted PDF (PDF/A-3b forbids encryption)",
+        ));
+    }
+    if file.version() > crate::syntax::PdfVersion::new(1, 7) {
+        return Err(ProtectError::InvalidInput(
+            "Factur-X / ZUGFeRD requires PDF/A-3b (PDF version 1.7 or earlier)",
+        ));
+    }
     XmlDocument::parse(&options.xml)
         .map_err(|_| ProtectError::InvalidInput("invoice XML is not well-formed"))?;
 
@@ -397,12 +407,25 @@ pub fn embed_invoice(file: &File, options: &EmbedInvoiceOptions) -> Result<File,
         &options.xml,
     )?;
 
-    // Synchronize XMP metadata with the Factur-X / ZUGFeRD extension schema.
-    let meta = read_metadata(&with_af);
+    // Synchronize XMP metadata with PDF/A-3B identification and the Factur-X / ZUGFeRD extension schema.
+    let mut meta = read_metadata(&with_af);
+    if meta.producer.is_none() {
+        meta.producer = Some("RuPDF".to_owned());
+    }
     let mut descriptions: Vec<String> = extract_preserved_xmp_descriptions(&with_af)
         .into_iter()
-        .filter(|block| !block.contains("urn:factur-x:pdfa:") && !block.contains("urn:ferd:pdfa:"))
+        .filter(|block| {
+            !block.contains("urn:factur-x:pdfa:")
+                && !block.contains("urn:ferd:pdfa:")
+                && !block.contains("http://www.aiim.org/pdfa/ns/id/")
+        })
         .collect();
+    descriptions.insert(
+        0,
+        "<rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\" \
+         pdfaid:part=\"3\" pdfaid:conformance=\"B\"/>"
+            .to_owned(),
+    );
     descriptions.push(build_invoice_xmp_description(
         options.standard,
         &options.profile,
@@ -410,8 +433,89 @@ pub fn embed_invoice(file: &File, options: &EmbedInvoiceOptions) -> Result<File,
     ));
 
     let mut edit = Edit::new(&with_af);
+    ensure_pdfa3_output_intent_and_id(&mut edit, &filename);
     apply_metadata(&mut edit, &meta, &descriptions);
-    Ok(edit.commit())
+    let committed = edit.commit();
+
+    let conf_report = crate::writer::check_conformance(
+        &committed,
+        crate::writer::Conformance::pdf_a(crate::writer::PdfALevel::A3b),
+    );
+    if !conf_report.is_conformant() {
+        return Err(ProtectError::InvalidInput(
+            "document violates PDF/A-3b conformance preconditions required for Factur-X / ZUGFeRD",
+        ));
+    }
+
+    Ok(committed)
+}
+
+fn ensure_pdfa3_output_intent_and_id(edit: &mut Edit, seed_label: &str) {
+    use rupdf_codec::crypto::sha256;
+    use rupdf_codec::encode_flate;
+    use rupdf_color::IccVersion;
+
+    let snap = edit.file().clone();
+    let has_id = snap
+        .get(snap.trailer(), "ID")
+        .as_array()
+        .is_some_and(|arr| arr.len() == 2);
+    if !has_id {
+        let digest = sha256(seed_label.as_bytes());
+        let first = PdfString::new_hex(&digest[..16]);
+        let second = PdfString::new_hex(&digest[16..]);
+        edit.set_trailer_entry("ID", Some(vec![first.into(), second.into()].into()));
+    }
+
+    let root = snap.root();
+    let has_pdfa_oi = snap
+        .get(&root, "OutputIntents")
+        .as_array()
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                snap.resolve(item)
+                    .as_dict()
+                    .and_then(|d| snap.get(d, "S").as_name().cloned())
+                    .is_some_and(|s| s == "GTS_PDFA1")
+            })
+        });
+    if !has_pdfa_oi {
+        let spec = crate::writer::OutputIntentSpec::srgb(IccVersion::V4);
+        let mut icc_dict = Dict::new();
+        icc_dict.set("N", 3);
+        icc_dict.set("Alternate", Object::name("DeviceRGB"));
+        icc_dict.set("Filter", Object::name("FlateDecode"));
+        let icc_ref = edit.add(crate::syntax::Stream::new(
+            icc_dict,
+            encode_flate(&spec.icc_profile, 6),
+        ));
+        let mut oi = Dict::new();
+        oi.set("Type", Object::name("OutputIntent"));
+        oi.set("S", Object::name("GTS_PDFA1"));
+        oi.set(
+            "OutputConditionIdentifier",
+            PdfString::from_text(&spec.output_condition_identifier),
+        );
+        if let Some(cond) = &spec.output_condition {
+            oi.set("OutputCondition", PdfString::from_text(cond));
+        }
+        if let Some(reg) = &spec.registry_name {
+            oi.set("RegistryName", PdfString::from_text(reg));
+        }
+        if let Some(info) = &spec.info {
+            oi.set("Info", PdfString::from_text(info));
+        }
+        oi.set("DestOutputProfile", icc_ref);
+        let oi_ref = edit.add(oi);
+
+        let mut intents: Vec<Object> = snap
+            .get(&root, "OutputIntents")
+            .as_array()
+            .unwrap_or_default()
+            .to_vec();
+        intents.push(Object::Reference(oi_ref));
+        edit.update_root(|cat| cat.set("OutputIntents", intents));
+    }
 }
 
 fn detect_standard(filename: &str, root_local: &str, guideline: &str) -> InvoiceStandard {

@@ -587,3 +587,80 @@ fn blurs_become_images() {
     assert!((90..166).contains(&pixel(14.0, 5.0)[3]));
     assert_eq!(pixel(50.0, 50.0)[3], 0);
 }
+
+#[test]
+fn fe_image_turbulence_convolve_and_hsl_blend_work_end_to_end() {
+    // 1. Vector feImage (#id) + HSL feBlend produces zero warnings.
+    let vec_events = events(
+        "<defs>
+          <rect id='stamp' x='10' y='15' width='20' height='25' fill='#00ff00'/>
+          <filter id='fimg' filterUnits='userSpaceOnUse' x='0' y='0' width='60' height='60'>
+            <feImage href='#stamp' result='img'/>
+            <feFlood flood-color='#3366cc' result='bg'/>
+            <feBlend in='img' in2='bg' mode='luminosity'/>
+          </filter>
+        </defs>
+        <rect width='60' height='60' filter='url(#fimg)'/>",
+    );
+    assert!(
+        vec_events
+            .iter()
+            .any(|e| matches!(e, Event::BeginGroup(g) if g.blend_mode == BlendMode::Luminosity)),
+        "expected Luminosity group, got {:?}",
+        names(&vec_events)
+    );
+
+    // 2. feTurbulence + feConvolveMatrix + data-URI feImage decode into non-empty rasters.
+    let options = OpenOptions {
+        rasterizer: Some(Arc::new(Boxes)),
+        ..OpenOptions::default()
+    };
+    let (pix_events, warnings) = drawn(
+        "<defs>
+          <filter id='fturb' filterUnits='userSpaceOnUse' x='0' y='0' width='20' height='20'>
+            <feTurbulence type='fractalNoise' baseFrequency='0.1' numOctaves='2' seed='7' stitchTiles='stitch' result='t'/>
+            <feConvolveMatrix in='t' order='3' kernelMatrix='0 -1 0 -1 5 -1 0 -1 0' preserveAlpha='true'/>
+          </filter>
+          <filter id='fdata' filterUnits='userSpaceOnUse' x='0' y='0' width='10' height='10'>
+            <feImage href='data:image/x-portable-pixmap,P6 1 1 255%0A%FF%00%00' result='px'/>
+            <feConvolveMatrix in='px' order='1' kernelMatrix='1'/>
+          </filter>
+        </defs>
+        <g filter='url(#fturb)'/>
+        <g filter='url(#fdata)'/>",
+        &options,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let images: Vec<&rupdf_display::Image> = pix_events
+        .iter()
+        .filter_map(|e| match e {
+            Event::FillImage { image, .. } => Some(image),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 2);
+    let req = rupdf_display::ImageRequest {
+        reduce: 0,
+        limit: usize::MAX,
+    };
+    let turb_raster = images[0]
+        .decode(req, &CancelToken::new())
+        .expect("turbulence raster");
+    let rupdf_display::RasterSamples::Eight(turb_bytes) = &turb_raster.samples else {
+        panic!("expected 8-bit samples");
+    };
+    assert!(turb_bytes.chunks_exact(4).any(|px| px[3] > 0));
+
+    let data_raster = images[1]
+        .decode(req, &CancelToken::new())
+        .expect("feImage data raster");
+    let rupdf_display::RasterSamples::Eight(data_bytes) = &data_raster.samples else {
+        panic!("expected 8-bit samples");
+    };
+    assert!(
+        data_bytes
+            .chunks_exact(4)
+            .any(|px| px[0] > 240 && px[1] == 0 && px[2] == 0 && px[3] == 255),
+        "expected red pixel from data-URI feImage"
+    );
+}

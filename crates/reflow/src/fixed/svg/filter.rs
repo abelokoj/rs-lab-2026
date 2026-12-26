@@ -35,6 +35,10 @@ const MAX_STEPS: usize = 64;
 const MAX_EVENTS: usize = 200_000;
 /// Farthest that `feMorphology` looks, in pixels of the image.
 const MAX_RADIUS: usize = 200;
+/// Largest kernel dimension accepted by `feConvolveMatrix`.
+const MAX_CONVOLVE_ORDER: usize = 64;
+/// Largest octave count evaluated by `feTurbulence`.
+const MAX_TURBULENCE_OCTAVES: usize = 10;
 
 /// Where a step gets a picture from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +81,55 @@ enum Transfer {
     },
 }
 
+/// Boundary sampling mode for `feConvolveMatrix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeMode {
+    Duplicate,
+    Wrap,
+    None,
+}
+
+/// Parameters of an `feConvolveMatrix` step.
+#[derive(Debug, Clone)]
+struct ConvolveSpec {
+    order_x: usize,
+    order_y: usize,
+    kernel: Vec<f32>,
+    divisor: f32,
+    bias: f32,
+    target_x: usize,
+    target_y: usize,
+    edge_mode: EdgeMode,
+    preserve_alpha: bool,
+    /// Optional `kernelUnitLength` mapped to page-space `(dx, dy)`.
+    unit: Option<(f32, f32)>,
+}
+
+/// Parameters of an `feTurbulence` step.
+#[derive(Debug, Clone)]
+struct TurbulenceSpec {
+    freq_x: f64,
+    freq_y: f64,
+    num_octaves: usize,
+    seed: i32,
+    stitch_tiles: bool,
+    fractal_noise: bool,
+    /// Maps filter primitive coordinates to page space.
+    prim_to_page: Matrix,
+    /// Primitive subregion in filter primitive coordinates (used for `stitchTiles="stitch"`).
+    prim_tile: Rect,
+}
+
+/// Resolved content of an `feImage` step.
+#[derive(Debug, Clone)]
+struct FeImageSpec {
+    list: Arc<DisplayList>,
+    /// Present when backed directly by a raster image `(image, unit_square_to_page)`.
+    raster: Option<(Image, Matrix)>,
+}
+
 /// What a step computes. Distances are in page space.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum Kind {
     Offset(Point),
     /// A color with its opacity.
@@ -93,6 +144,9 @@ enum Kind {
     Tile,
     /// Radius across and down; positive to thicken, negative to thin.
     Morphology(f32, f32),
+    Convolve(Box<ConvolveSpec>),
+    Turbulence(Box<TurbulenceSpec>),
+    Image(Box<FeImageSpec>),
     /// Something unsupported, which changes nothing.
     Pass,
 }
@@ -163,7 +217,9 @@ impl<'a> Painter<'a> {
         let Drawing {
             events, is_exact, ..
         } = drawing;
-        let can_draw = is_complete && (is_exact || self.options.rasterizer.is_none());
+        let needs_rasterizer = chain_needs_rasterizer(&chain.steps, &source);
+        let has_pixel_driver = self.options.rasterizer.is_some() || !needs_rasterizer;
+        let can_draw = is_complete && (is_exact || !has_pixel_driver);
         if can_draw {
             if !is_exact {
                 self.warn("a filter is approximated, because nothing can draw its pixels");
@@ -173,17 +229,18 @@ impl<'a> Painter<'a> {
             }
             return;
         }
-        let Some(rasterizer) = self.options.rasterizer.clone() else {
+        let rasterizer = self.options.rasterizer.clone();
+        if needs_rasterizer && rasterizer.is_none() {
             self.warn("a filter is too complex and is left out");
             for event in source.events() {
                 self.out.push(event.clone());
             }
             return;
-        };
+        }
         let (steps, has_source_on_top) = without_source_on_top(chain.steps);
         // What the filter moves into view can come from outside of it.
         let reach: f32 = steps.iter().map(|step| step.kind.reach()).sum();
-        let area = if steps.iter().any(|step| step.kind == Kind::Tile) {
+        let area = if steps.iter().any(|step| matches!(step.kind, Kind::Tile)) {
             chain.area
         } else {
             chain.area.intersect(state.clip.inset(-reach, -reach))
@@ -283,13 +340,43 @@ impl<'a> Painter<'a> {
                 break;
             }
             let own = self.style(node, &style);
-            reader.step(node, &own);
+            let fe_image = if node.local_name() == "feImage" {
+                let (step_area, _) = reader.area(node, &own);
+                let prim_rect = reader.prim_area(node, &own);
+                let prim_to_page = reader.units.concat(reader.state.transform);
+                let vp = if reader.has_box_units {
+                    (1.0, 1.0)
+                } else {
+                    reader.state.viewport
+                };
+                self.load_fe_image(node, &own, prim_rect, prim_to_page, step_area, vp)
+            } else {
+                None
+            };
+            reader.step(node, &own, fe_image);
         }
         for name in reader.unsupported {
             self.warn(format!("unsupported: {name}"));
         }
         Ok(Some(reader.chain))
     }
+}
+
+/// Returns whether evaluating `steps` in pixel space requires rasterizing vector display lists.
+fn chain_needs_rasterizer(steps: &[Step], source: &DisplayList) -> bool {
+    let uses_non_empty_source = !source.is_empty()
+        && steps.iter().any(|step| {
+            step.inputs
+                .iter()
+                .any(|inp| matches!(inp, Input::Source | Input::SourceAlpha))
+        });
+    let uses_vector_fe_image = steps.iter().any(|step| {
+        matches!(
+            &step.kind,
+            Kind::Image(spec) if spec.raster.is_none() && !spec.list.is_empty()
+        )
+    });
+    uses_non_empty_source || uses_vector_fe_image
 }
 
 /// Collects the steps of a filter.
@@ -381,7 +468,42 @@ impl<'a> Reader<'a> {
         (area.intersect(self.chain.area), true)
     }
 
-    fn step(&mut self, node: Node<'a>, style: &Style) {
+    /// Returns the unclipped primitive subregion in filter primitive coordinates.
+    fn prim_area(&self, node: Node<'a>, style: &Style) -> Rect {
+        let prim_to_page = self.units.concat(self.state.transform);
+        let all = prim_to_page
+            .invert()
+            .map_or(Rect::INVALID, |inv| inv.transform_rect(self.chain.area));
+        let names = ["x", "y", "width", "height"];
+        if names.iter().all(|name| node.attr(name).is_none()) {
+            return all;
+        }
+        let side = |name, axis: Axis| {
+            let length = Length::parse(node.attr(name)?, style.font_size)?;
+            Some(length.resolve(if self.has_box_units {
+                1.0
+            } else {
+                axis.whole(self.state.viewport)
+            }))
+        };
+        let left = side("x", Axis::Across).unwrap_or(all.x0);
+        let top = side("y", Axis::Down).unwrap_or(all.y0);
+        let right = side("width", Axis::Across).map_or(all.x1, |w| left + w.max(0.0));
+        let bottom = side("height", Axis::Down).map_or(all.y1, |h| top + h.max(0.0));
+        Rect {
+            x0: left,
+            y0: top,
+            x1: right.max(left),
+            y1: bottom.max(top),
+        }
+    }
+
+    fn step(
+        &mut self,
+        node: Node<'a>,
+        style: &Style,
+        fe_image: Option<(Arc<DisplayList>, Option<(Image, Matrix)>)>,
+    ) {
         let number = |name| numbers(node.attr(name)?).first().copied();
         // One number stands for both directions.
         let pair = |name| match *numbers(node.attr(name).unwrap_or_default()) {
@@ -409,12 +531,49 @@ impl<'a> Reader<'a> {
                 self.name(node);
                 return;
             }
+            "feImage" => {
+                let kind = match fe_image {
+                    Some((list, raster)) => Kind::Image(Box::new(FeImageSpec { list, raster })),
+                    None => Kind::Flood([0.0; 3], 0.0),
+                };
+                add.step(self, kind, Vec::new());
+                self.name(node);
+                return;
+            }
+            "feTurbulence" => {
+                let (fx, fy) = pair("baseFrequency");
+                let num_octaves = number("numOctaves")
+                    .map_or(1_isize, |v| v.trunc() as isize)
+                    .clamp(0, MAX_TURBULENCE_OCTAVES as isize)
+                    as usize;
+                let seed = number("seed").map_or(0_i32, |v| {
+                    v.trunc()
+                        .clamp(f32::from(i16::MIN) * 65536.0, f32::from(i16::MAX) * 65536.0)
+                        as i32
+                });
+                let stitch_tiles = node.attr("stitchTiles") == Some("stitch");
+                let fractal_noise = node.attr("type") == Some("fractalNoise");
+                let spec = TurbulenceSpec {
+                    freq_x: f64::from(fx.max(0.0)),
+                    freq_y: f64::from(fy.max(0.0)),
+                    num_octaves,
+                    seed,
+                    stitch_tiles,
+                    fractal_noise,
+                    prim_to_page: self.units.concat(self.state.transform),
+                    prim_tile: self.prim_area(node, style),
+                };
+                add.step(self, Kind::Turbulence(Box::new(spec)), Vec::new());
+                self.name(node);
+                return;
+            }
+            "feConvolveMatrix" => match self.parse_convolve(node) {
+                Some(spec) => Kind::Convolve(Box::new(spec)),
+                None => Kind::Pass,
+            },
             "feBlend" => {
                 let mode = blend_mode(node.attr("mode").unwrap_or("normal")).unwrap_or_default();
                 let inputs = vec![self.input(node, "in"), self.input(node, "in2")];
-                if !mode.is_separable() {
-                    self.unsupported.push(format!("feBlend {}", mode.name()));
-                }
                 add.step(self, Kind::Blend(mode), inputs);
                 self.name(node);
                 return;
@@ -498,6 +657,83 @@ impl<'a> Reader<'a> {
         self.name(node);
     }
 
+    fn parse_convolve(&self, node: Node<'a>) -> Option<ConvolveSpec> {
+        let (ox, oy) = match *numbers(node.attr("order").unwrap_or("3")) {
+            [] => (3_isize, 3_isize),
+            [both] => (both.trunc() as isize, both.trunc() as isize),
+            [x, y, ..] => (x.trunc() as isize, y.trunc() as isize),
+        };
+        if !(1..=MAX_CONVOLVE_ORDER as isize).contains(&ox)
+            || !(1..=MAX_CONVOLVE_ORDER as isize).contains(&oy)
+        {
+            return None;
+        }
+        let (order_x, order_y) = (ox as usize, oy as usize);
+        let kernel = numbers(node.attr("kernelMatrix")?);
+        if kernel.len() != order_x * order_y {
+            return None;
+        }
+        let sum: f32 = kernel.iter().copied().sum();
+        let divisor = match node
+            .attr("divisor")
+            .and_then(|v| numbers(v).first().copied())
+        {
+            Some(d) if d.abs() > 1e-12 => d,
+            Some(_) => return None,
+            None => {
+                if sum.abs() > 1e-7 {
+                    sum
+                } else {
+                    1.0
+                }
+            }
+        };
+        let bias = node
+            .attr("bias")
+            .and_then(|v| numbers(v).first().copied())
+            .unwrap_or(0.0);
+        let parse_target = |attr_name: &str, limit: usize| -> Option<usize> {
+            match node
+                .attr(attr_name)
+                .and_then(|v| numbers(v).first().copied())
+            {
+                None => Some(limit / 2),
+                Some(v) => {
+                    let t = v.trunc() as isize;
+                    (0..limit as isize).contains(&t).then_some(t as usize)
+                }
+            }
+        };
+        let target_x = parse_target("targetX", order_x)?;
+        let target_y = parse_target("targetY", order_y)?;
+        let edge_mode = match node.attr("edgeMode").map(str::trim) {
+            Some("wrap") => EdgeMode::Wrap,
+            Some("none") => EdgeMode::None,
+            _ => EdgeMode::Duplicate,
+        };
+        let preserve_alpha = node.attr("preserveAlpha").map(str::trim) == Some("true");
+        let unit = node.attr("kernelUnitLength").and_then(|raw| {
+            let (ux, uy) = match *numbers(raw) {
+                [] => return None,
+                [both] => (both, both),
+                [x, y, ..] => (x, y),
+            };
+            (ux > 0.0 && uy > 0.0).then(|| self.sizes(ux, uy))
+        });
+        Some(ConvolveSpec {
+            order_x,
+            order_y,
+            kernel,
+            divisor,
+            bias,
+            target_x,
+            target_y,
+            edge_mode,
+            preserve_alpha,
+            unit,
+        })
+    }
+
     /// Notes the name of the step that was just added.
     fn name(&mut self, node: Node<'a>) {
         let last = self.chain.steps.len().checked_sub(1);
@@ -531,9 +767,12 @@ impl Adder {
 impl Chain {
     /// Whether something is painted even if the source is empty.
     fn has_flood(&self) -> bool {
-        self.steps
-            .iter()
-            .any(|step| matches!(step.kind, Kind::Flood(..)))
+        self.steps.iter().any(|step| {
+            matches!(
+                step.kind,
+                Kind::Flood(..) | Kind::Turbulence(..) | Kind::Image(..)
+            )
+        })
     }
 }
 
@@ -544,6 +783,13 @@ impl Kind {
             Self::Offset(moved) => moved.x.hypot(moved.y),
             Self::Blur(across, down) => 3.0 * across.max(*down),
             Self::Morphology(across, down) => across.max(*down).max(0.0),
+            Self::Convolve(spec) => {
+                let span = spec.order_x.max(spec.order_y) as f32;
+                match spec.unit {
+                    Some((ux, uy)) => ux.max(uy) * span,
+                    None => span,
+                }
+            }
             _ => 0.0,
         }
     }
@@ -742,6 +988,14 @@ impl Drawing<'_> {
                 }
             }
             Kind::Flood(color, alpha) => self.add_color(*color, *alpha, step.area)?,
+            Kind::Image(spec) => {
+                for event in spec.list.events() {
+                    self.push(event.clone())?;
+                }
+            }
+            Kind::Turbulence(_) => {
+                self.is_exact = false;
+            }
             Kind::Merge => {
                 for input in &step.inputs {
                     self.add(*input)?;
@@ -777,7 +1031,8 @@ impl Drawing<'_> {
             | Kind::Colors(_)
             | Kind::Transfer(_)
             | Kind::Tile
-            | Kind::Morphology(..) => {
+            | Kind::Morphology(..)
+            | Kind::Convolve(_) => {
                 self.is_exact = false;
                 self.add(first)?;
             }
@@ -827,7 +1082,7 @@ struct FilterImage {
     /// The part of the page that the image shows.
     area: Rect,
     size: (u32, u32),
-    rasterizer: Arc<dyn Rasterizer>,
+    rasterizer: Option<Arc<dyn Rasterizer>>,
 }
 
 impl ImageSource for FilterImage {
@@ -844,32 +1099,29 @@ impl ImageSource for FilterImage {
         if bytes > request.limit {
             return Err(CodecError::LimitExceeded.into());
         }
-        let to_pixels = self.to_pixels();
-        let drawn = self
-            .rasterizer
-            .rasterize(&self.source, to_pixels, self.size, cancel);
-        cancel.check()?;
-        let drawn = drawn
-            .filter(|drawn| drawn.len() == bytes)
-            .ok_or(ImageSourceError::Invalid("the source of a filter"))?;
-        let source = Rc::new(Layer {
-            pixels: drawn
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|pixel| {
-                    let part = |index: usize| {
-                        pixel
-                            .get(index)
-                            .map_or(0.0, |byte| f32::from(*byte) / 255.0)
-                    };
-                    [part(0), part(1), part(2), part(3)]
-                })
-                .collect(),
-            is_light: false,
-        });
-        drop(drawn);
-        let result = self.compute(&source, count, cancel)?;
+        let source = if self.source.is_empty() {
+            Rc::new(Layer {
+                pixels: vec![[0.0; 4]; count],
+                is_light: false,
+            })
+        } else if let Some(rasterizer) = &self.rasterizer {
+            let to_pixels = self.to_pixels();
+            let drawn = rasterizer.rasterize(&self.source, to_pixels, self.size, cancel);
+            cancel.check()?;
+            let drawn = drawn
+                .filter(|drawn| drawn.len() == bytes)
+                .ok_or(ImageSourceError::Invalid("the source of a filter"))?;
+            Rc::new(Layer {
+                pixels: bytes_to_layer_pixels(&drawn),
+                is_light: false,
+            })
+        } else {
+            Rc::new(Layer {
+                pixels: vec![[0.0; 4]; count],
+                is_light: false,
+            })
+        };
+        let result = self.compute(&source, count, request.limit, cancel)?;
         let result = if result.is_light {
             Rc::new(result.converted(false))
         } else {
@@ -894,6 +1146,22 @@ impl ImageSource for FilterImage {
     }
 }
 
+fn bytes_to_layer_pixels(drawn: &[u8]) -> Vec<[f32; 4]> {
+    drawn
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| {
+            let part = |index: usize| {
+                pixel
+                    .get(index)
+                    .map_or(0.0, |byte| f32::from(*byte) / 255.0)
+            };
+            [part(0), part(1), part(2), part(3)]
+        })
+        .collect()
+}
+
 impl FilterImage {
     fn to_pixels(&self) -> Matrix {
         let (across, down) = (
@@ -908,6 +1176,7 @@ impl FilterImage {
         &self,
         source: &Rc<Layer>,
         count: usize,
+        limit: usize,
         cancel: &CancelToken,
     ) -> Result<Rc<Layer>, Cancelled> {
         let empty = Rc::new(Layer {
@@ -941,7 +1210,7 @@ impl FilterImage {
                     }
                 })
                 .collect();
-            let mut pixels = self.run(step, &inputs, &empty, cancel)?;
+            let mut pixels = self.run(step, &inputs, &empty, limit, cancel)?;
             self.cut(&mut pixels, step.area);
             // Results that no later step needs are given up to save memory.
             for (old, result) in results.iter_mut().enumerate() {
@@ -998,6 +1267,7 @@ impl FilterImage {
         step: &Step,
         inputs: &[Rc<Layer>],
         empty: &Rc<Layer>,
+        limit: usize,
         cancel: &CancelToken,
     ) -> Result<Vec<[f32; 4]>, Cancelled> {
         let first = &inputs.first().unwrap_or(empty).pixels;
@@ -1025,7 +1295,28 @@ impl FilterImage {
                     value * alpha
                 };
                 let [red, green, blue] = *color;
-                vec![[own(red), own(green), own(blue), *alpha]; first.len()]
+                vec![[own(red), own(green), own(blue), *alpha]; empty.pixels.len()]
+            }
+            Kind::Image(spec) => {
+                self.run_fe_image(spec, step.is_light, &empty.pixels, limit, cancel)?
+            }
+            Kind::Turbulence(spec) => self.run_turbulence(spec, cancel)?,
+            Kind::Convolve(spec) => {
+                let (step_x, step_y) = match spec.unit {
+                    Some((ux, uy)) => (
+                        (ux * scale.a).round().max(1.0) as isize,
+                        (uy * scale.d).round().max(1.0) as isize,
+                    ),
+                    None => (1, 1),
+                };
+                convolve_pixels(
+                    first,
+                    self.size.0 as usize,
+                    self.size.1 as usize,
+                    spec,
+                    (step_x, step_y),
+                    cancel,
+                )?
             }
             Kind::Merge => {
                 let mut result = empty.pixels.clone();
@@ -1082,6 +1373,102 @@ impl FilterImage {
         })
     }
 
+    fn run_fe_image(
+        &self,
+        spec: &FeImageSpec,
+        is_light: bool,
+        empty: &[[f32; 4]],
+        limit: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<[f32; 4]>, Cancelled> {
+        if let Some((image, unit_to_page)) = &spec.raster {
+            let Some(pixels_to_unit) = unit_to_page.concat(self.to_pixels()).invert() else {
+                return Ok(empty.to_vec());
+            };
+            let req = ImageRequest { reduce: 0, limit };
+            let Ok(raster) = image.decode(req, cancel) else {
+                cancel.check()?;
+                return Ok(empty.to_vec());
+            };
+            if raster.width == 0 || raster.height == 0 {
+                return Ok(empty.to_vec());
+            }
+            let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+            let mut out = vec![[0.0; 4]; width * height];
+            for y in 0..height {
+                if y % 32 == 0 {
+                    cancel.check()?;
+                }
+                for x in 0..width {
+                    let uv =
+                        pixels_to_unit.transform_point(Point::new(x as f32 + 0.5, y as f32 + 0.5));
+                    if (0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y) {
+                        let ix = ((uv.x * raster.width as f32).floor() as usize)
+                            .min(raster.width as usize - 1);
+                        let iy = (((1.0 - uv.y) * raster.height as f32).floor() as usize)
+                            .min(raster.height as usize - 1);
+                        let mut rgba = sample_raster(&raster, ix, iy);
+                        if is_light {
+                            rgba[0] = to_linear(rgba[0]);
+                            rgba[1] = to_linear(rgba[1]);
+                            rgba[2] = to_linear(rgba[2]);
+                        }
+                        out[y * width + x] = multiplied(rgba);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        if spec.list.is_empty() {
+            return Ok(empty.to_vec());
+        }
+        let Some(rasterizer) = &self.rasterizer else {
+            return Ok(empty.to_vec());
+        };
+        let bytes = empty.len() * 4;
+        let Some(drawn) = rasterizer
+            .rasterize(&spec.list, self.to_pixels(), self.size, cancel)
+            .filter(|d| d.len() == bytes)
+        else {
+            cancel.check()?;
+            return Ok(empty.to_vec());
+        };
+        let layer = Layer {
+            pixels: bytes_to_layer_pixels(&drawn),
+            is_light: false,
+        };
+        Ok(if is_light {
+            layer.converted(true).pixels
+        } else {
+            layer.pixels
+        })
+    }
+
+    fn run_turbulence(
+        &self,
+        spec: &TurbulenceSpec,
+        cancel: &CancelToken,
+    ) -> Result<Vec<[f32; 4]>, Cancelled> {
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        let Some(pixels_to_prim) = spec.prim_to_page.concat(self.to_pixels()).invert() else {
+            return Ok(vec![[0.0; 4]; width * height]);
+        };
+        let generator = PerlinGenerator::new(spec.seed);
+        let mut out = Vec::with_capacity(width * height);
+        for y in 0..height {
+            if y % 32 == 0 {
+                cancel.check()?;
+            }
+            for x in 0..width {
+                let pt = pixels_to_prim.transform_point(Point::new(x as f32 + 0.5, y as f32 + 0.5));
+                let rgba = generator.evaluate(f64::from(pt.x), f64::from(pt.y), spec);
+                out.push(multiplied(rgba));
+            }
+        }
+        Ok(out)
+    }
+
     fn moved(&self, pixels: &[[f32; 4]], dx: i64, dy: i64) -> Vec<[f32; 4]> {
         let (width, height) = (i64::from(self.size.0), i64::from(self.size.1));
         let mut result = vec![[0.0; 4]; pixels.len()];
@@ -1121,6 +1508,336 @@ impl FilterImage {
                 pixels.get(y * width + x).copied().unwrap_or_default()
             })
             .collect()
+    }
+}
+
+/// Extracts one straight `[r, g, b, a]` sample in `0.0..=1.0` from a decoded [`Raster`].
+fn sample_raster(raster: &Raster, x: usize, y: usize) -> [f32; 4] {
+    let comps = usize::from(raster.components);
+    let stride = comps + usize::from(raster.has_alpha);
+    if stride == 0 {
+        return [0.0; 4];
+    }
+    let idx = (y * raster.width as usize + x) * stride;
+    let get = |offset: usize| -> f32 {
+        match &raster.samples {
+            RasterSamples::Eight(v) => v.get(idx + offset).map_or(0.0, |&b| f32::from(b) / 255.0),
+            RasterSamples::Sixteen(v) => {
+                v.get(idx + offset).map_or(0.0, |&w| f32::from(w) / 65535.0)
+            }
+        }
+    };
+    let alpha = if raster.has_alpha { get(comps) } else { 1.0 };
+    match comps {
+        1 => {
+            let g = get(0);
+            [g, g, g, alpha]
+        }
+        3 => [get(0), get(1), get(2), alpha],
+        4 => {
+            let (c, m, y_ch, k) = (get(0), get(1), get(2), get(3));
+            [
+                (1.0 - c) * (1.0 - k),
+                (1.0 - m) * (1.0 - k),
+                (1.0 - y_ch) * (1.0 - k),
+                alpha,
+            ]
+        }
+        _ => [0.0, 0.0, 0.0, alpha],
+    }
+}
+
+/// Evaluates `feConvolveMatrix` per SVG 1.1 section 15.13.
+fn convolve_pixels(
+    pixels: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    spec: &ConvolveSpec,
+    (step_x, step_y): (isize, isize),
+    cancel: &CancelToken,
+) -> Result<Vec<[f32; 4]>, Cancelled> {
+    if width == 0 || height == 0 {
+        return Ok(Vec::new());
+    }
+    let (w_i, h_i) = (width as isize, height as isize);
+    let tx = spec.target_x as isize;
+    let ty = spec.target_y as isize;
+    let inv_div = 1.0 / spec.divisor;
+
+    let fetch = |sx: isize, sy: isize| -> [f32; 4] {
+        let (cx, cy) = match spec.edge_mode {
+            EdgeMode::Duplicate => (sx.clamp(0, w_i - 1), sy.clamp(0, h_i - 1)),
+            EdgeMode::Wrap => (sx.rem_euclid(w_i), sy.rem_euclid(h_i)),
+            EdgeMode::None => {
+                if !(0..w_i).contains(&sx) || !(0..h_i).contains(&sy) {
+                    return [0.0; 4];
+                }
+                (sx, sy)
+            }
+        };
+        pixels[(cy as usize) * width + (cx as usize)]
+    };
+
+    let mut out = vec![[0.0; 4]; pixels.len()];
+    for y in 0..height {
+        if y % 16 == 0 {
+            cancel.check()?;
+        }
+        let yi = y as isize;
+        for x in 0..width {
+            let xi = x as isize;
+            if spec.preserve_alpha {
+                let mut acc = [0.0_f32; 3];
+                for ky in 0..spec.order_y {
+                    let sy = yi + (ty - ky as isize) * step_y;
+                    let row_off = ky * spec.order_x;
+                    for kx in 0..spec.order_x {
+                        let sx = xi + (tx - kx as isize) * step_x;
+                        let weight = spec.kernel[row_off + kx];
+                        let sample = straight(fetch(sx, sy));
+                        acc[0] += sample[0] * weight;
+                        acc[1] += sample[1] * weight;
+                        acc[2] += sample[2] * weight;
+                    }
+                }
+                let orig_a = pixels[y * width + x][3];
+                let r = (acc[0] * inv_div + spec.bias).clamp(0.0, 1.0);
+                let g = (acc[1] * inv_div + spec.bias).clamp(0.0, 1.0);
+                let b = (acc[2] * inv_div + spec.bias).clamp(0.0, 1.0);
+                out[y * width + x] = multiplied([r, g, b, orig_a]);
+            } else {
+                let mut acc = [0.0_f32; 4];
+                for ky in 0..spec.order_y {
+                    let sy = yi + (ty - ky as isize) * step_y;
+                    let row_off = ky * spec.order_x;
+                    for kx in 0..spec.order_x {
+                        let sx = xi + (tx - kx as isize) * step_x;
+                        let weight = spec.kernel[row_off + kx];
+                        let sample = fetch(sx, sy);
+                        acc[0] += sample[0] * weight;
+                        acc[1] += sample[1] * weight;
+                        acc[2] += sample[2] * weight;
+                        acc[3] += sample[3] * weight;
+                    }
+                }
+                let a = (acc[3] * inv_div + spec.bias).clamp(0.0, 1.0);
+                let r = (acc[0] * inv_div + spec.bias).clamp(0.0, a);
+                let g = (acc[1] * inv_div + spec.bias).clamp(0.0, a);
+                let b = (acc[2] * inv_div + spec.bias).clamp(0.0, a);
+                out[y * width + x] = [r, g, b, a];
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Standard SVG 1.1 section 15.24 Perlin Turbulence / Fractal Noise Generator
+// ---------------------------------------------------------------------------
+
+const PERLIN_B_SIZE: usize = 0x100;
+const PERLIN_N: i64 = 0x1000;
+const RAND_M: i64 = 2_147_483_647;
+const RAND_A: i64 = 16_807;
+const RAND_Q: i64 = 127_773;
+const RAND_R: i64 = 2_836;
+
+#[derive(Clone, Copy)]
+struct StitchInfo {
+    width: usize,
+    height: usize,
+    wrap_x: i64,
+    wrap_y: i64,
+}
+
+struct PerlinGenerator {
+    lattice: [usize; PERLIN_B_SIZE * 2 + 2],
+    gradient: [[[f64; 2]; PERLIN_B_SIZE * 2 + 2]; 4],
+}
+
+impl PerlinGenerator {
+    fn new(seed: i32) -> Self {
+        let mut s = i64::from(seed);
+        if s <= 0 {
+            s = -(s % (RAND_M - 1)) + 1;
+        }
+        if s > RAND_M - 1 {
+            s = RAND_M - 1;
+        }
+        let next_rand = |state: &mut i64| -> i64 {
+            let mut res = RAND_A * (*state % RAND_Q) - RAND_R * (*state / RAND_Q);
+            if res <= 0 {
+                res += RAND_M;
+            }
+            *state = res;
+            res
+        };
+
+        let mut lattice = [0_usize; PERLIN_B_SIZE * 2 + 2];
+        let mut gradient = [[[0.0_f64; 2]; PERLIN_B_SIZE * 2 + 2]; 4];
+        let span = 2 * PERLIN_B_SIZE as i64;
+        let half = PERLIN_B_SIZE as i64;
+
+        for (i, slot) in lattice.iter_mut().enumerate().take(PERLIN_B_SIZE) {
+            *slot = i;
+        }
+        for channel_grad in &mut gradient {
+            for entry in channel_grad.iter_mut().take(PERLIN_B_SIZE) {
+                let (gx, gy, len) = loop {
+                    let rx = (next_rand(&mut s) % span - half) as f64 / half as f64;
+                    let ry = (next_rand(&mut s) % span - half) as f64 / half as f64;
+                    let l2 = rx * rx + ry * ry;
+                    if l2 > 0.0 {
+                        break (rx, ry, l2.sqrt());
+                    }
+                };
+                *entry = [gx / len, gy / len];
+            }
+        }
+        for i in (1..PERLIN_B_SIZE).rev() {
+            let j = (next_rand(&mut s) as usize) % PERLIN_B_SIZE;
+            lattice.swap(i, j);
+        }
+        for i in 0..(PERLIN_B_SIZE + 2) {
+            lattice[PERLIN_B_SIZE + i] = lattice[i];
+            for ch in &mut gradient {
+                ch[PERLIN_B_SIZE + i] = ch[i];
+            }
+        }
+
+        Self { lattice, gradient }
+    }
+
+    fn noise2(&self, channel: usize, vec_x: f64, vec_y: f64, stitch: Option<StitchInfo>) -> f64 {
+        let tx = vec_x + PERLIN_N as f64;
+        let fl_x = tx.floor();
+        let mut bx0 = fl_x as i64;
+        let mut bx1 = bx0 + 1;
+        let rx0 = tx - fl_x;
+        let rx1 = rx0 - 1.0;
+
+        let ty = vec_y + PERLIN_N as f64;
+        let fl_y = ty.floor();
+        let mut by0 = fl_y as i64;
+        let mut by1 = by0 + 1;
+        let ry0 = ty - fl_y;
+        let ry1 = ry0 - 1.0;
+
+        if let Some(st) = stitch {
+            if st.width > 0 {
+                let w = st.width as i64;
+                let lo = st.wrap_x - w;
+                bx0 = lo + (bx0 - lo).rem_euclid(w);
+                bx1 = lo + (bx1 - lo).rem_euclid(w);
+            }
+            if st.height > 0 {
+                let h = st.height as i64;
+                let lo = st.wrap_y - h;
+                by0 = lo + (by0 - lo).rem_euclid(h);
+                by1 = lo + (by1 - lo).rem_euclid(h);
+            }
+        }
+
+        let b_x0 = (bx0 & 0xff) as usize;
+        let b_x1 = (bx1 & 0xff) as usize;
+        let b_y0 = (by0 & 0xff) as usize;
+        let b_y1 = (by1 & 0xff) as usize;
+
+        let i = self.lattice[b_x0];
+        let j = self.lattice[b_x1];
+        let b00 = self.lattice[i + b_y0];
+        let b10 = self.lattice[j + b_y0];
+        let b01 = self.lattice[i + b_y1];
+        let b11 = self.lattice[j + b_y1];
+
+        let sx = rx0 * rx0 * (3.0 - 2.0 * rx0);
+        let sy = ry0 * ry0 * (3.0 - 2.0 * ry0);
+        let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
+
+        let g = &self.gradient[channel];
+        let u0 = rx0 * g[b00][0] + ry0 * g[b00][1];
+        let v0 = rx1 * g[b10][0] + ry0 * g[b10][1];
+        let a = lerp(sx, u0, v0);
+
+        let u1 = rx0 * g[b01][0] + ry1 * g[b01][1];
+        let v1 = rx1 * g[b11][0] + ry1 * g[b11][1];
+        let b = lerp(sx, u1, v1);
+
+        lerp(sy, a, b)
+    }
+
+    /// Evaluates straight `[r, g, b, a]` in `0.0..=1.0` at filter primitive point `(px, py)`.
+    fn evaluate(&self, px: f64, py: f64, spec: &TurbulenceSpec) -> [f32; 4] {
+        let mut base_fx = spec.freq_x;
+        let mut base_fy = spec.freq_y;
+        let tile_w = f64::from(spec.prim_tile.width());
+        let tile_h = f64::from(spec.prim_tile.height());
+        let tile_x = f64::from(spec.prim_tile.x0);
+        let tile_y = f64::from(spec.prim_tile.y0);
+
+        let initial_stitch = if spec.stitch_tiles && tile_w > 0.0 && tile_h > 0.0 {
+            if base_fx != 0.0 {
+                let lo = (tile_w * base_fx).floor() / tile_w;
+                let hi = (tile_w * base_fx).ceil() / tile_w;
+                base_fx = if lo > 0.0 && base_fx / lo < hi / base_fx {
+                    lo
+                } else {
+                    hi
+                };
+            }
+            if base_fy != 0.0 {
+                let lo = (tile_h * base_fy).floor() / tile_h;
+                let hi = (tile_h * base_fy).ceil() / tile_h;
+                base_fy = if lo > 0.0 && base_fy / lo < hi / base_fy {
+                    lo
+                } else {
+                    hi
+                };
+            }
+            let w = (tile_w * base_fx + 0.5).floor().max(0.0) as usize;
+            let h = (tile_h * base_fy + 0.5).floor().max(0.0) as usize;
+            Some(StitchInfo {
+                width: w,
+                height: h,
+                wrap_x: (tile_x * base_fx).floor() as i64 + PERLIN_N + w as i64,
+                wrap_y: (tile_y * base_fy).floor() as i64 + PERLIN_N + h as i64,
+            })
+        } else {
+            None
+        };
+
+        let mut out = [0.0_f32; 4];
+        for (ch, slot) in out.iter_mut().enumerate() {
+            let mut sum = 0.0_f64;
+            let mut vx = px * base_fx;
+            let mut vy = py * base_fy;
+            let mut ratio = 1.0_f64;
+            let mut stitch = initial_stitch;
+            for _ in 0..spec.num_octaves {
+                let n = self.noise2(ch, vx, vy, stitch);
+                if spec.fractal_noise {
+                    sum += n / ratio;
+                } else {
+                    sum += n.abs() / ratio;
+                }
+                vx *= 2.0;
+                vy *= 2.0;
+                ratio *= 2.0;
+                if let Some(st) = &mut stitch {
+                    st.width = st.width.saturating_mul(2);
+                    st.height = st.height.saturating_mul(2);
+                    st.wrap_x = 2 * st.wrap_x - PERLIN_N;
+                    st.wrap_y = 2 * st.wrap_y - PERLIN_N;
+                }
+            }
+            let val = if spec.fractal_noise {
+                sum * 0.5 + 0.5
+            } else {
+                sum
+            };
+            *slot = (val as f32).clamp(0.0, 1.0);
+        }
+        out
     }
 }
 
@@ -1201,20 +1918,83 @@ fn compose(operator: Operator, a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     zip(a, b, |a, b| (a * keep_a + b * keep_b).min(1.0))
 }
 
-/// Blends two pictures. Modes that mix the channels count as `Normal`; the reader reported them.
+/// Blends two premultiplied RGBA pixels using separable or non-separable W3C blend modes.
 fn blend(mode: BlendMode, top: [f32; 4], below: [f32; 4]) -> [f32; 4] {
     let (a, b) = (straight(top), straight(below));
-    let mut result = zip(a, b, |source, backdrop| {
-        let mixed = blend_channel(mode, source, backdrop);
-        (1.0 - below[3]) * top[3] * source
-            + (1.0 - top[3]) * below[3] * backdrop
-            + top[3] * below[3] * mixed
-    });
+    let mixed_rgb = if mode.is_separable() {
+        [
+            blend_channel(mode, a[0], b[0]),
+            blend_channel(mode, a[1], b[1]),
+            blend_channel(mode, a[2], b[2]),
+        ]
+    } else {
+        blend_non_separable(mode, [a[0], a[1], a[2]], [b[0], b[1], b[2]])
+    };
+    let mut result = [0.0; 4];
+    for c in 0..3 {
+        result[c] = (1.0 - below[3]) * top[3] * a[c]
+            + (1.0 - top[3]) * below[3] * b[c]
+            + top[3] * below[3] * mixed_rgb[c];
+    }
     result[3] = top[3] + below[3] * (1.0 - top[3]);
     result
 }
 
-/// The blend functions of Compositing and Blending Level 1.
+/// Non-separable HSL blend modes from W3C Compositing and Blending Level 1 section 10.2.
+fn blend_non_separable(mode: BlendMode, cs: [f32; 3], cb: [f32; 3]) -> [f32; 3] {
+    let lum = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    let clip_color = |mut c: [f32; 3]| -> [f32; 3] {
+        let l = lum(c);
+        let n = c[0].min(c[1]).min(c[2]);
+        let x = c[0].max(c[1]).max(c[2]);
+        if n < 0.0 && (l - n) > 1e-7 {
+            for ch in &mut c {
+                *ch = l + ((*ch - l) * l) / (l - n);
+            }
+        }
+        if x > 1.0 && (x - l) > 1e-7 {
+            for ch in &mut c {
+                *ch = l + ((*ch - l) * (1.0 - l)) / (x - l);
+            }
+        }
+        c.map(|v| v.clamp(0.0, 1.0))
+    };
+    let set_lum = |c: [f32; 3], l: f32| -> [f32; 3] {
+        let d = l - lum(c);
+        clip_color([c[0] + d, c[1] + d, c[2] + d])
+    };
+    let sat = |c: [f32; 3]| c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+    let set_sat = |c: [f32; 3], s: f32| -> [f32; 3] {
+        let mut idx = [0_usize, 1, 2];
+        if c[idx[0]] > c[idx[1]] {
+            idx.swap(0, 1);
+        }
+        if c[idx[1]] > c[idx[2]] {
+            idx.swap(1, 2);
+        }
+        if c[idx[0]] > c[idx[1]] {
+            idx.swap(0, 1);
+        }
+        let (i_min, i_mid, i_max) = (idx[0], idx[1], idx[2]);
+        let mut out = [0.0_f32; 3];
+        if c[i_max] > c[i_min] + 1e-7 {
+            out[i_mid] = ((c[i_mid] - c[i_min]) * s) / (c[i_max] - c[i_min]);
+            out[i_max] = s;
+        }
+        out[i_min] = 0.0;
+        out
+    };
+
+    match mode {
+        BlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        BlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        BlendMode::Color => set_lum(cs, lum(cb)),
+        BlendMode::Luminosity => set_lum(cb, lum(cs)),
+        _ => cs,
+    }
+}
+
+/// The separable blend functions of Compositing and Blending Level 1.
 fn blend_channel(mode: BlendMode, source: f32, backdrop: f32) -> f32 {
     let (s, b) = (source, backdrop);
     let hard = |s: f32, b: f32| {
@@ -1429,6 +2209,126 @@ mod tests {
             blend(BlendMode::Multiply, RED, [0.0, 1.0, 0.0, 1.0]),
             [0.0, 0.0, 0.0, 1.0]
         );
+    }
+
+    #[test]
+    fn hsl_non_separable_blend_modes_preserve_expected_components() {
+        let lum = |p: [f32; 4]| 0.3 * p[0] + 0.59 * p[1] + 0.11 * p[2];
+        let sat = |p: [f32; 4]| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+
+        let blue = [0.0, 0.2, 1.0, 1.0];
+        let orange = [0.9, 0.5, 0.1, 1.0];
+        let gray = [0.4, 0.4, 0.4, 1.0];
+
+        // Luminosity blend takes luminosity of top (blue) and hue/saturation of backdrop (orange).
+        let lum_out = blend(BlendMode::Luminosity, blue, orange);
+        assert!((lum(lum_out) - lum(blue)).abs() < 1e-4, "got {lum_out:?}");
+        assert!(lum_out[0] > lum_out[2], "orange hue lost: {lum_out:?}");
+
+        // Color blend takes hue/saturation of top (blue) and luminosity of backdrop (orange).
+        let col_out = blend(BlendMode::Color, blue, orange);
+        assert!((lum(col_out) - lum(orange)).abs() < 1e-4, "got {col_out:?}");
+        assert!(col_out[2] > col_out[0], "blue hue lost: {col_out:?}");
+
+        // Saturation blend with a zero-saturation gray top desaturates the backdrop completely.
+        let sat_out = blend(BlendMode::Saturation, gray, orange);
+        assert!(sat(sat_out) < 1e-5, "expected gray, got {sat_out:?}");
+        assert!((lum(sat_out) - lum(orange)).abs() < 1e-4, "got {sat_out:?}");
+
+        // Hue blend swaps hue while preserving backdrop saturation and luminosity.
+        let hue_out = blend(BlendMode::Hue, blue, orange);
+        assert!((lum(hue_out) - lum(orange)).abs() < 1e-4, "got {hue_out:?}");
+        assert!(hue_out[2] > hue_out[0], "blue hue expected: {hue_out:?}");
+    }
+
+    #[test]
+    fn convolve_matrix_honors_edge_modes_and_preserve_alpha() {
+        let cancel = CancelToken::new();
+        // 3x1 image: [red@0.5 alpha, zero, blue@1.0 alpha].
+        let src = vec![
+            [0.5, 0.0, 0.0, 0.5],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+
+        // Shift right by 1 pixel (`kernel = [1, 0, 0]` with `targetX = 1` samples `x + 1 - 0 = x + 1`),
+        // wrapping at right edge so pixel 2 gets pixel 0!
+        let wrap_spec = ConvolveSpec {
+            order_x: 3,
+            order_y: 1,
+            kernel: vec![1.0, 0.0, 0.0],
+            divisor: 1.0,
+            bias: 0.0,
+            target_x: 1,
+            target_y: 0,
+            edge_mode: EdgeMode::Wrap,
+            preserve_alpha: false,
+            unit: None,
+        };
+        let wrapped = convolve_pixels(&src, 3, 1, &wrap_spec, (1, 1), &cancel).expect("convolve");
+        assert_eq!(wrapped[0], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(wrapped[1], [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(wrapped[2], [0.5, 0.0, 0.0, 0.5]);
+
+        // With preserveAlpha=true and bias=0.25, original alpha is kept untouched.
+        let pa_spec = ConvolveSpec {
+            order_x: 1,
+            order_y: 1,
+            kernel: vec![0.5],
+            divisor: 1.0,
+            bias: 0.25,
+            target_x: 0,
+            target_y: 0,
+            edge_mode: EdgeMode::None,
+            preserve_alpha: true,
+            unit: None,
+        };
+        let preserved = convolve_pixels(&src, 3, 1, &pa_spec, (1, 1), &cancel).expect("convolve");
+        // Pixel 0 had straight red = 1.0, alpha = 0.5 -> new straight red = 0.5 + 0.25 = 0.75,
+        // premultiplied by 0.5 -> 0.375, alpha still 0.5.
+        assert!((preserved[0][0] - 0.375).abs() < 1e-5);
+        assert!((preserved[0][3] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn perlin_turbulence_and_fractal_noise_stitch_cleanly() {
+        let generator = PerlinGenerator::new(42);
+        let turb_spec = TurbulenceSpec {
+            freq_x: 0.05,
+            freq_y: 0.05,
+            num_octaves: 3,
+            seed: 42,
+            stitch_tiles: true,
+            fractal_noise: false,
+            prim_to_page: Matrix::IDENTITY,
+            prim_tile: Rect::new(0.0, 0.0, 100.0, 100.0),
+        };
+        let frac_spec = TurbulenceSpec {
+            fractal_noise: true,
+            ..turb_spec.clone()
+        };
+
+        // Stitch invariance: f(0, y) == f(100, y) and f(x, 0) == f(x, 100).
+        let left = generator.evaluate(0.0, 37.5, &turb_spec);
+        let right = generator.evaluate(100.0, 37.5, &turb_spec);
+        for c in 0..4 {
+            assert!(
+                (left[c] - right[c]).abs() < 1e-5,
+                "left={left:?} right={right:?}"
+            );
+        }
+        let top = generator.evaluate(23.0, 0.0, &frac_spec);
+        let bottom = generator.evaluate(23.0, 100.0, &frac_spec);
+        for c in 0..4 {
+            assert!(
+                (top[c] - bottom[c]).abs() < 1e-5,
+                "top={top:?} bottom={bottom:?}"
+            );
+        }
+        // Values vary across space and stay within [0, 1].
+        let mid = generator.evaluate(41.2, 63.7, &frac_spec);
+        assert!(mid != top, "expected spatial variation");
+        assert!(mid.iter().all(|v| (0.0..=1.0).contains(v)));
     }
 
     #[test]

@@ -349,7 +349,7 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
              Exit codes: 0 = valid, 3 = violations found.\n\
              \n\
              Options:\n\
-               --pdfa <level>  PDF/A profile: 1b, 2b, 2u, 3b, 4\n\
+               --pdfa <level>  PDF/A profile: 1b, 2b, 2u, 3b, 4, 4f\n\
                --pdfua <level> PDF/UA profile: 1, 2\n\
                -p <password>   Password for encrypted PDF\n\
                --json          Emit JSON validation report",
@@ -362,14 +362,15 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
     let mut target = Conformance::default();
     if let Some(pdfa) = parsed.long_value("pdfa") {
         target.pdf_a = Some(match pdfa.trim().to_ascii_lowercase().as_str() {
-            "1b" | "pdf/a-1b" | "a-1b" => PdfALevel::A1b,
-            "2b" | "pdf/a-2b" | "a-2b" => PdfALevel::A2b,
-            "2u" | "pdf/a-2u" | "a-2u" => PdfALevel::A2u,
-            "3b" | "pdf/a-3b" | "a-3b" => PdfALevel::A3b,
-            "4" | "pdf/a-4" | "a-4" => PdfALevel::A4,
+            "1b" | "pdf/a-1b" | "a-1b" | "pdfa-1b" => PdfALevel::A1b,
+            "2b" | "pdf/a-2b" | "a-2b" | "pdfa-2b" => PdfALevel::A2b,
+            "2u" | "pdf/a-2u" | "a-2u" | "pdfa-2u" => PdfALevel::A2u,
+            "3b" | "pdf/a-3b" | "a-3b" | "pdfa-3b" => PdfALevel::A3b,
+            "4" | "pdf/a-4" | "a-4" | "pdfa-4" => PdfALevel::A4,
+            "4f" | "pdf/a-4f" | "a-4f" | "pdfa-4f" => PdfALevel::A4f,
             _ => {
                 return Err(CliError::usage(format!(
-                    "unknown --pdfa profile {pdfa:?}; expected 1b, 2b, 2u, 3b, or 4"
+                    "unknown --pdfa profile {pdfa:?}; expected 1b, 2b, 2u, 3b, 4, or 4f"
                 )));
             }
         });
@@ -424,6 +425,7 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
                 json!({
                     "message": p.message,
                     "object": p.object.map(|id| format!("{} {} R", id.number, id.generation)),
+                    "is_fixed": p.is_fixed,
                 })
             })
             .collect();
@@ -445,7 +447,66 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
             report.conformance.conformance
         )?;
     } else {
-        writeln!(io.stdout, "{}", report.conformance)?;
+        let profile_violations: Vec<_> = report
+            .conformance
+            .violations
+            .iter()
+            .filter(|v| v.standard != "PDF" || report.syntax.problems.is_empty())
+            .collect();
+        writeln!(
+            io.stdout,
+            "invalid: {input} ({}) -- {} syntax issue(s), {} conformance violation(s)",
+            report.conformance.conformance,
+            report.syntax.problems.len(),
+            profile_violations.len()
+        )?;
+        if !report.syntax.problems.is_empty() {
+            writeln!(
+                io.stdout,
+                "Syntax issues ({}):",
+                report.syntax.problems.len()
+            )?;
+            for problem in &report.syntax.problems {
+                let status = if problem.is_fixed {
+                    " [repairable]"
+                } else {
+                    ""
+                };
+                match problem.object {
+                    Some(id) => writeln!(
+                        io.stdout,
+                        "  - object {} {} R: {}{status}",
+                        id.number, id.generation, problem.message
+                    )?,
+                    None => writeln!(io.stdout, "  - {}{status}", problem.message)?,
+                }
+            }
+        }
+        if !profile_violations.is_empty() {
+            writeln!(
+                io.stdout,
+                "Conformance violations ({}):",
+                profile_violations.len()
+            )?;
+            for violation in profile_violations {
+                match violation.object {
+                    Some(id) => writeln!(
+                        io.stdout,
+                        "  - [{} ({})] {} (object {} {} R)",
+                        violation.standard,
+                        violation.clause,
+                        violation.message,
+                        id.number,
+                        id.generation
+                    )?,
+                    None => writeln!(
+                        io.stdout,
+                        "  - [{} ({})] {}",
+                        violation.standard, violation.clause, violation.message
+                    )?,
+                }
+            }
+        }
     }
 
     Ok(exit_code)

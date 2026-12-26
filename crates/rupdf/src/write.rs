@@ -429,7 +429,12 @@ fn parse_pdf_a(name: &str, value: String) -> Result<Option<PdfALevel>, Error> {
         "2u" | "pdf/a-2u" => Ok(Some(PdfALevel::A2u)),
         "3b" | "pdf/a-3b" => Ok(Some(PdfALevel::A3b)),
         "4" | "pdf/a-4" => Ok(Some(PdfALevel::A4)),
-        _ => Err(invalid_option(name, value, "1b, 2b, 2u, 3b, 4, or none")),
+        "4f" | "pdf/a-4f" => Ok(Some(PdfALevel::A4f)),
+        _ => Err(invalid_option(
+            name,
+            value,
+            "1b, 2b, 2u, 3b, 4, 4f, or none",
+        )),
     }
 }
 

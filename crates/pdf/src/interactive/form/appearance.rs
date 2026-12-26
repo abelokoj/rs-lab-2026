@@ -8,7 +8,7 @@ use rupdf_display::BlendMode;
 
 use super::model::{
     AppearanceCharacteristics, CaptionLayout, Field, FieldKind, Form, IconFit, IconScaleType,
-    IconScaleWhen, Widget, form_resources,
+    IconScaleWhen, Widget, form_need_appearances, form_resources,
 };
 use crate::content::{AppearanceBuilder, AppearanceRequest};
 use crate::interactive::annotation::AnnotationKind;
@@ -452,6 +452,24 @@ fn draw_toggle_button(
     opacity: f32,
 ) -> Result<(), InteractiveError> {
     let on_state = widget.on_state();
+    let current_state = widget.appearance_state().unwrap_or_else(|| {
+        if field.value().as_text() == Some(on_state.as_str()) {
+            on_state.clone()
+        } else {
+            "Off".to_owned()
+        }
+    });
+    let _ = appearances;
+
+    // Preserve an existing `/AP << /N << ... >> >>` dictionary whenever `/AP /N` already holds
+    // appearance streams for both the target state and `/Off`.
+    if has_valid_toggle_ap(edit.file(), widget.dict(), &current_state) {
+        edit.update_dict(widget_id, |dict| {
+            dict.set("AS", Object::Name(Name::new(&current_state)));
+        })?;
+        return Ok(());
+    }
+
     let is_radio_circle = kind == FieldKind::RadioGroup
         && matches!(mk.normal_caption.as_deref(), None | Some("l" | ""));
     let da = field.default_appearance();
@@ -481,36 +499,54 @@ fn draw_toggle_button(
         canvas.into_form(edit, bbox, Matrix::IDENTITY, opacity, BlendMode::Normal)
     };
 
+    let active_state = if current_state != "Off" {
+        current_state.as_str()
+    } else {
+        on_state.as_str()
+    };
+
     let normal_on = make_state(true, false);
     let normal_off = make_state(false, false);
     let down_on = make_state(true, true);
     let down_off = make_state(false, true);
 
     let mut normal = Dict::new();
-    normal.set(&on_state, normal_on);
+    normal.set(active_state, normal_on);
+    if active_state != on_state {
+        normal.set(&on_state, normal_on);
+    }
     normal.set("Off", normal_off);
 
     let mut down = Dict::new();
-    down.set(&on_state, down_on);
+    down.set(active_state, down_on);
+    if active_state != on_state {
+        down.set(&on_state, down_on);
+    }
     down.set("Off", down_off);
 
     let mut ap = Dict::new();
     ap.set("N", normal);
     ap.set("D", down);
 
-    let current_state = widget.appearance_state().unwrap_or_else(|| {
-        if field.value().as_text() == Some(on_state.as_str()) {
-            on_state.clone()
-        } else {
-            "Off".to_owned()
-        }
-    });
-    let _ = appearances;
     edit.update_dict(widget_id, |dict| {
         dict.set("AP", Object::from(ap));
         dict.set("AS", Object::Name(Name::new(&current_state)));
     })?;
     Ok(())
+}
+
+fn has_valid_toggle_ap(file: &File, widget_dict: &Dict, target_state: &str) -> bool {
+    let ap = read::dict(file, widget_dict, "AP");
+    let normal = file.get(&ap, "N");
+    let Some(states) = normal.as_dict() else {
+        return false;
+    };
+    let has_stream = |key: &str| {
+        states
+            .get_bytes(key.as_bytes())
+            .is_some_and(|obj| file.resolve(obj).as_stream().is_some())
+    };
+    has_stream("Off") && has_stream(target_state)
 }
 
 fn draw_radio_chrome(
@@ -1072,8 +1108,15 @@ impl AppearanceBuilder for InteractiveAppearances {
     fn build(&self, request: &AppearanceRequest<'_>) -> Option<Arc<Stream>> {
         let subtype = read::name(request.file, request.annotation, "Subtype")?;
         let is_widget = subtype == "Widget";
+        if is_widget
+            && request.existing.is_some()
+            && let Some(state) = read::name_text(request.file, request.annotation, "AS")
+            && has_valid_toggle_ap(request.file, request.annotation, &state)
+        {
+            return None;
+        }
         let need_rebuild =
-            request.existing.is_none() || (is_widget && Form::new(request.file).need_appearances());
+            request.existing.is_none() || (is_widget && form_need_appearances(request.file));
         if !need_rebuild {
             return None;
         }

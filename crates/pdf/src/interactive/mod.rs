@@ -48,10 +48,10 @@ pub use appearance::{
 pub use error::InteractiveError;
 pub use form::{
     AppearanceCharacteristics, ButtonIconSlot, CaptionLayout, ChoiceOption, ExportFilter, Field,
-    FieldEdit, FieldKind, FieldValue, Form, FormEdit, IconFit, IconScaleType, IconScaleWhen,
-    InteractiveAppearances, NeedAppearances, ResetScope, SignatureFlags, SubmitFlags, SubmitFormat,
-    SubmitOptions, SubmittedData, Widget, WritePolicy, XfaPacket, export_values,
-    parse_url_encoded_values, parse_xfdf_values, submit_data,
+    FieldEdit, FieldKind, FieldValue, Form, FormEdit, HttpMethod, IconFit, IconScaleType,
+    IconScaleWhen, InteractiveAppearances, NeedAppearances, ResetScope, SignatureFlags,
+    SubmitFlags, SubmitFormat, SubmitOptions, SubmittedData, Widget, WritePolicy, XfaPacket,
+    export_values, parse_url_encoded_values, parse_xfdf_values, submit_data,
 };
 pub use interact::{
     CaretDirection, ChoiceSelectionMode, ChoiceSession, FocusScope, HitTarget, Interaction,
@@ -101,6 +101,7 @@ const _: () = {
     assert_shared::<Form>();
     assert_shared::<Highlight>();
     assert_shared::<HitTarget>();
+    assert_shared::<HttpMethod>();
     assert_shared::<IconFit>();
     assert_shared::<IconScaleType>();
     assert_shared::<IconScaleWhen>();

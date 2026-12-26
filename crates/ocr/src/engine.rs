@@ -15,9 +15,10 @@ use rupdf_pdf::writer::{OcrLine as PdfOcrLine, OcrPage as PdfOcrPage, OcrWord as
 use rupdf_render::{AntiAliasing, Pixmap, RenderOptions, Renderer, Splitting};
 
 use crate::OcrError;
-use crate::lang::{LanguageSpec, Script, detect_script};
+use crate::lang::{LanguageCode, LanguageSpec, Script, WritingDirection, detect_script};
 use crate::layout::{
-    Connectivity, Orientation, detect_orientation, find_connected_components, segment_page,
+    Connectivity, Orientation, detect_orientation, find_connected_components,
+    segment_page_with_direction, sort_line_boxes_reading_order,
 };
 use crate::model::{LoadedModelBundle, ModelPartManifest, ModelStore, SafetensorsFile};
 use crate::nn::{
@@ -518,12 +519,14 @@ pub trait OcrEngine: Send + Sync {
     }
 }
 
+type CachedBundles = Vec<(LanguageCode, Arc<LoadedModelBundle>)>;
+
 /// Pure-Rust neural OCR engine running `DBNet`-style detection and `CRNN`/`SVTR`/`ViT-CTC`
 /// recognition models loaded from a local [`ModelStore`].
 #[derive(Debug)]
 pub struct NeuralOcrEngine {
     store: ModelStore,
-    cache: Mutex<BTreeMap<String, Arc<LoadedModelBundle>>>,
+    cache: Mutex<BTreeMap<String, CachedBundles>>,
 }
 
 impl NeuralOcrEngine {
@@ -548,11 +551,11 @@ impl NeuralOcrEngine {
         &self.store
     }
 
-    fn load_cached(
+    fn load_bundles_cached(
         &self,
         language: &LanguageSpec,
         limits: &Limits,
-    ) -> Result<Arc<LoadedModelBundle>, OcrError> {
+    ) -> Result<CachedBundles, OcrError> {
         let key = language.canonical_string();
         if let Some(found) = self
             .cache
@@ -563,12 +566,26 @@ impl NeuralOcrEngine {
         {
             return Ok(found);
         }
-        let loaded = Arc::new(self.store.load_bundle(language, limits)?);
+        let raw = self.store.load_bundles(language, limits)?;
+        let mut deduped: CachedBundles = Vec::with_capacity(raw.len());
+        for (code, bundle) in raw {
+            if let Some((_, existing)) = deduped.iter().find(|(_, b)| {
+                b.manifest.name == bundle.manifest.name
+                    && b.manifest.recognizer.weights_file == bundle.manifest.recognizer.weights_file
+                    && b.manifest.recognizer.sha256 == bundle.manifest.recognizer.sha256
+                    && b.manifest.recognizer.alphabet == bundle.manifest.recognizer.alphabet
+            }) {
+                // Identical shared recognizer weights; avoid running the same graph twice.
+                let _ = existing;
+                continue;
+            }
+            deduped.push((code, Arc::new(bundle)));
+        }
         self.cache
             .lock()
             .expect("neural OCR model cache lock poisoned")
-            .insert(key, Arc::clone(&loaded));
-        Ok(loaded)
+            .insert(key, deduped.clone());
+        Ok(deduped)
     }
 }
 
@@ -583,7 +600,14 @@ impl OcrEngine for NeuralOcrEngine {
         options: &OcrOptions,
     ) -> Result<OcrResult, OcrError> {
         options.cancel.check()?;
-        let bundle = self.load_cached(&options.language, &options.limits)?;
+        let bundles = self.load_bundles_cached(&options.language, &options.limits)?;
+        let primary_bundle = &bundles
+            .first()
+            .expect("load_bundles returns at least one bundle")
+            .1;
+        let primary_direction = options.language.primary().direction();
+        let writing_mode = primary_direction.writing_mode();
+
         let raw_gray = GrayBuffer::from_pixmap(pixmap, &options.limits)?;
         let (orig_w, orig_h) = (raw_gray.width() as f32, raw_gray.height() as f32);
         let dpi = raw_gray.dpi();
@@ -601,22 +625,34 @@ impl OcrEngine for NeuralOcrEngine {
         bin.normalize_polarity();
 
         let orientation = match options.orientation {
-            OrientationMode::Auto => detect_orientation(&bin).0,
-            OrientationMode::Keep => Orientation::Deg0,
+            OrientationMode::Auto if writing_mode != WritingMode::Vertical => {
+                detect_orientation(&bin).0
+            }
+            OrientationMode::Auto | OrientationMode::Keep => Orientation::Deg0,
         };
         let upright_gray = orientation.straighten_gray(&deskewed);
         let upright_bin = orientation.straighten_binary(&bin);
 
-        let line_boxes: Vec<IntRect> = match (&bundle.manifest.detector, &bundle.detector_weights) {
-            (Some(det_spec), Some(det_weights)) => detect_lines_neural(
+        let detector_pair =
+            bundles
+                .iter()
+                .find_map(|(_, b)| match (&b.manifest.detector, &b.detector_weights) {
+                    (Some(spec), Some(weights)) => Some((spec, weights)),
+                    _ => None,
+                });
+        let line_boxes: Vec<IntRect> = match detector_pair {
+            Some((det_spec, det_weights)) => detect_lines_neural(
                 &upright_gray,
                 det_spec,
                 det_weights,
+                primary_direction,
                 &options.limits,
                 &options.cancel,
             )?,
-            _ => {
-                let layout = segment_page(&upright_bin, &options.cancel)?;
+            None => {
+                let _ = primary_bundle;
+                let layout =
+                    segment_page_with_direction(&upright_bin, primary_direction, &options.cancel)?;
                 layout
                     .blocks
                     .into_iter()
@@ -625,42 +661,89 @@ impl OcrEngine for NeuralOcrEngine {
             }
         };
 
-        let rec_spec = &bundle.manifest.recognizer;
-        let rec_weights = &bundle.recognizer_weights;
-        let bcp47 = options.language.primary().bcp47().to_owned();
-        let writing_mode = options.language.primary().direction().writing_mode();
+        let default_bcp47 = options.language.primary().bcp47().to_owned();
         let mut ocr_lines = Vec::new();
         let mut full_text = String::new();
 
+        let map_upright_to_points = |upright_rect: Rect| -> Rect {
+            let deskewed_px = orientation.map_rect_to_original(upright_rect, orig_w, orig_h);
+            let orig_px = map_deskewed_rect_to_original(deskewed_px, skew_degrees, orig_w, orig_h);
+            pixel_rect_to_points(orig_px, origin, dpi)
+        };
+
         for line_box in line_boxes {
             options.cancel.check()?;
-            let crop = match upright_gray.crop(line_box) {
+            let raw_crop = match upright_gray.crop(line_box) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            let input_tensor = prepare_part_tensor(&crop, rec_spec, &options.limits)?;
-            let logits = run_manifest_graph(
-                input_tensor,
-                rec_spec,
-                rec_weights,
-                &options.limits,
-                &options.cancel,
-            )?;
+            let transpose_vertical =
+                writing_mode == WritingMode::Vertical && raw_crop.height() > raw_crop.width();
+            let crop = if transpose_vertical {
+                raw_crop.rotate_270_cw()
+            } else {
+                raw_crop
+            };
             let upright_rect = Rect::from(line_box);
-            let decoded = match options.ctc_decode {
-                CtcDecodeMode::Greedy => ctc_greedy_decode(
-                    &logits,
-                    &rec_spec.alphabet,
-                    rec_spec.blank_index,
-                    upright_rect,
-                )?,
-                CtcDecodeMode::BeamSearch { beam_width } => ctc_beam_search_decode(
-                    &logits,
-                    &rec_spec.alphabet,
-                    rec_spec.blank_index,
-                    beam_width,
-                    upright_rect,
-                )?,
+            let proj_rect = if transpose_vertical {
+                Rect::new(
+                    upright_rect.y0,
+                    upright_rect.x0,
+                    upright_rect.y1,
+                    upright_rect.x1,
+                )
+            } else {
+                upright_rect
+            };
+
+            let mut best_candidate: Option<(LanguageCode, crate::nn::CtcDecodedLine)> = None;
+            for (lang_code, bundle) in &bundles {
+                let rec_spec = &bundle.manifest.recognizer;
+                let rec_weights = &bundle.recognizer_weights;
+                let input_tensor = prepare_part_tensor(&crop, rec_spec, &options.limits)?;
+                let logits = run_manifest_graph(
+                    input_tensor,
+                    rec_spec,
+                    rec_weights,
+                    &options.limits,
+                    &options.cancel,
+                )?;
+                let decoded = match options.ctc_decode {
+                    CtcDecodeMode::Greedy => ctc_greedy_decode(
+                        &logits,
+                        &rec_spec.alphabet,
+                        rec_spec.blank_index,
+                        proj_rect,
+                    )?,
+                    CtcDecodeMode::BeamSearch { beam_width } => ctc_beam_search_decode(
+                        &logits,
+                        &rec_spec.alphabet,
+                        rec_spec.blank_index,
+                        beam_width,
+                        proj_rect,
+                    )?,
+                };
+                let replace = match &best_candidate {
+                    None => true,
+                    Some((_, prev)) => {
+                        (prev.text.is_empty() && !decoded.text.is_empty())
+                            || (!decoded.text.is_empty() && decoded.confidence > prev.confidence)
+                    }
+                };
+                if replace {
+                    best_candidate = Some((*lang_code, decoded));
+                }
+            }
+
+            let Some((winning_lang, decoded)) = best_candidate else {
+                continue;
+            };
+            let unproject = |r: Rect| -> Rect {
+                if transpose_vertical {
+                    Rect::new(r.y0, r.x0, r.y1, r.x1)
+                } else {
+                    r
+                }
             };
 
             let mut words = Vec::new();
@@ -668,25 +751,26 @@ impl OcrEngine for NeuralOcrEngine {
                 if dw.confidence < options.min_confidence || dw.text.is_empty() {
                     continue;
                 }
-                let word_px = orientation.map_rect_to_original(dw.bounds, orig_w, orig_h);
-                let word_pt = pixel_rect_to_points(word_px, origin, dpi);
                 let chars: Vec<OcrChar> = dw
                     .chars
                     .into_iter()
                     .filter_map(|dc| {
                         let ch = dc.text.chars().next()?;
-                        let ch_px = orientation.map_rect_to_original(dc.bounds, orig_w, orig_h);
+                        let ch_pt = map_upright_to_points(unproject(dc.bounds));
                         Some(OcrChar {
                             ch,
-                            bounds: pixel_rect_to_points(ch_px, origin, dpi),
+                            bounds: ch_pt,
                             confidence: dc.confidence,
                         })
                     })
                     .collect();
-                if !full_text.is_empty() {
-                    full_text.push(' ');
-                }
-                full_text.push_str(&dw.text);
+                let word_pt = if chars.is_empty() {
+                    map_upright_to_points(unproject(dw.bounds))
+                } else {
+                    chars
+                        .iter()
+                        .fold(Rect::INVALID, |acc, c| acc.enclose(c.bounds))
+                };
                 words.push(OcrWord {
                     text: dw.text,
                     bounds: word_pt,
@@ -696,18 +780,31 @@ impl OcrEngine for NeuralOcrEngine {
                 });
             }
             if !words.is_empty() {
+                let line_text_probe: String = words.iter().map(|w| w.text.as_str()).collect();
+                let line_script = detect_script(&line_text_probe);
+                if writing_mode == WritingMode::Horizontal
+                    && (primary_direction == WritingDirection::RightToLeft
+                        || winning_lang.direction() == WritingDirection::RightToLeft
+                        || line_script.direction() == WritingDirection::RightToLeft)
+                {
+                    words.sort_by(|a, b| b.bounds.x1.total_cmp(&a.bounds.x1));
+                }
+                for w in &words {
+                    if !full_text.is_empty() {
+                        full_text.push(' ');
+                    }
+                    full_text.push_str(&w.text);
+                }
                 let line_bounds = words
                     .iter()
                     .fold(Rect::INVALID, |acc, w| acc.enclose(w.bounds));
-                let line_text: String = words.iter().map(|w| w.text.as_str()).collect();
-                let line_script = detect_script(&line_text);
                 let baseline = line_bounds.y0 + line_bounds.height() * 0.82;
                 ocr_lines.push(OcrLine {
                     words,
                     bounds: line_bounds,
                     baseline,
                     confidence: decoded.confidence,
-                    language: Some(bcp47.clone()),
+                    language: Some(winning_lang.bcp47().to_owned()),
                     script: line_script,
                     writing_mode,
                 });
@@ -736,7 +833,7 @@ impl OcrEngine for NeuralOcrEngine {
             orientation,
             skew_degrees,
             detected_script,
-            language: Some(bcp47),
+            language: Some(default_bcp47),
             warnings: Vec::new(),
         })
     }
@@ -746,6 +843,7 @@ fn detect_lines_neural(
     gray: &GrayBuffer,
     det_spec: &ModelPartManifest,
     det_weights: &SafetensorsFile,
+    direction: WritingDirection,
     limits: &Limits,
     cancel: &CancelToken,
 ) -> Result<Vec<IntRect>, OcrError> {
@@ -782,14 +880,15 @@ fn detect_lines_neural(
             let y0 = c.bounds.y0 as f32 * sy;
             let x1 = c.bounds.x1 as f32 * sx;
             let y1 = c.bounds.y1 as f32 * sy;
-            let pad_y = (y1 - y0) * expand;
-            let pad_x = (y1 - y0) * expand;
+            let min_dim = (x1 - x0).min(y1 - y0);
+            let pad_y = min_dim * expand;
+            let pad_x = min_dim * expand;
             let expanded = Rect::new(x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y).round_out();
             let clipped = full.intersect(expanded);
             (!clipped.is_empty()).then_some(clipped)
         })
         .collect();
-    boxes.sort_by_key(|b| (b.y0, b.x0));
+    sort_line_boxes_reading_order(&mut boxes, direction);
     Ok(boxes)
 }
 
@@ -1023,17 +1122,26 @@ impl OcrEngine for TemplateOcrEngine {
             bin = bin.despeckle(2);
         }
 
+        let primary_direction = options.language.primary().direction();
+        let writing_mode = primary_direction.writing_mode();
         let orientation = match options.orientation {
-            OrientationMode::Auto => detect_orientation(&bin).0,
-            OrientationMode::Keep => Orientation::Deg0,
+            OrientationMode::Auto if writing_mode != WritingMode::Vertical => {
+                detect_orientation(&bin).0
+            }
+            OrientationMode::Auto | OrientationMode::Keep => Orientation::Deg0,
         };
         let upright_bin = orientation.straighten_binary(&bin);
-        let layout = segment_page(&upright_bin, &options.cancel)?;
+        let layout = segment_page_with_direction(&upright_bin, primary_direction, &options.cancel)?;
 
         let bcp47 = options.language.primary().bcp47().to_owned();
-        let writing_mode = options.language.primary().direction().writing_mode();
         let mut blocks = Vec::new();
         let mut all_text = String::new();
+
+        let map_upright_to_points = |upright_rect: Rect| -> Rect {
+            let deskewed_px = orientation.map_rect_to_original(upright_rect, orig_w, orig_h);
+            let orig_px = map_deskewed_rect_to_original(deskewed_px, skew_degrees, orig_w, orig_h);
+            pixel_rect_to_points(orig_px, origin, dpi)
+        };
 
         for block in layout.blocks {
             options.cancel.check()?;
@@ -1049,11 +1157,14 @@ impl OcrEngine for TemplateOcrEngine {
                     let mut conf_sum = 0.0_f32;
 
                     for &cbox in &word.char_boxes {
-                        let feat = extract_glyph_features(&upright_bin, cbox, line_top, line_bot);
+                        let (feat_top, feat_bot) = if writing_mode == WritingMode::Vertical {
+                            (cbox.y0 as f32, cbox.y1 as f32)
+                        } else {
+                            (line_top, line_bot)
+                        };
+                        let feat = extract_glyph_features(&upright_bin, cbox, feat_top, feat_bot);
                         if let Some((ch, conf)) = self.classify_glyph(&feat) {
-                            let orig_px =
-                                orientation.map_rect_to_original(Rect::from(cbox), orig_w, orig_h);
-                            let pt_rect = pixel_rect_to_points(orig_px, origin, dpi);
+                            let pt_rect = map_upright_to_points(Rect::from(cbox));
                             word_str.push(ch);
                             conf_sum += conf;
                             chars.push(OcrChar {
@@ -1071,20 +1182,21 @@ impl OcrEngine for TemplateOcrEngine {
                     if word_conf < options.min_confidence {
                         continue;
                     }
-                    let word_px =
-                        orientation.map_rect_to_original(Rect::from(word.bounds), orig_w, orig_h);
-                    let word_pt = pixel_rect_to_points(word_px, origin, dpi);
-                    let base_px = orientation.map_rect_to_original(
-                        Rect::new(
-                            word.bounds.x0 as f32,
-                            line.baseline_y,
-                            word.bounds.x1 as f32,
-                            line.baseline_y + 1.0,
-                        ),
-                        orig_w,
-                        orig_h,
-                    );
-                    let base_pt = pixel_rect_to_points(base_px, origin, dpi).y0;
+                    let word_pt = if chars.is_empty() {
+                        map_upright_to_points(Rect::from(word.bounds))
+                    } else {
+                        chars
+                            .iter()
+                            .fold(Rect::INVALID, |acc, c| acc.enclose(c.bounds))
+                    };
+                    let word_mid_x = (word.bounds.x0 + word.bounds.x1) as f32 * 0.5;
+                    let base_pt = map_upright_to_points(Rect::new(
+                        word_mid_x,
+                        line.baseline_y,
+                        word_mid_x + 1.0,
+                        line.baseline_y + 1.0,
+                    ))
+                    .y0;
                     if !all_text.is_empty() {
                         all_text.push(' ');
                     }
@@ -1691,5 +1803,114 @@ mod tests {
         let res = engine.recognize_pixmap(&pixmap, &opts).expect("neural ocr");
         assert_eq!(res.plain_text(), "A");
         assert!(res.mean_confidence() > 0.9);
+    }
+
+    #[test]
+    fn skewed_three_degree_scan_maps_boxes_back_within_two_points() {
+        let engine = TemplateOcrEngine::builtin_latin();
+        let text = "HELLO 2026";
+        let scale = 4_usize;
+        let char_w = 7 * scale;
+        let space_w = 6 * scale;
+        let canvas_w = 480_usize;
+        let canvas_h = 200_usize;
+        let start_x = 48_usize;
+        let start_y = 82_usize;
+
+        let mut pixels = vec![255_u8; canvas_w * canvas_h];
+        let mut pen_x = start_x;
+        let mut unskewed_char_rects: Vec<(char, Rect)> = Vec::new();
+        for ch in text.chars() {
+            if ch == ' ' {
+                pen_x += space_w;
+                continue;
+            }
+            if let Some((_, rows)) = BUILTIN_BITMAPS.iter().find(|&&(c, _)| c == ch) {
+                for (y, &bits) in rows.iter().enumerate() {
+                    for x in 0..7 {
+                        if (bits >> (6 - x)) & 1 != 0 {
+                            for sy in 0..scale {
+                                for sx in 0..scale {
+                                    let py = start_y + y * scale + sy;
+                                    let px = pen_x + x * scale + sx;
+                                    pixels[py * canvas_w + px] = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                // BUILTIN_BITMAPS glyphs occupy rows 0..8 (row 8 is 0x00) and cols 0..7.
+                unskewed_char_rects.push((
+                    ch,
+                    Rect::new(
+                        pen_x as f32,
+                        start_y as f32,
+                        (pen_x + char_w) as f32,
+                        (start_y + 8 * scale) as f32,
+                    ),
+                ));
+            }
+            pen_x += char_w + 2 * scale;
+        }
+
+        let mut unskewed_pm = Pixmap::from_samples(
+            IntRect::new(0, 0, canvas_w as i32, canvas_h as i32),
+            rupdf_render::PixelFormat::new(ColorSpace::device_gray()),
+            canvas_w,
+            rupdf_render::Samples::Eight(pixels),
+        )
+        .expect("unskewed pixmap");
+        let dpi = (144.0_f32, 144.0_f32);
+        unskewed_pm.set_resolution(dpi);
+
+        // Rotate the scan clockwise by +3.0 degrees (`deskew_by_degrees(-3.0)` applies +3 deg CW).
+        let unskewed_gray =
+            GrayBuffer::from_pixmap(&unskewed_pm, &Limits::default()).expect("gray");
+        let skewed_gray = unskewed_gray.deskew_by_degrees(-3.0);
+        let mut skewed_pm = skewed_gray.to_pixmap().expect("skewed pixmap");
+        skewed_pm.set_resolution(dpi);
+
+        let opts = OcrOptions {
+            deskew: DeskewMode::Auto,
+            orientation: OrientationMode::Keep,
+            ..OcrOptions::default()
+        };
+        let result = engine
+            .recognize_pixmap(&skewed_pm, &opts)
+            .expect("skewed ocr");
+        assert_eq!(result.plain_text(), text);
+        assert!(
+            (result.skew_degrees - 3.0).abs() < 0.75,
+            "detected skew={} deg",
+            result.skew_degrees
+        );
+
+        let recognized_chars: Vec<&OcrChar> = result
+            .blocks
+            .iter()
+            .flat_map(|b| &b.lines)
+            .flat_map(|l| &l.words)
+            .flat_map(|w| &w.chars)
+            .collect();
+        assert_eq!(recognized_chars.len(), unskewed_char_rects.len());
+
+        for (got, &(expected_ch, unskewed_px)) in recognized_chars.iter().zip(&unskewed_char_rects)
+        {
+            assert_eq!(got.ch, expected_ch);
+            let true_skewed_px =
+                map_deskewed_rect_to_original(unskewed_px, 3.0, canvas_w as f32, canvas_h as f32);
+            let true_pt = pixel_rect_to_points(true_skewed_px, (0, 0), dpi);
+            let dx0 = (got.bounds.x0 - true_pt.x0).abs();
+            let dy0 = (got.bounds.y0 - true_pt.y0).abs();
+            let dx1 = (got.bounds.x1 - true_pt.x1).abs();
+            let dy1 = (got.bounds.y1 - true_pt.y1).abs();
+            assert!(
+                dx0 < 2.0 && dy0 < 2.0 && dx1 < 2.0 && dy1 < 2.0,
+                "char {:?} box {:?} differed from true {:?} by ({dx0:.2}, {dy0:.2}, {dx1:.2}, {dy1:.2}) pt",
+                expected_ch,
+                got.bounds,
+                true_pt
+            );
+        }
     }
 }

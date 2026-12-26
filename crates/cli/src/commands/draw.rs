@@ -4,6 +4,7 @@ use std::fs::{self, File as FsFile};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -17,7 +18,7 @@ use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile};
 use rupdf_core::options::Options;
 use rupdf_core::{CancelToken, ColorRgba8, Limits, Matrix, Rect};
 use rupdf_display::{
-    DisplayList, Event, PageOptions, PageParts, PagedDocument, ReplayOptions, Usage,
+    Device, DisplayList, Event, PageOptions, PageParts, PagedDocument, ReplayOptions, Usage,
 };
 use rupdf_font::Font;
 use rupdf_ocr::{
@@ -29,8 +30,8 @@ use rupdf_output::{OutputFormat, PageExtras, PagePattern, Sink, WriterOptions, c
 use rupdf_pdf::content::{LayerState, LayerVisibility};
 use rupdf_pdf::{ObjRef, PdfDocument};
 use rupdf_render::{
-    AlphaChannel, AntiAliasing, Background, Depth, OverprintMode, Pixmap, RenderOptions, Renderer,
-    Samples, Splitting,
+    AlphaChannel, AntiAliasing, Background, Depth, OverprintMode, PixelFormat, Pixmap,
+    RasterDevice, RenderOptions, Renderer, Samples, Splitting,
 };
 use serde_json::{Value, json};
 
@@ -62,6 +63,10 @@ const DRAW_LONG: &[LongFlag] = &[
     LongFlag::switch("alpha"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
+    LongFlag::value("notes"),
+    LongFlag::value("tracked-changes"),
+    LongFlag::switch("include-comments"),
+    LongFlag::switch("include-hidden"),
 ];
 
 /// Runs the `draw` command.
@@ -91,9 +96,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let ignore_errors = parsed.has('i');
     let low_memory = parsed.has('L');
     let disable_icc = parsed.has('N');
-    let _no_accel = parsed.has('a');
-    let _no_display_list = parsed.has('D');
-    let _parallel_interpret = parsed.has('P');
+    let save_alpha = parsed.has('a') || parsed.has_long("alpha");
+    let no_display_list = parsed.has('D');
+    let parallel_interpret = parsed.has('P');
 
     let memory_limit = parsed.value('m').map(parse_byte_size).transpose()?;
     let open_opts = build_open_options(&OpenOptionFlags {
@@ -107,6 +112,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         memory_limit,
         font_dirs: parsed.long_values("font-dir"),
         cmap_dirs: parsed.long_values("cmap-dir"),
+        notes: parsed.long_value("notes"),
+        tracked_changes: parsed.long_value("tracked-changes"),
+        include_comments: parsed.has_long("include-comments"),
+        include_hidden: parsed.has_long("include-hidden"),
     })?;
 
     let doc = Document::open_with(input_path, &open_opts)?;
@@ -145,9 +154,16 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let show_features = show_flags.contains('f');
     let show_md5 = show_flags.contains('5');
 
+    if output_path.is_none() && show_flags.is_empty() && !parsed.has('Y') && !quiet && !json_mode {
+        writeln!(
+            io.stderr,
+            "warning: neither -o nor -s specified; writing output to stdout"
+        )?;
+    }
+
     let (aa_graphics, aa_text) = parse_aa(parsed.value('A'))?;
     let threads = parsed.parse_u32('T')?.map(|n| n as usize);
-    let overprint_mode = match parsed.value('M') {
+    let mut overprint_mode = match parsed.value('M') {
         Some("0") => OverprintMode::Ignore,
         Some("1" | "2") | None => OverprintMode::Follow,
         Some(other) => {
@@ -157,18 +173,29 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         }
     };
 
-    let colorspace = match parsed.value('c') {
+    let mut filtered_extra_opts: Vec<&str> = Vec::new();
+    for group in parsed.values('O') {
+        for tok in group.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match tok {
+                "0" => overprint_mode = OverprintMode::Ignore,
+                "1" | "2" => overprint_mode = OverprintMode::Follow,
+                other => filtered_extra_opts.push(other),
+            }
+        }
+    }
+    let extra_writer_opts = filtered_extra_opts.join(",");
+
+    let mut colorspace = match parsed.value('c') {
         Some(cs_name) => parse_colorspace(cs_name)?,
         None => ParsedColorSpace {
             space: ColorSpace::device_rgb(),
-            alpha: if parsed.has_long("alpha") {
-                AlphaChannel::Premultiplied
-            } else {
-                AlphaChannel::None
-            },
+            alpha: AlphaChannel::None,
             mono: false,
         },
     };
+    if save_alpha && !colorspace.mono {
+        colorspace.alpha = AlphaChannel::Premultiplied;
+    }
 
     let proof_space = if let Some(proof_path) = parsed.value('e')
         && !disable_icc
@@ -182,18 +209,18 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         None
     };
 
-    let text_filter = match parsed.count('K') {
-        0 => TextFilter::All,
-        1 => TextFilter::SkipText,
-        _ => TextFilter::OnlyText,
+    let clip_filter = match parsed.count('K') {
+        0 => ClipFilter::None,
+        1 => ClipFilter::DropTextClips,
+        _ => ClipFilter::DropAllClips,
     };
 
     let page_box_name = parsed.value('b');
-    let extra_writer_opts = parsed.values('O').join(",");
 
     let started_total = Instant::now();
     let mut page_reports: Vec<Value> = Vec::with_capacity(selected_pages.len());
     let use_streaming_raster_writer = (band_height.is_some() || !extra_writer_opts.is_empty())
+        && !no_display_list
         && gamma.is_none()
         && !invert
         && tint.is_none()
@@ -260,7 +287,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             custom_pdf.as_ref(),
                             page_idx,
                             page_box_name,
-                            text_filter,
+                            clip_filter,
                         )?;
                         ocr_display_list(
                             page_idx,
@@ -304,6 +331,176 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             let discard_output = output_path.is_some_and(is_null_output)
                 || (output_path.is_none() && (show_md5 || show_timing || json_mode));
 
+            let render_with_list = |(seq, page_idx): (usize, usize),
+                                    list: Arc<DisplayList>,
+                                    t0: Instant|
+             -> CliResult<(usize, PageRenderOutcome)> {
+                let transform = compute_transform(
+                    list.bounds(),
+                    dpi_x,
+                    dpi_y,
+                    rotation,
+                    fit_width,
+                    fit_height,
+                    fit_exact,
+                )
+                .unwrap_or_else(|| {
+                    let s = dpi_x / 72.0;
+                    Matrix::scale(s, s)
+                });
+
+                let mut render_opts = RenderOptions::default();
+                render_opts.transform = transform;
+                render_opts.space = colorspace.space.clone();
+                render_opts.proof_space = proof_space.clone();
+                render_opts.overprint = overprint_mode;
+                render_opts.alpha = colorspace.alpha;
+                render_opts.background = if colorspace.alpha == AlphaChannel::Premultiplied {
+                    Background::Transparent
+                } else {
+                    Background::Paper
+                };
+                render_opts.anti_aliasing = aa_graphics;
+                render_opts.text_anti_aliasing = aa_text;
+                if low_memory {
+                    render_opts.splitting = Splitting::Whole;
+                }
+                render_opts.resolution = (dpi_x, dpi_y);
+                render_opts.limits = doc.limits();
+
+                let renderer = Renderer::new(render_opts);
+
+                // Stream bands directly into band encoders when -B is requested without MD5.
+                if let Some(bh) = band_height
+                    && !show_md5
+                    && !json_mode
+                    && let Some(band_fmt) = band_format_for(fmt, colorspace.mono)
+                {
+                    let mut written_path: Option<String> = None;
+                    let mut stdout_bytes: Vec<u8> = Vec::new();
+                    let (width, height, channels, bytes_len, is_color) = if discard_output {
+                        stream_bands_to_writer(
+                            &renderer,
+                            &list,
+                            bh,
+                            band_fmt,
+                            gamma,
+                            invert,
+                            tint,
+                            std::io::sink(),
+                        )?
+                    } else if let Some(ref pat) = pattern {
+                        let dest = pat.page(seq + 1);
+                        if let Some(parent) = dest.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        let file_out = BufWriter::new(FsFile::create(&dest)?);
+                        let meta = stream_bands_to_writer(
+                            &renderer, &list, bh, band_fmt, gamma, invert, tint, file_out,
+                        )?;
+                        written_path = Some(dest.display().to_string());
+                        meta
+                    } else {
+                        stream_bands_to_writer(
+                            &renderer,
+                            &list,
+                            bh,
+                            band_fmt,
+                            gamma,
+                            invert,
+                            tint,
+                            &mut stdout_bytes,
+                        )?
+                    };
+
+                    return Ok((
+                        page_idx,
+                        PageRenderOutcome {
+                            width,
+                            height,
+                            channels,
+                            bytes_len,
+                            is_color,
+                            md5: None,
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            written_path,
+                            stdout_bytes,
+                        },
+                    ));
+                }
+
+                let mut pixmap = if no_display_list {
+                    render_direct_to_device(&render_opts, &list)?
+                } else if let Some(bh) = band_height {
+                    render_banded_into_pixmap(&renderer, &list, bh)?
+                } else {
+                    renderer.render(&list)?
+                };
+                if let Some(g) = gamma {
+                    pixmap.gamma(g);
+                }
+                if invert {
+                    pixmap.invert();
+                }
+                if let Some((black, white)) = tint {
+                    let _ = pixmap.tint(black, white);
+                }
+
+                let is_color = !matches!(
+                    pixmap.color_space().kind(),
+                    ColorSpaceKind::Gray | ColorSpaceKind::CalGray
+                );
+                let pixel_bytes = pixmap_raw_bytes(&pixmap);
+                let bytes_len = pixel_bytes.len();
+                let digest = if show_md5 || json_mode {
+                    Some(hex_lower(&md5(&pixel_bytes)))
+                } else {
+                    None
+                };
+                drop(pixel_bytes);
+
+                let width = pixmap.width();
+                let height = pixmap.height();
+                let channels = pixmap.channels();
+
+                let mut written_path: Option<String> = None;
+                let mut stdout_bytes: Vec<u8> = Vec::new();
+                if !discard_output {
+                    let encoded = encode_pixmap_format(&pixmap, fmt, colorspace.mono)?;
+                    drop(pixmap);
+                    if let Some(ref pat) = pattern {
+                        let dest = pat.page(seq + 1);
+                        if let Some(parent) = dest.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&dest, &encoded)?;
+                        written_path = Some(dest.display().to_string());
+                    } else if output_path == Some("-") || output_path.is_none() {
+                        stdout_bytes = encoded;
+                    }
+                }
+
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                Ok((
+                    page_idx,
+                    PageRenderOutcome {
+                        width,
+                        height,
+                        channels,
+                        bytes_len,
+                        is_color,
+                        md5: digest,
+                        elapsed_ms,
+                        written_path,
+                        stdout_bytes,
+                    },
+                ))
+            };
+
             let render_fn =
                 |(seq, page_idx): (usize, usize)| -> CliResult<(usize, PageRenderOutcome)> {
                     let t0 = Instant::now();
@@ -312,175 +509,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         custom_pdf.as_ref(),
                         page_idx,
                         page_box_name,
-                        text_filter,
+                        clip_filter,
                     )?;
-                    let transform = compute_transform(
-                        list.bounds(),
-                        dpi_x,
-                        dpi_y,
-                        rotation,
-                        fit_width,
-                        fit_height,
-                        fit_exact,
-                    )
-                    .unwrap_or_else(|| {
-                        let s = dpi_x / 72.0;
-                        Matrix::scale(s, s)
-                    });
-
-                    let mut render_opts = RenderOptions::default();
-                    render_opts.transform = transform;
-                    render_opts.space = colorspace.space.clone();
-                    render_opts.proof_space = proof_space.clone();
-                    render_opts.overprint = overprint_mode;
-                    render_opts.alpha = colorspace.alpha;
-                    render_opts.background = if colorspace.alpha == AlphaChannel::Premultiplied {
-                        Background::Transparent
-                    } else {
-                        Background::Paper
-                    };
-                    render_opts.anti_aliasing = aa_graphics;
-                    render_opts.text_anti_aliasing = aa_text;
-                    if low_memory {
-                        render_opts.splitting = Splitting::Whole;
-                    }
-                    render_opts.resolution = (dpi_x, dpi_y);
-                    render_opts.limits = doc.limits();
-
-                    let renderer = Renderer::new(render_opts);
-
-                    // Stream bands directly into band encoders when -B is requested without MD5.
-                    if let Some(bh) = band_height
-                        && !show_md5
-                        && !json_mode
-                        && let Some(band_fmt) = band_format_for(fmt, colorspace.mono)
-                    {
-                        let mut written_path: Option<String> = None;
-                        let mut stdout_bytes: Vec<u8> = Vec::new();
-                        let (width, height, channels, bytes_len, is_color) = if discard_output {
-                            stream_bands_to_writer(
-                                &renderer,
-                                &list,
-                                bh,
-                                band_fmt,
-                                gamma,
-                                invert,
-                                tint,
-                                std::io::sink(),
-                            )?
-                        } else if let Some(ref pat) = pattern {
-                            let dest = pat.page(seq + 1);
-                            if let Some(parent) = dest.parent()
-                                && !parent.as_os_str().is_empty()
-                            {
-                                fs::create_dir_all(parent)?;
-                            }
-                            let file_out = BufWriter::new(FsFile::create(&dest)?);
-                            let meta = stream_bands_to_writer(
-                                &renderer, &list, bh, band_fmt, gamma, invert, tint, file_out,
-                            )?;
-                            written_path = Some(dest.display().to_string());
-                            meta
-                        } else {
-                            stream_bands_to_writer(
-                                &renderer,
-                                &list,
-                                bh,
-                                band_fmt,
-                                gamma,
-                                invert,
-                                tint,
-                                &mut stdout_bytes,
-                            )?
-                        };
-
-                        return Ok((
-                            page_idx,
-                            PageRenderOutcome {
-                                width,
-                                height,
-                                channels,
-                                bytes_len,
-                                is_color,
-                                md5: None,
-                                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                                written_path,
-                                stdout_bytes,
-                            },
-                        ));
-                    }
-
-                    let mut pixmap = if let Some(bh) = band_height {
-                        render_banded_into_pixmap(&renderer, &list, bh)?
-                    } else {
-                        renderer.render(&list)?
-                    };
-                    if let Some(g) = gamma {
-                        pixmap.gamma(g);
-                    }
-                    if invert {
-                        pixmap.invert();
-                    }
-                    if let Some((black, white)) = tint {
-                        let _ = pixmap.tint(black, white);
-                    }
-
-                    let is_color = !matches!(
-                        pixmap.color_space().kind(),
-                        ColorSpaceKind::Gray | ColorSpaceKind::CalGray
-                    );
-                    let pixel_bytes = pixmap_raw_bytes(&pixmap);
-                    let bytes_len = pixel_bytes.len();
-                    let digest = if show_md5 || json_mode {
-                        Some(hex_lower(&md5(&pixel_bytes)))
-                    } else {
-                        None
-                    };
-                    drop(pixel_bytes);
-
-                    let width = pixmap.width();
-                    let height = pixmap.height();
-                    let channels = pixmap.channels();
-
-                    let mut written_path: Option<String> = None;
-                    let mut stdout_bytes: Vec<u8> = Vec::new();
-                    if !discard_output {
-                        let encoded = encode_pixmap_format(&pixmap, fmt, colorspace.mono)?;
-                        drop(pixmap);
-                        if let Some(ref pat) = pattern {
-                            let dest = pat.page(seq + 1);
-                            if let Some(parent) = dest.parent()
-                                && !parent.as_os_str().is_empty()
-                            {
-                                fs::create_dir_all(parent)?;
-                            }
-                            fs::write(&dest, &encoded)?;
-                            written_path = Some(dest.display().to_string());
-                        } else if output_path == Some("-") || output_path.is_none() {
-                            stdout_bytes = encoded;
-                        }
-                    }
-
-                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    Ok((
-                        page_idx,
-                        PageRenderOutcome {
-                            width,
-                            height,
-                            channels,
-                            bytes_len,
-                            is_color,
-                            md5: digest,
-                            elapsed_ms,
-                            written_path,
-                            stdout_bytes,
-                        },
-                    ))
+                    render_with_list((seq, page_idx), list, t0)
                 };
 
             let indexed_pages: Vec<(usize, usize)> =
                 selected_pages.iter().copied().enumerate().collect();
-            let use_parallel = indexed_pages.len() > 1 && threads != Some(1);
+            let use_parallel = indexed_pages.len() > 1 && threads != Some(1) && !parallel_interpret;
 
             let mut handle_outcome =
                 |page_idx: usize, res: Result<PageRenderOutcome, CliError>| -> CliResult<()> {
@@ -567,6 +603,35 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 for (page_idx, res) in outcomes {
                     handle_outcome(page_idx, res)?;
                 }
+            } else if parallel_interpret && indexed_pages.len() > 1 {
+                std::thread::scope(|scope| -> CliResult<()> {
+                    let (tx, rx) = sync_channel::<((usize, usize), CliResult<Arc<DisplayList>>)>(1);
+                    let doc_ref = &doc;
+                    let custom_pdf_ref = custom_pdf.as_ref();
+                    let idx_slice = indexed_pages.as_slice();
+                    scope.spawn(move || {
+                        for &(seq, idx) in idx_slice {
+                            let res = load_page_list(
+                                doc_ref,
+                                custom_pdf_ref,
+                                idx,
+                                page_box_name,
+                                clip_filter,
+                            );
+                            if tx.send(((seq, idx), res)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    for ((seq, idx), list_res) in rx {
+                        let t0 = Instant::now();
+                        let res = list_res
+                            .and_then(|list| render_with_list((seq, idx), list, t0))
+                            .map(|(_, out)| out);
+                        handle_outcome(idx, res)?;
+                    }
+                    Ok(())
+                })?;
             } else {
                 for &(seq, idx) in &indexed_pages {
                     let res = render_fn((seq, idx)).map(|(_, out)| out);
@@ -655,21 +720,17 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 (create_writer(fmt, writer_opts, sink)?, buf)
             };
             let mut written_seq = 0_usize;
-            for &page_idx in &selected_pages {
-                let t0 = Instant::now();
-                let list = match load_page_list(
-                    &doc,
-                    custom_pdf.as_ref(),
-                    page_idx,
-                    page_box_name,
-                    text_filter,
-                ) {
+            let mut consume_stream_page = |page_idx: usize,
+                                           list_res: CliResult<Arc<DisplayList>>,
+                                           t0: Instant|
+             -> CliResult<()> {
+                let list = match list_res {
                     Ok(list) => list,
                     Err(err) if ignore_errors => {
                         if !quiet {
                             writeln!(io.stderr, "warning: page {}: {err}", page_idx + 1)?;
                         }
-                        continue;
+                        return Ok(());
                     }
                     Err(err) => return Err(err),
                 };
@@ -685,7 +746,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         if !quiet {
                             writeln!(io.stderr, "warning: page {}: {err}", page_idx + 1)?;
                         }
-                        continue;
+                        return Ok(());
                     }
                     return Err(err.into());
                 }
@@ -708,6 +769,46 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     "elapsed_ms": elapsed_ms,
                     "output": written_path,
                 }));
+                Ok(())
+            };
+
+            if parallel_interpret && selected_pages.len() > 1 {
+                std::thread::scope(|scope| -> CliResult<()> {
+                    let (tx, rx) = sync_channel::<(usize, CliResult<Arc<DisplayList>>)>(1);
+                    let doc_ref = &doc;
+                    let custom_pdf_ref = custom_pdf.as_ref();
+                    let pages_slice = selected_pages.as_slice();
+                    scope.spawn(move || {
+                        for &page_idx in pages_slice {
+                            let res = load_page_list(
+                                doc_ref,
+                                custom_pdf_ref,
+                                page_idx,
+                                page_box_name,
+                                clip_filter,
+                            );
+                            if tx.send((page_idx, res)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    for (page_idx, list_res) in rx {
+                        consume_stream_page(page_idx, list_res, Instant::now())?;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                for &page_idx in &selected_pages {
+                    let t0 = Instant::now();
+                    let res = load_page_list(
+                        &doc,
+                        custom_pdf.as_ref(),
+                        page_idx,
+                        page_box_name,
+                        clip_filter,
+                    );
+                    consume_stream_page(page_idx, res, t0)?;
+                }
             }
             writer.finish()?;
 
@@ -746,12 +847,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     Ok(())
 }
 
-/// Optional text filtering triggered by `-K` / `-KK`.
+/// Clip/mask filtering triggered by `-K` (drop text clips) and `-KK` (drop all clips and soft masks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TextFilter {
-    All,
-    SkipText,
-    OnlyText,
+pub(crate) enum ClipFilter {
+    None,
+    DropTextClips,
+    DropAllClips,
 }
 
 struct PageRenderOutcome {
@@ -874,7 +975,7 @@ fn load_page_list(
     custom_pdf: Option<&PdfDocument>,
     page_idx: usize,
     page_box_name: Option<&str>,
-    text_filter: TextFilter,
+    clip_filter: ClipFilter,
 ) -> CliResult<Arc<DisplayList>> {
     let mut page_opts = PageOptions::default();
     page_opts.usage = Usage::View;
@@ -896,40 +997,99 @@ fn load_page_list(
         raw
     };
 
-    if text_filter == TextFilter::All {
+    if clip_filter == ClipFilter::None {
         return Ok(cropped);
     }
-    let mut builder = DisplayList::builder(cropped.bounds());
-    for event in cropped.events() {
-        let is_text = matches!(
-            event,
-            Event::FillText { .. }
-                | Event::StrokeText { .. }
-                | Event::ClipText { .. }
-                | Event::ClipStrokeText { .. }
-                | Event::IgnoreText { .. }
-        );
-        let keep = match text_filter {
-            TextFilter::All => true,
-            TextFilter::SkipText => !is_text,
-            TextFilter::OnlyText => {
-                is_text
-                    || matches!(
-                        event,
-                        Event::ClipPath { .. }
-                            | Event::PopClip
-                            | Event::BeginGroup(_)
-                            | Event::EndGroup
-                            | Event::BeginLayer(_)
-                            | Event::EndLayer
-                    )
+    Ok(filter_display_list_clips(&cropped, clip_filter))
+}
+
+/// Filters clips/masks from `list` while maintaining an exact clip/mask depth stack so only the
+/// `PopClip` / `EndMask` matching a dropped opener is suppressed and outer kept clips are never
+/// prematurely popped.
+pub(crate) fn filter_display_list_clips(list: &DisplayList, mode: ClipFilter) -> Arc<DisplayList> {
+    let mut builder = DisplayList::builder(list.bounds());
+    // Each entry records whether the clip/mask scope awaiting a future `PopClip` was kept (`true`)
+    // or dropped (`false`).
+    let mut clip_stack: Vec<bool> = Vec::new();
+    // Nesting depth inside a dropped `BeginMask .. EndMask` definition (`-KK`).
+    let mut dropped_mask_depth = 0_usize;
+
+    for event in list.events() {
+        if dropped_mask_depth > 0 {
+            match event {
+                Event::BeginMask(_) => dropped_mask_depth += 1,
+                Event::EndMask => {
+                    dropped_mask_depth -= 1;
+                    if dropped_mask_depth == 0 {
+                        // The finished soft mask would now act as an active clip in the outer
+                        // stream until its matching `PopClip`; mark that `PopClip` for dropping.
+                        clip_stack.push(false);
+                    }
+                }
+                _ => {}
             }
-        };
-        if keep {
-            builder.push(event.clone());
+            continue;
+        }
+
+        match event {
+            Event::ClipText { .. } | Event::ClipStrokeText { .. } => {
+                clip_stack.push(false);
+            }
+            Event::ClipPath { .. } | Event::ClipStrokePath { .. } | Event::ClipStencil { .. } => {
+                let keep = mode != ClipFilter::DropAllClips;
+                clip_stack.push(keep);
+                if keep {
+                    builder.push(event.clone());
+                }
+            }
+            Event::BeginMask(_) => {
+                if mode == ClipFilter::DropAllClips {
+                    dropped_mask_depth = 1;
+                } else {
+                    clip_stack.push(true);
+                    builder.push(event.clone());
+                }
+            }
+            Event::PopClip => {
+                if clip_stack.pop().unwrap_or(true) {
+                    builder.push(Event::PopClip);
+                }
+            }
+            _ => builder.push(event.clone()),
         }
     }
-    Ok(Arc::new(builder.finish()))
+    Arc::new(builder.finish())
+}
+
+fn render_direct_to_device(opts: &RenderOptions, list: &DisplayList) -> CliResult<Pixmap> {
+    let area = opts.area.unwrap_or_else(|| {
+        let transformed = opts.transform.transform_rect(list.bounds());
+        transformed.round_out()
+    });
+    let mut format = PixelFormat::new(opts.space.clone())
+        .with_depth(opts.depth)
+        .with_alpha(opts.alpha);
+    format.spots = opts
+        .separations
+        .spots()
+        .map(|s| s.name().to_owned())
+        .collect();
+    let mut pixmap = Pixmap::new(area, format, opts.limits.max_bitmap)?;
+    pixmap.set_resolution(opts.resolution);
+    pixmap.clear(opts.background);
+    let mut single_opts = opts.clone();
+    single_opts.splitting = Splitting::Whole;
+    let mut device = RasterDevice::new(pixmap, single_opts)?;
+    let replay = ReplayOptions {
+        cancel: opts.cancel.clone(),
+        ..ReplayOptions::default()
+    };
+    list.replay(&mut device, &replay)
+        .map_err(|e| CliError::runtime(format!("direct rasterization failed: {e}")))?;
+    device
+        .finish()
+        .map_err(|e| CliError::runtime(format!("direct rasterization finish failed: {e}")))?;
+    Ok(device.into_pixmap())
 }
 
 fn apply_pdf_box_crop(
@@ -1576,7 +1736,10 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -T <threads>   Number of worker threads for multi-page rendering\n\
            -L             Low-memory banded rendering mode\n\
            -m <bytes>     Memory limit (supports K/M/G suffix)\n\
-           -K             Skip text (-KK renders text only)\n\
+           -a             Save alpha channel (alias: --alpha)\n\
+           -D             Disable display-list tile splitting and render directly to device\n\
+           -P             Overlap page display-list interpretation with rendering\n\
+           -K             Disable text clipping (-KK disables all clipping and soft masks)\n\
            -b <box>       Page box: MediaBox, CropBox, BleedBox, TrimBox, ArtBox\n\
            -y <cfg>       Select optional content layer configuration\n\
            -Y             List optional content layers to stderr\n\
@@ -1587,13 +1750,110 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -S <pt>        Reflowable base font size in points\n\
            -U <css>       User CSS file for reflowable documents\n\
            -X             Disable document CSS styles\n\
+           --notes <m>    Office slide notes placement: after, slide, or omit\n\
+           --tracked-changes <m>  Office tracked changes: accept, reject, or markup\n\
+           --include-comments     Include Office document comments\n\
+           --include-hidden       Include hidden Office slides/sheets/text\n\
            -t <lang>      OCR language(s), e.g. eng or eng+deu (alias: -l)\n\
            -d <dir>       Local OCR model directory (aliases: --model-dir, --models)\n\
            --template-ocr Explicitly run synthetic offline template OCR without .rten models\n\
            -k <mode>      OCR deskew mode (auto, 0=off)\n\
-           -D -P -a -i -q -v  Display/parallel/error/verbosity compatibility switches\n\
+           -i             Ignore per-page errors and continue\n\
+           -q / -v        Quiet / verbose output\n\
            --json         Emit machine-readable JSON summary to stdout",
         io.program
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rupdf_core::Path as CorePath;
+    use rupdf_display::{FillRule, Mask, MaskKind, Paint, Text};
+
+    use super::*;
+
+    #[test]
+    fn clip_filter_preserves_outer_kept_clips_and_drops_matching_pops() {
+        let mut p = CorePath::new();
+        p.rect(Rect::new(10.0, 10.0, 90.0, 90.0));
+        let path = Arc::new(p);
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+
+        let mut b = DisplayList::builder(bounds);
+        // Outer path clip (kept under -K, dropped under -KK).
+        b.push(Event::ClipPath {
+            path: Arc::clone(&path),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+        });
+        // Inner text clip (dropped under both -K and -KK).
+        b.push(Event::ClipText {
+            text: Arc::new(Text::default()),
+            transform: Matrix::IDENTITY,
+        });
+        b.push(Event::FillPath {
+            path: Arc::clone(&path),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.2),
+        });
+        // Pops inner ClipText.
+        b.push(Event::PopClip);
+        b.push(Event::FillPath {
+            path: Arc::clone(&path),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.5),
+        });
+        // Pops outer ClipPath.
+        b.push(Event::PopClip);
+        let list = b.finish();
+
+        let filtered_k = filter_display_list_clips(&list, ClipFilter::DropTextClips);
+        let events_k: Vec<&Event> = filtered_k.events().collect();
+        // Expect: ClipPath, FillPath, FillPath, PopClip (exact 4 events, outer ClipPath stays open across both FillPaths!).
+        assert_eq!(events_k.len(), 4);
+        assert!(matches!(events_k[0], Event::ClipPath { .. }));
+        assert!(matches!(events_k[1], Event::FillPath { .. }));
+        assert!(matches!(events_k[2], Event::FillPath { .. }));
+        assert!(matches!(events_k[3], Event::PopClip));
+
+        // Now add a soft mask (BeginMask .. EndMask .. PopClip) and test -KK.
+        let mut bm = DisplayList::builder(bounds);
+        bm.push(Event::BeginMask(Arc::new(Mask {
+            area: bounds,
+            transform: Matrix::IDENTITY,
+            kind: MaskKind::Alpha,
+            transfer: None,
+        })));
+        bm.push(Event::ClipPath {
+            path: Arc::clone(&path),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+        });
+        bm.push(Event::FillPath {
+            path: Arc::clone(&path),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(1.0),
+        });
+        bm.push(Event::PopClip);
+        bm.push(Event::EndMask);
+        // Visible page fill beneath the soft mask:
+        bm.push(Event::FillPath {
+            path: Arc::clone(&path),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        });
+        // Soft mask's matching PopClip:
+        bm.push(Event::PopClip);
+        let mask_list = bm.finish();
+
+        let filtered_kk = filter_display_list_clips(&mask_list, ClipFilter::DropAllClips);
+        let events_kk: Vec<&Event> = filtered_kk.events().collect();
+        assert_eq!(events_kk.len(), 1);
+        assert!(matches!(events_kk[0], Event::FillPath { .. }));
+    }
 }

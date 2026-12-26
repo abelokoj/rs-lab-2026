@@ -9,8 +9,6 @@ use super::ProtectError;
 use super::read;
 use crate::syntax::{Dict, File, ObjRef, Object};
 
-const MAX_WALK_DEPTH: usize = 256;
-
 /// Category of indirect PDF object counted in an [`AuditReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
@@ -227,52 +225,52 @@ fn classify_document(
 ) {
     // 1. Mark everything reachable from the trailer.
     for (_, value) in file.trailer().iter() {
-        mark_reachable(file, value, reachable, 0);
+        mark_reachable(file, value, reachable);
     }
 
     // 2. Trailer /Info -> Metadata.
     if let Some(info) = file.trailer().get("Info") {
-        tag_subtree(file, info, ObjectCategory::Metadata, cats, 0);
+        tag_subtree(file, info, ObjectCategory::Metadata, cats);
     }
 
     let root = file.root();
     if let Some(meta) = root.get("Metadata") {
-        tag_subtree(file, meta, ObjectCategory::Metadata, cats, 0);
+        tag_subtree(file, meta, ObjectCategory::Metadata, cats);
     }
     if let Some(dss) = root.get("DSS") {
-        tag_subtree(file, dss, ObjectCategory::Signatures, cats, 0);
+        tag_subtree(file, dss, ObjectCategory::Signatures, cats);
     }
     if let Some(perms) = root.get("Perms") {
-        tag_subtree(file, perms, ObjectCategory::Signatures, cats, 0);
+        tag_subtree(file, perms, ObjectCategory::Signatures, cats);
     }
     if let Some(struct_root) = root.get("StructTreeRoot") {
-        tag_subtree(file, struct_root, ObjectCategory::Structure, cats, 0);
+        tag_subtree(file, struct_root, ObjectCategory::Structure, cats);
     }
     if let Some(outlines) = root.get("Outlines") {
-        tag_subtree(file, outlines, ObjectCategory::Navigation, cats, 0);
+        tag_subtree(file, outlines, ObjectCategory::Navigation, cats);
     }
     if let Some(labels) = root.get("PageLabels") {
-        tag_subtree(file, labels, ObjectCategory::Navigation, cats, 0);
+        tag_subtree(file, labels, ObjectCategory::Navigation, cats);
     }
     if let Some(dests) = root.get("Dests") {
-        tag_subtree(file, dests, ObjectCategory::Navigation, cats, 0);
+        tag_subtree(file, dests, ObjectCategory::Navigation, cats);
     }
     if let Some(af) = root.get("AF") {
-        tag_subtree(file, af, ObjectCategory::EmbeddedFiles, cats, 0);
+        tag_subtree(file, af, ObjectCategory::EmbeddedFiles, cats);
     }
     if let Some(col) = root.get("Collection") {
-        tag_subtree(file, col, ObjectCategory::EmbeddedFiles, cats, 0);
+        tag_subtree(file, col, ObjectCategory::EmbeddedFiles, cats);
     }
     if let Object::Dict(names) = file.get(&root, "Names") {
         if let Some(ef) = names.get("EmbeddedFiles") {
-            tag_subtree(file, ef, ObjectCategory::EmbeddedFiles, cats, 0);
+            tag_subtree(file, ef, ObjectCategory::EmbeddedFiles, cats);
         }
         if let Some(dests) = names.get("Dests") {
-            tag_subtree(file, dests, ObjectCategory::Navigation, cats, 0);
+            tag_subtree(file, dests, ObjectCategory::Navigation, cats);
         }
     }
     if let Some(oi) = root.get("OutputIntents") {
-        tag_subtree(file, oi, ObjectCategory::ColorSpaces, cats, 0);
+        tag_subtree(file, oi, ObjectCategory::ColorSpaces, cats);
     }
     if let Some(acro) = root.get("AcroForm") {
         classify_acroform(file, acro, cats);
@@ -287,7 +285,7 @@ fn classify_document(
             cats.insert(id.number, ObjectCategory::Pages);
         }
         if let Some(contents) = page.dict().get("Contents") {
-            tag_subtree(file, contents, ObjectCategory::ContentStreams, cats, 0);
+            tag_subtree(file, contents, ObjectCategory::ContentStreams, cats);
         }
         let resources = read::page_resources(file, &page);
         classify_resources(file, &resources, cats, 0);
@@ -295,7 +293,7 @@ fn classify_document(
             classify_annots(file, annots, cats);
         }
         if let Some(af) = page.dict().get("AF") {
-            tag_subtree(file, af, ObjectCategory::EmbeddedFiles, cats, 0);
+            tag_subtree(file, af, ObjectCategory::EmbeddedFiles, cats);
         }
     }
 }
@@ -342,10 +340,10 @@ fn classify_field_list(
         if read::name(file, dict, "FT").as_deref() == Some("Sig")
             && let Some(v) = dict.get("V")
         {
-            tag_subtree(file, v, ObjectCategory::Signatures, cats, 0);
+            tag_subtree(file, v, ObjectCategory::Signatures, cats);
         }
         if let Some(ap) = dict.get("AP") {
-            tag_subtree(file, ap, ObjectCategory::FormFields, cats, 0);
+            tag_subtree(file, ap, ObjectCategory::FormFields, cats);
         }
         if let Some(kids) = dict.get("Kids") {
             classify_field_list(file, kids, cats, depth + 1);
@@ -373,7 +371,7 @@ fn classify_annots(file: &File, annots_obj: &Object, cats: &mut HashMap<u32, Obj
             cats.insert(id.number, cat);
         }
         if let Some(ap) = dict.get("AP") {
-            tag_subtree(file, ap, cat, cats, 0);
+            tag_subtree(file, ap, cat, cats);
         }
     }
 }
@@ -389,27 +387,27 @@ fn classify_resources(
     }
     if let Object::Dict(fonts) = file.get(resources, "Font") {
         for (_, v) in fonts.iter() {
-            tag_subtree(file, v, ObjectCategory::Fonts, cats, 0);
+            tag_subtree(file, v, ObjectCategory::Fonts, cats);
         }
     }
     if let Object::Dict(spaces) = file.get(resources, "ColorSpace") {
         for (_, v) in spaces.iter() {
-            tag_subtree(file, v, ObjectCategory::ColorSpaces, cats, 0);
+            tag_subtree(file, v, ObjectCategory::ColorSpaces, cats);
         }
     }
     if let Object::Dict(shadings) = file.get(resources, "Shading") {
         for (_, v) in shadings.iter() {
-            tag_subtree(file, v, ObjectCategory::ShadingsAndPatterns, cats, 0);
+            tag_subtree(file, v, ObjectCategory::ShadingsAndPatterns, cats);
         }
     }
     if let Object::Dict(patterns) = file.get(resources, "Pattern") {
         for (_, v) in patterns.iter() {
-            tag_subtree(file, v, ObjectCategory::ShadingsAndPatterns, cats, 0);
+            tag_subtree(file, v, ObjectCategory::ShadingsAndPatterns, cats);
         }
     }
     if let Object::Dict(gstates) = file.get(resources, "ExtGState") {
         for (_, v) in gstates.iter() {
-            tag_subtree(file, v, ObjectCategory::ExtGStates, cats, 0);
+            tag_subtree(file, v, ObjectCategory::ExtGStates, cats);
         }
     }
     if let Object::Dict(xobjects) = file.get(resources, "XObject") {
@@ -424,13 +422,13 @@ fn classify_resources(
                         cats.insert(id.number, ObjectCategory::Images);
                     }
                     if let Some(smask) = dict.get("SMask") {
-                        tag_subtree(file, smask, ObjectCategory::Images, cats, 0);
+                        tag_subtree(file, smask, ObjectCategory::Images, cats);
                     }
                     if let Some(mask) = dict.get("Mask") {
-                        tag_subtree(file, mask, ObjectCategory::Images, cats, 0);
+                        tag_subtree(file, mask, ObjectCategory::Images, cats);
                     }
                     if let Some(cs) = dict.get("ColorSpace") {
-                        tag_subtree(file, cs, ObjectCategory::ColorSpaces, cats, 0);
+                        tag_subtree(file, cs, ObjectCategory::ColorSpaces, cats);
                     }
                 }
                 Some("Form") => {
@@ -452,73 +450,61 @@ fn tag_subtree(
     object: &Object,
     category: ObjectCategory,
     cats: &mut HashMap<u32, ObjectCategory>,
-    depth: usize,
 ) {
-    if depth >= MAX_WALK_DEPTH {
-        return;
-    }
-    match object {
-        Object::Reference(id) => {
-            if cats.contains_key(&id.number) {
-                return;
-            }
-            cats.insert(id.number, category);
-            let resolved = file.object(*id);
-            tag_subtree(file, &resolved, category, cats, depth + 1);
-        }
-        Object::Array(items) => {
-            for item in items.iter() {
-                tag_subtree(file, item, category, cats, depth + 1);
-            }
-        }
-        Object::Dict(dict) => {
-            for (k, v) in dict.iter() {
-                // Never follow back-pointers to pages or parents when tagging subtrees.
-                if *k == "Parent" || *k == "P" || *k == "Pg" {
-                    continue;
+    let mut worklist = vec![object.clone()];
+    while let Some(current) = worklist.pop() {
+        match current {
+            Object::Reference(id) => {
+                if let std::collections::hash_map::Entry::Vacant(slot) = cats.entry(id.number) {
+                    slot.insert(category);
+                    worklist.push(file.object(id));
                 }
-                tag_subtree(file, v, category, cats, depth + 1);
             }
-        }
-        Object::Stream(stream) => {
-            for (k, v) in stream.dict.iter() {
-                if *k == "Parent" || *k == "P" || *k == "Pg" {
-                    continue;
+            Object::Array(items) => {
+                worklist.extend(items.iter().cloned());
+            }
+            Object::Dict(dict) => {
+                for (k, v) in dict.iter() {
+                    // Never follow back-pointers to pages or parents when tagging subtrees.
+                    if *k == "Parent" || *k == "P" || *k == "Pg" {
+                        continue;
+                    }
+                    worklist.push(v.clone());
                 }
-                tag_subtree(file, v, category, cats, depth + 1);
             }
+            Object::Stream(stream) => {
+                for (k, v) in stream.dict.iter() {
+                    if *k == "Parent" || *k == "P" || *k == "Pg" {
+                        continue;
+                    }
+                    worklist.push(v.clone());
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
-fn mark_reachable(file: &File, object: &Object, reachable: &mut HashSet<u32>, depth: usize) {
-    if depth >= MAX_WALK_DEPTH {
-        return;
-    }
-    match object {
-        Object::Reference(id) => {
-            if reachable.insert(id.number) {
-                let resolved = file.object(*id);
-                mark_reachable(file, &resolved, reachable, depth + 1);
+fn mark_reachable(file: &File, object: &Object, reachable: &mut HashSet<u32>) {
+    let mut worklist = vec![object.clone()];
+    while let Some(current) = worklist.pop() {
+        match current {
+            Object::Reference(id) => {
+                if reachable.insert(id.number) {
+                    worklist.push(file.object(id));
+                }
             }
-        }
-        Object::Array(items) => {
-            for item in items.iter() {
-                mark_reachable(file, item, reachable, depth + 1);
+            Object::Array(items) => {
+                worklist.extend(items.iter().cloned());
             }
-        }
-        Object::Dict(dict) => {
-            for (_, v) in dict.iter() {
-                mark_reachable(file, v, reachable, depth + 1);
+            Object::Dict(dict) => {
+                worklist.extend(dict.iter().map(|(_, v)| v.clone()));
             }
-        }
-        Object::Stream(stream) => {
-            for (_, v) in stream.dict.iter() {
-                mark_reachable(file, v, reachable, depth + 1);
+            Object::Stream(stream) => {
+                worklist.extend(stream.dict.iter().map(|(_, v)| v.clone()));
             }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -628,5 +614,47 @@ mod tests {
         assert_eq!(report.largest_objects[0].id.number, 5);
         assert_eq!(report.largest_objects[0].category, ObjectCategory::Images);
         assert_eq!(report.largest_objects[0].stream_stored_bytes, 160);
+    }
+
+    #[test]
+    fn deep_outline_next_chain_beyond_256_nodes_is_fully_reachable() {
+        use crate::syntax::{Edit, PdfString};
+
+        let mut edit = Edit::new(&page_file("", "BT ET", ""));
+        let chain_len = 400_usize;
+        let out_root = edit.allocate();
+        let node_ids: Vec<ObjRef> = (0..chain_len).map(|_| edit.allocate()).collect();
+        for (i, &id) in node_ids.iter().enumerate() {
+            let mut d = Dict::new();
+            d.set("Title", PdfString::from_text(&format!("Bookmark {i}")));
+            d.set("Parent", out_root);
+            if i > 0 {
+                d.set("Prev", node_ids[i - 1]);
+            }
+            if i + 1 < chain_len {
+                d.set("Next", node_ids[i + 1]);
+            }
+            edit.set(id, d);
+        }
+        let mut root_dict = Dict::new();
+        root_dict.set("Type", Object::name("Outlines"));
+        root_dict.set("First", node_ids[0]);
+        root_dict.set("Last", node_ids[chain_len - 1]);
+        root_dict.set("Count", chain_len as i64);
+        edit.set(out_root, root_dict);
+        edit.update_root(|cat| cat.set("Outlines", out_root));
+        let file = edit.commit();
+
+        let report = audit(&file, 10, &CancelToken::default()).expect("audits deep chain");
+        assert_eq!(
+            report.unused_objects, 0,
+            "deep /Next bookmark chain must have zero false unused objects"
+        );
+        let nav_count = report
+            .categories
+            .iter()
+            .find(|c| c.category == ObjectCategory::Navigation)
+            .map_or(0, |c| c.object_count);
+        assert_eq!(nav_count, chain_len + 1);
     }
 }

@@ -462,6 +462,18 @@ pub(crate) enum LineHeight {
     Points(f32),
 }
 
+/// Line leading override from `-mupdf-leading`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) enum Leading {
+    /// Standard CSS `line-height` half-leading.
+    #[default]
+    Auto,
+    /// Exact font ascent + descent with zero extra leading (`-mupdf-leading: exact`).
+    Exact,
+    /// Explicit line height from `-mupdf-leading`.
+    Height(LineHeight),
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct TextIndent {
     pub(crate) length: Length,
@@ -677,9 +689,13 @@ pub(crate) type Feature = ([u8; 4], u32);
 pub(crate) struct Style {
     // Inherited.
     pub(crate) color: Rgba,
+    pub(crate) text_fill_color: CssColor,
+    pub(crate) text_stroke_width: f32,
+    pub(crate) text_stroke_color: CssColor,
     pub(crate) font_family: Arc<[FontFamily]>,
     pub(crate) font_size: f32,
     pub(crate) font_weight: f32,
+    pub(crate) font_stretch: f32,
     pub(crate) font_style: FontStyle,
     pub(crate) font_caps: FontCaps,
     pub(crate) font_features: Arc<[Feature]>,
@@ -689,6 +705,7 @@ pub(crate) struct Style {
     pub(crate) font_kerning: Arc<[Feature]>,
     pub(crate) language: Option<Arc<str>>,
     pub(crate) line_height: LineHeight,
+    pub(crate) leading: Leading,
     pub(crate) letter_spacing: f32,
     pub(crate) word_spacing: f32,
     pub(crate) text_align: TextAlign,
@@ -836,9 +853,13 @@ impl Style {
     fn initial_values() -> Self {
         Self {
             color: Rgba::BLACK,
+            text_fill_color: CssColor::Current,
+            text_stroke_width: 0.0,
+            text_stroke_color: CssColor::Current,
             font_family: Arc::from([FontFamily::Serif]),
             font_size: 12.0,
             font_weight: 400.0,
+            font_stretch: 100.0,
             font_style: FontStyle::Normal,
             font_caps: FontCaps::Normal,
             font_features: Arc::default(),
@@ -848,6 +869,7 @@ impl Style {
             font_kerning: Arc::default(),
             language: None,
             line_height: LineHeight::Normal,
+            leading: Leading::Auto,
             letter_spacing: 0.0,
             word_spacing: 0.0,
             text_align: TextAlign::Start,
@@ -1002,7 +1024,11 @@ impl Style {
 
     /// Returns the line height in points for a font with the given natural height per em.
     pub(crate) fn line_height_with(&self, natural: f32) -> f32 {
-        match self.line_height {
+        let effective = match self.leading {
+            Leading::Auto | Leading::Exact => self.line_height,
+            Leading::Height(height) => height,
+        };
+        match effective {
             LineHeight::Normal => natural * self.font_size,
             LineHeight::Factor(factor) => factor * self.font_size,
             LineHeight::Points(points) => points,

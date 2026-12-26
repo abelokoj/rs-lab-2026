@@ -1,4 +1,4 @@
-//! MuPDF-compatible JavaScript scripting runtime (`rupdf run` / `mutool run`) built on `rupdf-js`.
+//! `MuPDF`-compatible `JavaScript` scripting runtime (`rupdf run` / `mutool run`) built on `rupdf-js`.
 
 pub(crate) mod draw;
 pub(crate) mod geometry;
@@ -51,7 +51,7 @@ impl Default for ScriptConfig {
     }
 }
 
-/// Result of executing a JavaScript script via [`run_script`].
+/// Result of executing a `JavaScript` script via [`run_script`].
 #[derive(Debug, Clone)]
 pub struct ScriptOutcome {
     /// Process exit code (`0` unless `quit(code)` was called).
@@ -109,50 +109,84 @@ const MUPDF_CLASSES: &[&str] = &[
     "PDFGraftMap",
 ];
 
-/// Executes a MuPDF-compatible JavaScript script on a dedicated 8 MiB stack worker thread.
+/// Executes a `MuPDF`-compatible `JavaScript` script on a dedicated 8 MiB stack worker thread.
 ///
 /// # Errors
 ///
 /// Returns [`CliError`] if the script fails to parse, throws an uncaught exception, violates
 /// sandbox rules, or exceeds execution limits.
 pub fn run_script(name: &str, source: &str, config: ScriptConfig) -> CliResult<ScriptOutcome> {
+    run_script_capturing_stdout(name, source, config).1
+}
+
+/// Executes a `JavaScript` script and returns any `print()` / `console.log()` output accumulated
+/// prior to completion or an uncaught error alongside the [`ScriptOutcome`] result.
+pub fn run_script_capturing_stdout(
+    name: &str,
+    source: &str,
+    config: ScriptConfig,
+) -> (String, CliResult<ScriptOutcome>) {
     let script_name = name.to_owned();
     let script_source = source.to_owned();
 
-    let handle = thread::Builder::new()
+    let handle = match thread::Builder::new()
         .name("rupdf-js".to_owned())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || run_script_on_thread(&script_name, &script_source, config))
-        .map_err(|err| CliError::runtime(format!("failed to spawn JavaScript thread: {err}")))?;
+    {
+        Ok(h) => h,
+        Err(err) => {
+            return (
+                String::new(),
+                Err(CliError::runtime(format!(
+                    "failed to spawn JavaScript thread: {err}"
+                ))),
+            );
+        }
+    };
 
-    handle
-        .join()
-        .map_err(|_| CliError::runtime("JavaScript execution thread panicked"))?
+    match handle.join() {
+        Ok(pair) => pair,
+        Err(_) => (
+            String::new(),
+            Err(CliError::runtime("JavaScript execution thread panicked")),
+        ),
+    }
 }
 
 fn run_script_on_thread(
     name: &str,
     source: &str,
     config: ScriptConfig,
-) -> CliResult<ScriptOutcome> {
+) -> (String, CliResult<ScriptOutcome>) {
     let state = ScriptState::new(config.file_access, config.base_dir, config.limits);
     let host = CliScriptHost {
         state: Rc::clone(&state),
     };
-    let mut runtime = Runtime::new(&config.limits, host)
-        .map_err(|err| CliError::runtime(format!("failed to initialize JS runtime: {err}")))?;
+    let mut runtime = match Runtime::new(&config.limits, host) {
+        Ok(rt) => rt,
+        Err(err) => {
+            return (
+                String::new(),
+                Err(CliError::runtime(format!(
+                    "failed to initialize JS runtime: {err}"
+                ))),
+            );
+        }
+    };
 
-    geometry::register(&mut runtime, Rc::clone(&state))
-        .map_err(|err| CliError::runtime(err.to_string()))?;
-    draw::register(&mut runtime, Rc::clone(&state))
-        .map_err(|err| CliError::runtime(err.to_string()))?;
-    stext::register(&mut runtime, Rc::clone(&state))
-        .map_err(|err| CliError::runtime(err.to_string()))?;
-    pdf::register(&mut runtime, Rc::clone(&state))
-        .map_err(|err| CliError::runtime(err.to_string()))?;
-
-    install_globals_and_namespace(&mut runtime, Rc::clone(&state), &config.script_args)
-        .map_err(|err| CliError::runtime(err.to_string()))?;
+    let init = (|| -> Result<(), ScriptError> {
+        geometry::register(&mut runtime, Rc::clone(&state))?;
+        draw::register(&mut runtime, Rc::clone(&state))?;
+        stext::register(&mut runtime, Rc::clone(&state))?;
+        pdf::register(&mut runtime, Rc::clone(&state))?;
+        install_globals_and_namespace(&mut runtime, Rc::clone(&state), &config.script_args)?;
+        Ok(())
+    })();
+    if let Err(err) = init {
+        let partial = state.borrow().stdout.clone();
+        return (partial, Err(CliError::runtime(err.to_string())));
+    }
 
     let eval_result = runtime.enter(|scope| {
         let value = scope.evaluate(name, source)?;
@@ -162,22 +196,36 @@ fn run_script_on_thread(
 
     match eval_result {
         Ok(last_value) => {
-            let guard = state.borrow();
-            Ok(ScriptOutcome {
-                exit_code: guard.exit_code.unwrap_or(i32::from(EXIT_OK)),
-                stdout: guard.stdout.clone(),
-                last_value,
-            })
+            let stdout = state.borrow().stdout.clone();
+            let exit_code = state.borrow().exit_code.unwrap_or(i32::from(EXIT_OK));
+            (
+                stdout.clone(),
+                Ok(ScriptOutcome {
+                    exit_code,
+                    stdout,
+                    last_value,
+                }),
+            )
         }
         Err(ScriptError::Thrown { name: err_name, .. }) if err_name == QUIT_SENTINEL => {
-            let guard = state.borrow();
-            Ok(ScriptOutcome {
-                exit_code: guard.exit_code.unwrap_or(i32::from(EXIT_OK)),
-                stdout: guard.stdout.clone(),
-                last_value: JsonValue::Null,
-            })
+            let stdout = state.borrow().stdout.clone();
+            let exit_code = state.borrow().exit_code.unwrap_or(i32::from(EXIT_OK));
+            (
+                stdout.clone(),
+                Ok(ScriptOutcome {
+                    exit_code,
+                    stdout,
+                    last_value: JsonValue::Null,
+                }),
+            )
         }
-        Err(err) => Err(CliError::runtime(format!("JavaScript error: {err}"))),
+        Err(err) => {
+            let partial = state.borrow().stdout.clone();
+            (
+                partial,
+                Err(CliError::runtime(format!("JavaScript error: {err}"))),
+            )
+        }
     }
 }
 
@@ -261,6 +309,9 @@ fn install_globals_and_namespace(
         // `gc()` is a deterministic no-op hook matching `mutool run`.
         set_fn(scope, &global, "gc", 0, |_, _| Ok(Value::Undefined))?;
 
+        // `validate(doc, level?)` invokes structural syntax and PDF/A / PDF/UA conformance checks.
+        set_fn(scope, &global, "validate", 2, pdf::js_validate_global)?;
+
         // `quit(code)` exits cleanly with the requested exit status.
         let quit_state = Rc::clone(&state);
         set_fn(scope, &global, "quit", 1, move |scope, args| {
@@ -303,6 +354,10 @@ fn install_globals_and_namespace(
         if let Value::Object(doc_ctor) = scope.get(&global, "Document")? {
             let open_fn = scope.get(&doc_ctor, "openDocument")?;
             scope.set(&mupdf_ns, "openDocument", &open_fn)?;
+        }
+        let validate_fn = scope.get(&global, "validate")?;
+        if !validate_fn.is_nullish() {
+            scope.set(&mupdf_ns, "validate", &validate_fn)?;
         }
         scope.set(&global, "mupdf", &Value::Object(mupdf_ns))?;
         Ok(())

@@ -49,7 +49,7 @@ pub use error::SyntaxError;
 pub use file::{File, OpenOptions};
 pub use filespec::FileSpec;
 pub use filters::{PartlyDecoded, StreamFilter};
-pub use graft::Graft;
+pub use graft::{Graft, merge_files};
 pub use lexer::{Lexer, Token, is_delimiter, is_regular, is_whitespace};
 pub use object::{
     Dict, MAX_OBJECT_NUMBER, Name, ObjRef, Object, PdfVersion, Real, Stream, StreamData,

@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
+use rupdf::{NotesPlacement, OfficeOptions, TrackedChanges};
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile};
 use rupdf_core::{ColorRgba8, Limits};
@@ -432,7 +433,8 @@ pub(crate) fn build_loader_options(parsed: &ParsedArgs) -> CliResult<LoaderOptio
 }
 
 /// Common CLI flags controlling document opening (`-p`, `-W`, `-H`, `-S`, `-U`, `-X`, `-L`, `-m`,
-/// `--font-dir`, `--cmap-dir`).
+/// `--font-dir`, `--cmap-dir`, `--notes`, `--tracked-changes`, `--include-comments`,
+/// `--include-hidden`).
 #[derive(Default)]
 pub(crate) struct OpenOptionFlags<'a> {
     pub(crate) password: Option<&'a str>,
@@ -445,14 +447,52 @@ pub(crate) struct OpenOptionFlags<'a> {
     pub(crate) memory_limit: Option<usize>,
     pub(crate) font_dirs: &'a [String],
     pub(crate) cmap_dirs: &'a [String],
+    pub(crate) notes: Option<&'a str>,
+    pub(crate) tracked_changes: Option<&'a str>,
+    pub(crate) include_comments: bool,
+    pub(crate) include_hidden: bool,
+}
+
+/// Parses `--notes`, `--tracked-changes`, `--include-comments`, and `--include-hidden` into
+/// [`OfficeOptions`].
+pub(crate) fn parse_office_options(flags: &OpenOptionFlags<'_>) -> CliResult<OfficeOptions> {
+    let mut office = OfficeOptions::default();
+    if let Some(notes_raw) = flags.notes {
+        office.notes = match notes_raw.trim().to_ascii_lowercase().as_str() {
+            "after" | "end" => NotesPlacement::After,
+            "slide" | "below" | "inline" => NotesPlacement::BelowSlide,
+            "omit" | "none" | "off" | "no" => NotesPlacement::Omit,
+            other => {
+                return Err(CliError::usage(format!(
+                    "invalid --notes {other:?}; expected after, slide, or omit"
+                )));
+            }
+        };
+    }
+    if let Some(tc_raw) = flags.tracked_changes {
+        office.tracked_changes = match tc_raw.trim().to_ascii_lowercase().as_str() {
+            "accept" | "accepted" | "final" => TrackedChanges::Accept,
+            "reject" | "rejected" | "original" => TrackedChanges::Reject,
+            "markup" | "all" | "show" => TrackedChanges::Markup,
+            other => {
+                return Err(CliError::usage(format!(
+                    "invalid --tracked-changes {other:?}; expected accept, reject, or markup"
+                )));
+            }
+        };
+    }
+    office.include_comments = flags.include_comments;
+    office.include_hidden = flags.include_hidden;
+    Ok(office)
 }
 
 /// Builds a [`rupdf::OpenOptions`] from common CLI flags (`-p`, `-W`, `-H`, `-S`, `-U`, `-X`,
-/// `-L`, `-m`, `--font-dir`, `--cmap-dir`) and `RUPDF_FONT_DIR` / `RUPDF_CMAP_DIR`.
+/// `-L`, `-m`, `--font-dir`, `--cmap-dir`, `--notes`, `--tracked-changes`, `--include-comments`,
+/// `--include-hidden`) and `RUPDF_FONT_DIR` / `RUPDF_CMAP_DIR`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] if a user CSS file or resource directory cannot be read.
+/// Returns [`CliError`] if a user CSS file, Office option, or resource directory is invalid.
 pub(crate) fn build_open_options(flags: &OpenOptionFlags<'_>) -> CliResult<rupdf::OpenOptions> {
     let mut layout = Layout::default();
     if let Some(w) = flags.width {
@@ -482,9 +522,11 @@ pub(crate) fn build_open_options(flags: &OpenOptionFlags<'_>) -> CliResult<rupdf
         limits.max_cache = limits.max_cache.min(mem);
     }
 
+    let office = parse_office_options(flags)?;
     let mut opts = rupdf::OpenOptions::default()
         .with_layout(layout)
-        .with_limits(limits);
+        .with_limits(limits)
+        .with_office(office);
     if let Some(pw) = flags.password {
         opts = opts.with_password(pw);
     }

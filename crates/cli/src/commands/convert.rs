@@ -33,6 +33,10 @@ const CONVERT_LONG: &[LongFlag] = &[
     LongFlag::value("pdfua"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
+    LongFlag::value("notes"),
+    LongFlag::value("tracked-changes"),
+    LongFlag::switch("include-comments"),
+    LongFlag::switch("include-hidden"),
 ];
 
 /// Runs the `convert` command.
@@ -70,6 +74,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         memory_limit: None,
         font_dirs: parsed.long_values("font-dir"),
         cmap_dirs: parsed.long_values("cmap-dir"),
+        notes: parsed.long_value("notes"),
+        tracked_changes: parsed.long_value("tracked-changes"),
+        include_comments: parsed.has_long("include-comments"),
+        include_hidden: parsed.has_long("include-hidden"),
     })?;
 
     let doc = Document::open_with(input_path, &open_opts)?;
@@ -215,6 +223,10 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --template-ocr Explicitly run synthetic offline template OCR without .rten models\n\
            --pdfa <lvl>   PDF/A conformance level (1b, 2b, 2u, 3b, 4)\n\
            --pdfua <lvl>  PDF/UA conformance level (1, 2)\n\
+           --notes <m>    Office slide notes placement: after, slide, or omit\n\
+           --tracked-changes <m>  Office tracked changes: accept, reject, or markup\n\
+           --include-comments     Include Office document comments\n\
+           --include-hidden       Include hidden Office slides/sheets/text\n\
            --json         Emit JSON summary",
         io.program
     )?;

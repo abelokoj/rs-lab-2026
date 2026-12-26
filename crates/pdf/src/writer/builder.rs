@@ -1,12 +1,13 @@
-//! Hand-building PDF pages, fonts, and images — either as a new document or edited into an
+//! Hand-building PDF pages, fonts, and images -- either as a new document or edited into an
 //! existing [`File`] through [`Edit`].
 
 use std::sync::Arc;
 
+use rupdf_codec::crypto::sha256;
 use rupdf_codec::image::{
     AlphaMode, DecodeOptions, ImageFormat, SampleModel, decode_image, detect, info,
 };
-use rupdf_color::{ColorSpace, IccSpace};
+use rupdf_color::{ColorSpace, IccProfile, IccSpace};
 use rupdf_core::{CancelToken, Matrix, Path, Point, Rect};
 use rupdf_display::{
     Device, DisplayList, EncodedImage, EncodedKind, Event, FillRule, Image, ImageKind,
@@ -32,7 +33,7 @@ use super::structure::{StructureAttributes, StructureBuilder, TableScope};
 use super::xmp::XmpPacket;
 use crate::syntax::write::{WriteOptions, write as write_file};
 use crate::syntax::{
-    Dict, Edit, File, FileSpec, LabelRange, ObjRef, Object, PdfString, PdfVersion,
+    Dict, Edit, File, FileSpec, LabelRange, ObjRef, Object, PdfString, PdfVersion, read_number_tree,
 };
 
 /// Opaque handle to a font registered on a [`PdfBuilder`].
@@ -117,13 +118,14 @@ impl PdfBuilder {
         };
         let resources = ResourceStore::new(&options, options.version);
         let fonts = FontStore::new(options.subset_fonts);
+        let start_key = next_parent_tree_key(file);
         Self {
             edit: Edit::new(file),
             version: options.version,
             options,
             resources,
             fonts,
-            structure: StructureBuilder::new(),
+            structure: StructureBuilder::with_start_key(start_key),
             font_table: Vec::new(),
             image_table: Vec::new(),
             has_metadata_update: false,
@@ -144,13 +146,14 @@ impl PdfBuilder {
             ))?;
         let resources = ResourceStore::new(&options, version);
         let fonts = FontStore::new(options.subset_fonts);
+        let start_key = next_parent_tree_key(edit.file());
         Ok(Self {
             edit,
             version,
             options,
             resources,
             fonts,
-            structure: StructureBuilder::new(),
+            structure: StructureBuilder::with_start_key(start_key),
             font_table: Vec::new(),
             image_table: Vec::new(),
             has_metadata_update: false,
@@ -334,7 +337,17 @@ impl PdfBuilder {
                 ocr_opts,
             )?;
             if !ocr_bytes.is_empty() {
-                finished.content.extend_from_slice(&ocr_bytes);
+                if !finished.content.is_empty() {
+                    let mut wrapped =
+                        Vec::with_capacity(finished.content.len() + ocr_bytes.len() + 8);
+                    wrapped.extend_from_slice(b"q\n");
+                    wrapped.extend_from_slice(&finished.content);
+                    wrapped.extend_from_slice(b"\nQ\n");
+                    wrapped.extend_from_slice(&ocr_bytes);
+                    finished.content = wrapped;
+                } else {
+                    finished.content.extend_from_slice(&ocr_bytes);
+                }
                 let mut fdict = finished
                     .resources
                     .get("Font")
@@ -495,26 +508,100 @@ impl PdfBuilder {
         self.fonts
             .finish(&mut self.edit, pdf_a, &mut self.resources.conformance)?;
 
+        // 1. Merge new layers into existing /OCProperties without clobbering existing layers.
         if !self.resources.layers().is_empty() {
-            let ocgs: Vec<Object> = self
+            let new_ocgs: Vec<Object> = self
                 .resources
                 .layers()
                 .iter()
                 .map(|(_, id)| Object::Reference(*id))
                 .collect();
-            let mut default_cfg = Dict::new();
-            default_cfg.set("BaseState", Object::name("ON"));
-            default_cfg.set("Order", ocgs.clone());
-            let mut oc_props = Dict::new();
-            oc_props.set("OCGs", ocgs);
-            oc_props.set("D", default_cfg);
-            self.edit
-                .update_root(|catalog| catalog.set("OCProperties", oc_props));
+            let snap = self.edit.file().clone();
+            let root = snap.root();
+            if let Some(mut existing_ocp) = snap.get(&root, "OCProperties").as_dict().cloned() {
+                let mut ocgs: Vec<Object> = snap
+                    .get(&existing_ocp, "OCGs")
+                    .as_array()
+                    .unwrap_or_default()
+                    .to_vec();
+                for item in &new_ocgs {
+                    if !ocgs.contains(item) {
+                        ocgs.push(item.clone());
+                    }
+                }
+                existing_ocp.set("OCGs", ocgs);
+
+                let mut d_cfg = snap
+                    .get(&existing_ocp, "D")
+                    .as_dict()
+                    .cloned()
+                    .unwrap_or_default();
+                if !d_cfg.contains_key("BaseState") {
+                    d_cfg.set("BaseState", Object::name("ON"));
+                }
+                let mut order: Vec<Object> = snap
+                    .get(&d_cfg, "Order")
+                    .as_array()
+                    .unwrap_or_default()
+                    .to_vec();
+                for item in &new_ocgs {
+                    if !order.contains(item) {
+                        order.push(item.clone());
+                    }
+                }
+                d_cfg.set("Order", order);
+                if snap
+                    .get(&d_cfg, "BaseState")
+                    .as_name()
+                    .is_some_and(|n| *n == "OFF")
+                {
+                    let mut on_list: Vec<Object> = snap
+                        .get(&d_cfg, "ON")
+                        .as_array()
+                        .unwrap_or_default()
+                        .to_vec();
+                    for item in &new_ocgs {
+                        if !on_list.contains(item) {
+                            on_list.push(item.clone());
+                        }
+                    }
+                    d_cfg.set("ON", on_list);
+                }
+                existing_ocp.set("D", d_cfg);
+                match root.get("OCProperties").and_then(Object::as_reference) {
+                    Some(ocp_ref) if snap.object(ocp_ref).as_dict().is_some() => {
+                        self.edit.set(ocp_ref, existing_ocp);
+                    }
+                    _ => {
+                        self.edit
+                            .update_root(|catalog| catalog.set("OCProperties", existing_ocp));
+                    }
+                }
+            } else {
+                let mut default_cfg = Dict::new();
+                default_cfg.set("BaseState", Object::name("ON"));
+                default_cfg.set("Order", new_ocgs.clone());
+                let mut oc_props = Dict::new();
+                oc_props.set("OCGs", new_ocgs);
+                oc_props.set("D", default_cfg);
+                self.edit
+                    .update_root(|catalog| catalog.set("OCProperties", oc_props));
+            }
         }
 
+        // 2. Merge new structure elements into existing /StructTreeRoot + /MarkInfo.
         self.structure.audit(&mut self.resources.conformance);
-        if let Some(sr) = self.structure.write(&mut self.edit)? {
-            let mut mark_info = Dict::new();
+        if self.edit.file().root().contains_key("StructTreeRoot") {
+            self.resources.conformance.has_structure = true;
+        }
+        if let Some(sr) = self.structure.write_or_merge(&mut self.edit)? {
+            let mut mark_info = self
+                .edit
+                .file()
+                .get(&self.edit.file().root(), "MarkInfo")
+                .as_dict()
+                .cloned()
+                .unwrap_or_default();
             mark_info.set("Marked", true);
             self.edit.update_root(|catalog| {
                 catalog.set("MarkInfo", mark_info);
@@ -522,8 +609,12 @@ impl PdfBuilder {
             });
         }
 
+        // 3. Inspect existing /OutputIntents and merge new ones without clobbering existing entries.
+        let (existing_oi_space, existing_oi_v4) =
+            inspect_existing_pdfa_output_intent(self.edit.file());
         let effective_oi = self.options.output_intent.clone().or_else(|| {
             let needs_oi = pdf_a.is_some()
+                && existing_oi_space.is_none()
                 && (self.resources.conformance.uses_device_rgb
                     || self.resources.conformance.uses_device_gray)
                 && !self.resources.conformance.uses_device_cmyk;
@@ -534,16 +625,28 @@ impl PdfBuilder {
                 Some(spec) => {
                     let (id, space, v4) =
                         self.resources.write_output_intent(&mut self.edit, spec)?;
-                    (Some(id), Some(space), v4)
+                    (Some(id), Some(space), v4 || existing_oi_v4)
                 }
-                None => (None, None, false),
+                None => (None, existing_oi_space, existing_oi_v4),
             };
         if let Some(oi) = oi_ref {
+            let mut intents: Vec<Object> = self
+                .edit
+                .file()
+                .get(&self.edit.file().root(), "OutputIntents")
+                .as_array()
+                .unwrap_or_default()
+                .to_vec();
+            intents.push(Object::Reference(oi));
             self.edit
-                .update_root(|catalog| catalog.set("OutputIntents", vec![Object::Reference(oi)]));
+                .update_root(|catalog| catalog.set("OutputIntents", intents));
         }
 
-        let claimed_conformance = if let Some(target_conf) = self.options.conformance
+        if !self.has_metadata_update {
+            hydrate_existing_metadata(self.edit.file(), &mut self.options.metadata);
+        }
+
+        let mut claimed_conformance = if let Some(target_conf) = self.options.conformance
             && !target_conf.is_none()
         {
             if target_conf.pdf_ua.is_some() {
@@ -579,7 +682,7 @@ impl PdfBuilder {
             None
         };
 
-        if self.has_metadata_update {
+        if self.has_metadata_update || claimed_conformance.is_some() {
             if let Some(lang) = &self.options.metadata.language
                 && !lang.trim().is_empty()
             {
@@ -587,13 +690,44 @@ impl PdfBuilder {
                 self.edit
                     .update_root(|catalog| catalog.set("Lang", lang_str));
             }
-            if let Some(info) = info_dict(
+            match info_dict(
                 &self.options.metadata,
                 claimed_conformance.and_then(|c| c.pdf_a),
             ) {
-                let info_ref = self.edit.add(info);
+                Some(info) => {
+                    let info_ref = self.edit.add(info);
+                    self.edit
+                        .set_trailer_entry("Info", Some(Object::Reference(info_ref)));
+                }
+                None if claimed_conformance.is_some() => {
+                    self.edit.set_trailer_entry("Info", None);
+                }
+                None => {}
+            }
+        }
+
+        if let Some(conf) = claimed_conformance
+            && conf.pdf_a.is_some()
+        {
+            let has_id = self
+                .edit
+                .file()
+                .get(self.edit.file().trailer(), "ID")
+                .as_array()
+                .is_some_and(|arr| arr.len() == 2);
+            if !has_id {
+                let digest = sha256(
+                    self.options
+                        .metadata
+                        .title
+                        .as_deref()
+                        .unwrap_or("RuPDF")
+                        .as_bytes(),
+                );
+                let first = PdfString::new_hex(&digest[..16]);
+                let second = PdfString::new_hex(&digest[16..]);
                 self.edit
-                    .set_trailer_entry("Info", Some(Object::Reference(info_ref)));
+                    .set_trailer_entry("ID", Some(vec![first.into(), second.into()].into()));
             }
         }
 
@@ -603,7 +737,7 @@ impl PdfBuilder {
                 .update_root(|catalog| catalog.set("Version", Object::name(ver)));
         }
 
-        if let Some(xmp) = self.explicit_xmp {
+        if let Some(xmp) = self.explicit_xmp.clone() {
             xmp.write_to_edit(&mut self.edit);
         } else if self.has_metadata_update && self.options.write_xmp
             || claimed_conformance.is_some()
@@ -618,7 +752,35 @@ impl PdfBuilder {
             xmp.write_to_edit(&mut self.edit);
         }
 
-        Ok(self.edit.commit())
+        let mut committed = self.edit.commit();
+
+        // 4. Full-document conformance verification across both newly added and pre-existing
+        // objects when a target conformance profile is configured.
+        if let Some(conf) = claimed_conformance {
+            let full_report = super::conformance::check_conformance(&committed, conf);
+            if !full_report.is_conformant() {
+                match self.options.conformance_mode {
+                    ConformanceMode::Strict => {
+                        return Err(WritePdfError::Conformance(full_report));
+                    }
+                    ConformanceMode::OmitClaimOnFailure => {
+                        for v in &full_report.violations {
+                            self.options.diagnostics.warn(v.to_string());
+                        }
+                        claimed_conformance = None;
+                        let mut fix_edit = Edit::new(&committed);
+                        if let Some(mut xmp) = XmpPacket::from_file(&committed) {
+                            xmp.clear_conformance();
+                            xmp.write_to_edit(&mut fix_edit);
+                        }
+                        let _ = claimed_conformance;
+                        committed = fix_edit.commit();
+                    }
+                }
+            }
+        }
+
+        Ok(committed)
     }
 
     /// Commits the changes and serializes the resulting PDF to bytes.
@@ -1065,4 +1227,100 @@ fn encode_win_ansi(text: &str) -> Vec<u8> {
             _ => b'?',
         })
         .collect()
+}
+
+fn next_parent_tree_key(file: &File) -> i64 {
+    let root = file.root();
+    let Some(sr) = file.get(&root, "StructTreeRoot").as_dict().cloned() else {
+        return 0;
+    };
+    let declared = file.get(&sr, "ParentTreeNextKey").as_int().unwrap_or(0);
+    let max_used = sr
+        .get("ParentTree")
+        .map(|pt| {
+            read_number_tree(file, pt)
+                .into_iter()
+                .map(|(k, _)| k.saturating_add(1))
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    declared.max(max_used).max(0)
+}
+
+fn inspect_existing_pdfa_output_intent(file: &File) -> (Option<IccSpace>, bool) {
+    let mut space = None;
+    let mut is_v4 = false;
+    let root = file.root();
+    if let Object::Array(intents) = file.get(&root, "OutputIntents") {
+        for item in intents.iter() {
+            let resolved = file.resolve(item);
+            let Some(dict) = resolved.as_dict() else {
+                continue;
+            };
+            if !file
+                .get(dict, "S")
+                .as_name()
+                .is_some_and(|n| *n == "GTS_PDFA1")
+            {
+                continue;
+            }
+            if let Object::Stream(ps) = file.get(dict, "DestOutputProfile")
+                && let Ok(profile) = IccProfile::parse(&file.stream_bytes(&ps).data)
+            {
+                space = Some(profile.space());
+                if profile.version().0 >= 4 {
+                    is_v4 = true;
+                }
+            }
+        }
+    }
+    (space, is_v4)
+}
+
+fn hydrate_existing_metadata(file: &File, meta: &mut DocumentMetadata) {
+    let root = file.root();
+    if meta.language.is_none()
+        && let Some(lang) = file.get(&root, "Lang").as_string()
+    {
+        let text = lang.to_text();
+        if !text.trim().is_empty() {
+            meta.language = Some(text);
+        }
+    }
+    if let Some(xmp) = XmpPacket::from_file(file) {
+        if meta.title.is_none() {
+            meta.title = xmp.title;
+        }
+        if meta.subject.is_none() {
+            meta.subject = xmp.description;
+        }
+        if meta.creator.is_none() {
+            meta.creator = xmp.creator_tool;
+        }
+        if meta.producer.is_none() {
+            meta.producer = xmp.producer;
+        }
+    }
+    if let Some(info) = file.get(file.trailer(), "Info").as_dict() {
+        let str_field = |k: &str| file.get(info, k).as_string().map(PdfString::to_text);
+        if meta.title.is_none() {
+            meta.title = str_field("Title");
+        }
+        if meta.author.is_none() {
+            meta.author = str_field("Author");
+        }
+        if meta.subject.is_none() {
+            meta.subject = str_field("Subject");
+        }
+        if meta.keywords.is_none() {
+            meta.keywords = str_field("Keywords");
+        }
+        if meta.creator.is_none() {
+            meta.creator = str_field("Creator");
+        }
+        if meta.producer.is_none() {
+            meta.producer = str_field("Producer");
+        }
+    }
 }

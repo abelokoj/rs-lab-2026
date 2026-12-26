@@ -205,6 +205,7 @@ impl XmpPacket {
             (Some(2), Some("B")) => Some(PdfALevel::A2b),
             (Some(2), Some("U" | "A")) => Some(PdfALevel::A2u),
             (Some(3), Some("B" | "U" | "A")) => Some(PdfALevel::A3b),
+            (Some(4), Some("F")) => Some(PdfALevel::A4f),
             (Some(4), _) => Some(PdfALevel::A4),
             _ => None,
         }

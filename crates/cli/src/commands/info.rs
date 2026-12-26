@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use rupdf::{Document, MetadataKey, OpenOptions};
 use rupdf_core::CancelToken;
 use rupdf_pdf::content::page_usage;
+use rupdf_pdf::protect::{InvoiceInfo, read_invoice};
 use rupdf_pdf::syntax::{Dict, File, Object};
 use serde_json::{Value, json};
 
@@ -14,8 +15,14 @@ use crate::error::CliResult;
 use crate::output_fmt::{RunIo, apply_parsed_resource_dirs};
 use crate::pages::parse_page_ranges;
 
-const INFO_SHORT: &str = "p:FIMPXS";
-const INFO_LONG: &[LongFlag] = &[LongFlag::value("font-dir"), LongFlag::value("cmap-dir")];
+const INFO_SHORT: &str = "p:FIMPXSZ";
+const INFO_LONG: &[LongFlag] = &[
+    LongFlag::value("password"),
+    LongFlag::switch("zugferd"),
+    LongFlag::switch("invoice"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
+];
 
 /// Runs the `info` command.
 ///
@@ -40,24 +47,28 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let page_specs = &parsed.positionals()[1..];
 
     let mut open_opts = OpenOptions::default();
-    if let Some(pw) = parsed.value('p') {
+    if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
         open_opts = open_opts.with_password(pw);
     }
     open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
     let doc = Document::open_with(input_path, &open_opts)?;
 
+    let explicit_invoice =
+        parsed.has('Z') || parsed.has_long("zugferd") || parsed.has_long("invoice");
     let any_section = parsed.has('F')
         || parsed.has('I')
         || parsed.has('M')
         || parsed.has('P')
         || parsed.has('S')
-        || parsed.has('X');
+        || parsed.has('X')
+        || explicit_invoice;
     let show_fonts = !any_section || parsed.has('F');
     let show_images = !any_section || parsed.has('I');
     let show_media = !any_section || parsed.has('M');
     let show_patterns = !any_section || parsed.has('P');
     let show_shadings = !any_section || parsed.has('S');
     let show_xobjects = !any_section || parsed.has('X');
+    let show_invoice = !any_section || explicit_invoice;
 
     let mut meta_map = serde_json::Map::new();
     for (label, key) in [
@@ -92,10 +103,23 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let mut shadings_list: Vec<Value> = Vec::new();
     let mut xobjects_list: Vec<Value> = Vec::new();
     let mut seen_fonts: BTreeSet<String> = BTreeSet::new();
+    let mut seen_font_objs: BTreeSet<u32> = BTreeSet::new();
     let mut seen_images: BTreeSet<String> = BTreeSet::new();
+    let mut seen_image_objs: BTreeSet<u32> = BTreeSet::new();
+    let mut seen_patterns: BTreeSet<String> = BTreeSet::new();
+    let mut seen_shadings: BTreeSet<String> = BTreeSet::new();
+    let mut seen_xobjects: BTreeSet<String> = BTreeSet::new();
+    let mut invoice_info: Option<InvoiceInfo> = None;
 
     if let Some(pdf) = doc.as_pdf() {
         let file = pdf.file();
+        if show_invoice {
+            match read_invoice(file) {
+                Ok(inv) => invoice_info = inv,
+                Err(err) if explicit_invoice => return Err(err.into()),
+                Err(_) => {}
+            }
+        }
         let cancel = CancelToken::new();
         for &idx in &selected {
             let page = file.page(idx)?;
@@ -114,6 +138,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             {
                 if show_fonts {
                     for f in &usage.fonts {
+                        let obj_num = f.object.as_reference().map(|r| r.number);
+                        if let Some(n) = obj_num {
+                            seen_font_objs.insert(n);
+                        }
                         let key = format!("{}|{}", f.font.name(), f.is_embedded);
                         if seen_fonts.insert(key) {
                             fonts_list.push(json!({
@@ -121,7 +149,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                 "name": f.font.name(),
                                 "embedded": f.is_embedded,
                                 "glyphs_used": f.codes.len(),
-                                "object": f.object.as_reference().map(|r| r.number),
+                                "object": obj_num,
                             }));
                         }
                     }
@@ -133,6 +161,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             .as_ref()
                             .and_then(Object::as_reference)
                             .map(|r| r.number);
+                        if let Some(n) = obj_num {
+                            seen_image_objs.insert(n);
+                        }
                         let key =
                             format!("{:?}|{}x{}", obj_num, img.image.width(), img.image.height());
                         if seen_images.insert(key) {
@@ -147,21 +178,35 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     }
                 }
             }
-            if show_patterns || show_shadings || show_xobjects {
+            if show_fonts || show_images || show_patterns || show_shadings || show_xobjects {
                 let res = page
                     .attribute("Resources")
                     .map(|o| file.resolve(o))
                     .and_then(|o| o.as_dict().cloned())
                     .unwrap_or_default();
-                if show_patterns {
-                    collect_resource_entries(file, &res, "Pattern", idx + 1, &mut patterns_list);
-                }
-                if show_shadings {
-                    collect_resource_entries(file, &res, "Shading", idx + 1, &mut shadings_list);
-                }
-                if show_xobjects {
-                    collect_resource_entries(file, &res, "XObject", idx + 1, &mut xobjects_list);
-                }
+                let mut visited_containers = BTreeSet::new();
+                let mut collector = RecursiveResourceCollector {
+                    file,
+                    page_num: idx + 1,
+                    show_fonts,
+                    show_images,
+                    show_patterns,
+                    show_shadings,
+                    show_xobjects,
+                    seen_fonts: &mut seen_fonts,
+                    seen_font_objs: &mut seen_font_objs,
+                    seen_images: &mut seen_images,
+                    seen_image_objs: &mut seen_image_objs,
+                    seen_patterns: &mut seen_patterns,
+                    seen_shadings: &mut seen_shadings,
+                    seen_xobjects: &mut seen_xobjects,
+                    fonts_list: &mut fonts_list,
+                    images_list: &mut images_list,
+                    patterns_list: &mut patterns_list,
+                    shadings_list: &mut shadings_list,
+                    xobjects_list: &mut xobjects_list,
+                };
+                collector.walk_resources(&res, &mut visited_containers);
             }
         }
     } else if show_media {
@@ -175,6 +220,23 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         }
     }
 
+    let invoice_json = invoice_info.as_ref().map(|inv| {
+        json!({
+            "standard": format!("{:?}", inv.standard),
+            "profile": inv.profile.conformance_level(),
+            "filename": inv.filename,
+            "xml_bytes": inv.xml.len(),
+            "invoice_number": inv.invoice_number,
+            "issue_date": inv.issue_date,
+            "seller_name": inv.seller_name,
+            "buyer_name": inv.buyer_name,
+            "currency": inv.currency,
+            "grand_total": inv.grand_total,
+            "due_payable": inv.due_payable,
+            "checksum_matches": inv.checksum_matches,
+        })
+    });
+
     if json_mode {
         io.write_json(&json!({
             "command": "info",
@@ -183,6 +245,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "pages": page_count,
             "needs_password": doc.needs_password(),
             "metadata": Value::Object(meta_map),
+            "invoice": invoice_json,
             "media_boxes": media_boxes,
             "fonts": fonts_list,
             "images": images_list,
@@ -264,36 +327,263 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             )?;
         }
     }
+    if show_invoice {
+        if let Some(inv) = &invoice_info {
+            writeln!(io.stdout, "Invoice (ZUGFeRD / Factur-X):")?;
+            writeln!(io.stdout, "  standard: {:?}", inv.standard)?;
+            writeln!(io.stdout, "  profile: {}", inv.profile.conformance_level())?;
+            writeln!(
+                io.stdout,
+                "  filename: {} ({} bytes)",
+                inv.filename,
+                inv.xml.len()
+            )?;
+            if let Some(num) = &inv.invoice_number {
+                writeln!(io.stdout, "  invoice_number: {num}")?;
+            }
+            if let Some(date) = &inv.issue_date {
+                writeln!(io.stdout, "  issue_date: {date}")?;
+            }
+            if let Some(seller) = &inv.seller_name {
+                writeln!(io.stdout, "  seller: {seller}")?;
+            }
+            if let Some(buyer) = &inv.buyer_name {
+                writeln!(io.stdout, "  buyer: {buyer}")?;
+            }
+            if let Some(total) = &inv.grand_total {
+                let ccy = inv.currency.as_deref().unwrap_or("");
+                writeln!(io.stdout, "  grand_total: {} {}", total, ccy)?;
+            }
+            if let Some(due) = &inv.due_payable {
+                let ccy = inv.currency.as_deref().unwrap_or("");
+                writeln!(io.stdout, "  due_payable: {} {}", due, ccy)?;
+            }
+            if let Some(chk) = inv.checksum_matches {
+                writeln!(io.stdout, "  checksum_matches: {chk}")?;
+            }
+        } else if explicit_invoice {
+            writeln!(io.stdout, "Invoice: none")?;
+        }
+    }
 
     Ok(())
 }
 
-fn collect_resource_entries(
-    file: &File,
-    resources: &Dict,
-    category: &str,
+struct RecursiveResourceCollector<'a> {
+    file: &'a File,
     page_num: usize,
-    out: &mut Vec<Value>,
-) {
-    let sub = file.get(resources, category);
-    let Some(dict) = sub.as_dict() else {
-        return;
-    };
-    for (name, val) in dict.iter() {
-        let obj_num = val.as_reference().map(|r| r.number);
-        let resolved = file.resolve(val);
-        let subtype = resolved.as_dict().and_then(|d| {
-            file.get(d, "Subtype")
-                .as_name()
-                .map(|n| n.to_text().into_owned())
-        });
-        out.push(json!({
-            "page": page_num,
-            "name": name.to_text(),
-            "object": obj_num,
-            "subtype": subtype,
-        }));
+    show_fonts: bool,
+    show_images: bool,
+    show_patterns: bool,
+    show_shadings: bool,
+    show_xobjects: bool,
+    seen_fonts: &'a mut BTreeSet<String>,
+    seen_font_objs: &'a mut BTreeSet<u32>,
+    seen_images: &'a mut BTreeSet<String>,
+    seen_image_objs: &'a mut BTreeSet<u32>,
+    seen_patterns: &'a mut BTreeSet<String>,
+    seen_shadings: &'a mut BTreeSet<String>,
+    seen_xobjects: &'a mut BTreeSet<String>,
+    fonts_list: &'a mut Vec<Value>,
+    images_list: &'a mut Vec<Value>,
+    patterns_list: &'a mut Vec<Value>,
+    shadings_list: &'a mut Vec<Value>,
+    xobjects_list: &'a mut Vec<Value>,
+}
+
+impl RecursiveResourceCollector<'_> {
+    fn walk_resources(&mut self, resources: &Dict, visited: &mut BTreeSet<u32>) {
+        if self.show_fonts
+            && let Some(font_dict) = self.file.get(resources, "Font").as_dict()
+        {
+            for (res_name, val) in font_dict.iter() {
+                let obj_num = val.as_reference().map(|r| r.number);
+                if let Some(n) = obj_num
+                    && self.seen_font_objs.contains(&n)
+                {
+                    continue;
+                }
+                let resolved = self.file.resolve(val);
+                let Some(fdict) = resolved.as_dict() else {
+                    continue;
+                };
+                let font_name = self
+                    .file
+                    .get(fdict, "BaseFont")
+                    .as_name()
+                    .or_else(|| self.file.get(fdict, "Name").as_name())
+                    .map_or_else(
+                        || res_name.to_text().into_owned(),
+                        |n| n.to_text().into_owned(),
+                    );
+                let embedded = is_font_dict_embedded(self.file, fdict);
+                if let Some(n) = obj_num {
+                    self.seen_font_objs.insert(n);
+                }
+                let key = format!("{font_name}|{embedded}");
+                if self.seen_fonts.insert(key) {
+                    self.fonts_list.push(json!({
+                        "page": self.page_num,
+                        "name": font_name,
+                        "embedded": embedded,
+                        "glyphs_used": 0,
+                        "object": obj_num,
+                    }));
+                }
+            }
+        }
+
+        if self.show_shadings
+            && let Some(sh_dict) = self.file.get(resources, "Shading").as_dict()
+        {
+            for (name, val) in sh_dict.iter() {
+                let obj_num = val.as_reference().map(|r| r.number);
+                let key = format!("{}|{}|{:?}", self.page_num, name.to_text(), obj_num);
+                if !self.seen_shadings.insert(key) {
+                    continue;
+                }
+                let resolved = self.file.resolve(val);
+                let subtype = resolved.as_dict().and_then(|d| {
+                    self.file
+                        .get(d, "Subtype")
+                        .as_name()
+                        .map(|n| n.to_text().into_owned())
+                });
+                self.shadings_list.push(json!({
+                    "page": self.page_num,
+                    "name": name.to_text(),
+                    "object": obj_num,
+                    "subtype": subtype,
+                }));
+            }
+        }
+
+        if let Some(pat_dict) = self.file.get(resources, "Pattern").as_dict() {
+            for (name, val) in pat_dict.iter() {
+                let obj_num = val.as_reference().map(|r| r.number);
+                let resolved = self.file.resolve(val);
+                if self.show_patterns {
+                    let key = format!("{}|{}|{:?}", self.page_num, name.to_text(), obj_num);
+                    if self.seen_patterns.insert(key) {
+                        let subtype = resolved.as_dict().and_then(|d| {
+                            self.file
+                                .get(d, "Subtype")
+                                .as_name()
+                                .map(|n| n.to_text().into_owned())
+                        });
+                        self.patterns_list.push(json!({
+                            "page": self.page_num,
+                            "name": name.to_text(),
+                            "object": obj_num,
+                            "subtype": subtype,
+                        }));
+                    }
+                }
+                // Tiling patterns (PatternType 1) carry their own /Resources dictionary.
+                if let Some(pdict) = resolved.as_dict()
+                    && let Some(nested_res) = self.file.get(pdict, "Resources").as_dict()
+                {
+                    let can_enter = obj_num.is_none_or(|n| visited.insert(n));
+                    if can_enter {
+                        self.walk_resources(nested_res, visited);
+                    }
+                }
+            }
+        }
+
+        if let Some(xobj_dict) = self.file.get(resources, "XObject").as_dict() {
+            for (name, val) in xobj_dict.iter() {
+                let obj_num = val.as_reference().map(|r| r.number);
+                let resolved = self.file.resolve(val);
+                let subtype = resolved.as_dict().and_then(|d| {
+                    self.file
+                        .get(d, "Subtype")
+                        .as_name()
+                        .map(|n| n.to_text().into_owned())
+                });
+                if self.show_xobjects {
+                    let key = format!("{}|{}|{:?}", self.page_num, name.to_text(), obj_num);
+                    if self.seen_xobjects.insert(key) {
+                        self.xobjects_list.push(json!({
+                            "page": self.page_num,
+                            "name": name.to_text(),
+                            "object": obj_num,
+                            "subtype": subtype,
+                        }));
+                    }
+                }
+                if self.show_images
+                    && subtype.as_deref() == Some("Image")
+                    && let Some(idict) = resolved.as_dict()
+                {
+                    let already = obj_num.is_some_and(|n| self.seen_image_objs.contains(&n));
+                    if !already {
+                        let w = self.file.get(idict, "Width").as_int().unwrap_or(0);
+                        let h = self.file.get(idict, "Height").as_int().unwrap_or(0);
+                        let is_mask = self.file.get(idict, "ImageMask").as_bool() == Some(true);
+                        let bpc = self
+                            .file
+                            .get(idict, "BitsPerComponent")
+                            .as_int()
+                            .unwrap_or(if is_mask { 1 } else { 8 });
+                        if let Some(n) = obj_num {
+                            self.seen_image_objs.insert(n);
+                        }
+                        let key = format!("{obj_num:?}|{w}x{h}");
+                        if self.seen_images.insert(key) {
+                            self.images_list.push(json!({
+                                "page": self.page_num,
+                                "width": w,
+                                "height": h,
+                                "bpc": bpc,
+                                "object": obj_num,
+                            }));
+                        }
+                    }
+                }
+                if subtype.as_deref() == Some("Form")
+                    && let Some(fdict) = resolved.as_dict()
+                    && let Some(nested_res) = self.file.get(fdict, "Resources").as_dict()
+                {
+                    let can_enter = obj_num.is_none_or(|n| visited.insert(n));
+                    if can_enter {
+                        self.walk_resources(nested_res, visited);
+                    }
+                }
+            }
+        }
     }
+}
+
+fn is_font_dict_embedded(file: &File, font_dict: &Dict) -> bool {
+    if file
+        .get(font_dict, "Subtype")
+        .as_name()
+        .is_some_and(|n| n.as_bytes() == b"Type3")
+    {
+        return true;
+    }
+    let check_descriptor = |desc: &Dict| -> bool {
+        !file.get(desc, "FontFile").is_null()
+            || !file.get(desc, "FontFile2").is_null()
+            || !file.get(desc, "FontFile3").is_null()
+    };
+    if let Some(desc) = file.get(font_dict, "FontDescriptor").as_dict()
+        && check_descriptor(desc)
+    {
+        return true;
+    }
+    if let Some(descendants) = file.get(font_dict, "DescendantFonts").as_array() {
+        for item in descendants {
+            if let Some(cid_dict) = file.resolve(item).as_dict()
+                && let Some(desc) = file.get(cid_dict, "FontDescriptor").as_dict()
+                && check_descriptor(desc)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
@@ -301,16 +591,17 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
         io.stdout,
         "Usage: {} info [options] <file> [pages...]\n\
          \n\
-         Display document metadata, page dimensions, and resource summaries.\n\
+         Display document metadata, page dimensions, ZUGFeRD/Factur-X invoices, and resource summaries.\n\
          \n\
          Options:\n\
            -p <password>  Password for encrypted PDFs\n\
-           -F             List fonts\n\
-           -I             List images\n\
+           -F             List fonts (including nested Form XObjects)\n\
+           -I             List images (including nested Form XObjects)\n\
            -M             List page media/crop boxes\n\
            -P             List patterns\n\
            -S             List shadings\n\
            -X             List XObjects\n\
+           -Z             Inspect embedded ZUGFeRD / Factur-X / XRechnung / Order-X invoice\n\
            --json         Emit structured JSON report",
         io.program
     )?;

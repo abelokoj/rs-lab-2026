@@ -70,7 +70,29 @@ pub(crate) struct FontFace {
     pub(crate) sources: Vec<FontSource>,
     /// Lightest and heaviest weight the font covers.
     pub(crate) weight: (f32, f32),
+    /// Narrowest and widest stretch percentage the font covers (`100.0` is `normal`).
+    pub(crate) stretch: (f32, f32),
     pub(crate) is_italic: bool,
+    /// Inclusive Unicode code point ranges covered by this face; empty means all code points.
+    pub(crate) unicode_range: Arc<[(u32, u32)]>,
+}
+
+impl FontFace {
+    /// Whether this `@font-face` covers `c` according to its `unicode-range` descriptor.
+    pub(crate) fn covers_char(&self, c: char) -> bool {
+        unicode_ranges_contain(&self.unicode_range, c)
+    }
+}
+
+/// Whether `c` falls within `ranges` (an empty slice stands for the universal range `U+0-10FFFF`).
+pub(crate) fn unicode_ranges_contain(ranges: &[(u32, u32)], c: char) -> bool {
+    if ranges.is_empty() {
+        return true;
+    }
+    let code = u32::from(c);
+    ranges
+        .iter()
+        .any(|&(start, end)| (start..=end).contains(&code))
 }
 
 /// An `@import` rule.
@@ -373,7 +395,16 @@ fn font_face(block: &[Token], base: &str) -> Option<FontFace> {
         family: String::new(),
         sources: Vec::new(),
         weight: (400.0, 400.0),
+        stretch: (100.0, 100.0),
         is_italic: false,
+        unicode_range: Arc::default(),
+    };
+    let stretch_part = |part: &[Token]| -> Option<f32> {
+        match part {
+            [Token::Ident(word)] => properties::font_stretch_keyword(word),
+            [Token::Percent(pct)] if *pct >= 0.0 => Some(pct.clamp(0.0, 1000.0)),
+            _ => None,
+        }
     };
     for declaration in parse_declarations(block).0 {
         let value = &declaration.value;
@@ -409,9 +440,35 @@ fn font_face(block: &[Token], base: &str) -> Option<FontFace> {
                     face.weight = (first.min(last), first.max(last));
                 }
             }
+            "font-stretch" => {
+                let parts = split_spaces(value);
+                if matches!(parts.as_slice(), [[tok]] if tok.is_ident("auto")) {
+                    face.stretch = (0.0, 1000.0);
+                } else if (1..=2).contains(&parts.len()) {
+                    let parsed: Option<Vec<f32>> = parts.into_iter().map(stretch_part).collect();
+                    if let Some(vals) = parsed
+                        && let (Some(&first), Some(&last)) = (vals.first(), vals.last())
+                    {
+                        face.stretch = (first.min(last), first.max(last));
+                    }
+                }
+            }
             "font-style" => {
                 face.is_italic = matches!(value.first(), Some(Token::Ident(word))
                     if word.eq_ignore_ascii_case("italic") || word.eq_ignore_ascii_case("oblique"));
+            }
+            "unicode-range" => {
+                let parts = split_commas(value);
+                let parsed: Option<Vec<(u32, u32)>> = parts
+                    .into_iter()
+                    .map(|part| match part {
+                        [Token::UnicodeRange(start, end)] => Some((*start, *end)),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(ranges) = parsed.filter(|r| !r.is_empty()) {
+                    face.unicode_range = ranges.into();
+                }
             }
             _ => {}
         }
@@ -490,5 +547,28 @@ mod tests {
         let sheet = Stylesheet::parse("@media print { @media all { p { color: red } } }", "");
         let condition = sheet.rules[0].condition.as_ref().expect("a condition");
         assert!(!condition.holds(&MediaContext::default()));
+    }
+
+    #[test]
+    fn font_face_parses_unicode_range_and_font_stretch() {
+        let sheet = Stylesheet::parse(
+            "@font-face { \
+               font-family: 'Subset'; \
+               src: url(sub.ttf); \
+               font-stretch: condensed 125%; \
+               unicode-range: U+0400-04FF, U+4E00-9FFF, U+00??; \
+             }",
+            "",
+        );
+        let face = &sheet.fonts[0];
+        assert_eq!(face.stretch, (75.0, 125.0));
+        assert_eq!(
+            &*face.unicode_range,
+            &[(0x0400, 0x04FF), (0x4E00, 0x9FFF), (0x0000, 0x00FF)]
+        );
+        assert!(face.covers_char('A'));
+        assert!(face.covers_char('\u{0416}'));
+        assert!(face.covers_char('\u{6C34}'));
+        assert!(!face.covers_char('\u{03B1}'));
     }
 }

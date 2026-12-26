@@ -2,6 +2,7 @@
 //! (ISO 32000-2, clause 12.7).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rupdf_core::Rect;
 use rupdf_core::xml::Document as XmlDocument;
@@ -1036,7 +1037,7 @@ impl Field {
         if let Some(da) = &self.inherited.da {
             return DefaultAppearance::parse(da.as_bytes());
         }
-        Form::new(&self.file).default_appearance()
+        acroform_default_appearance(&self.file)
     }
 
     /// Returns the resolved default rich style (`/DA` + `/DS`) and optional paragraph alignment.
@@ -1070,7 +1071,7 @@ impl Field {
     pub fn align(&self) -> TextAlign {
         self.inherited
             .quadding
-            .unwrap_or_else(|| Form::new(&self.file).default_align())
+            .unwrap_or_else(|| acroform_default_align(&self.file))
     }
 
     /// Returns the widget annotations of this field.
@@ -1105,17 +1106,32 @@ impl Field {
     }
 }
 
+/// Precomputed lookup tables for O(1) field and widget queries on [`Form`].
+#[derive(Debug)]
+struct FormIndex {
+    nodes: Vec<Field>,
+    by_name: HashMap<String, usize>,
+    by_id: HashMap<ObjRef, usize>,
+    by_widget: HashMap<ObjRef, (usize, usize)>,
+    widget_pages: HashMap<ObjRef, usize>,
+}
+
 /// Read-only view of a PDF document's interactive form (`/AcroForm`, ISO 32000-2, 12.7).
 #[derive(Debug, Clone)]
 pub struct Form {
     file: File,
+    index: Arc<FormIndex>,
 }
 
 impl Form {
-    /// Opens a form view over `file`.
+    /// Opens a form view over `file`, precomputing field-name and widget-page indexes.
     #[must_use]
     pub fn new(file: &File) -> Self {
-        Self { file: file.clone() }
+        let index = Arc::new(build_form_index(file));
+        Self {
+            file: file.clone(),
+            index,
+        }
     }
 
     /// Returns the underlying file snapshot.
@@ -1143,7 +1159,7 @@ impl Form {
     /// Returns whether `/NeedAppearances` is set to `true`.
     #[must_use]
     pub fn need_appearances(&self) -> bool {
-        read::bool(&self.file, &self.dict(), "NeedAppearances") == Some(true)
+        form_need_appearances(&self.file)
     }
 
     /// Returns the document-level signature flags (`/SigFlags`).
@@ -1155,15 +1171,13 @@ impl Form {
     /// Returns the form-wide default appearance (`/AcroForm /DA`).
     #[must_use]
     pub fn default_appearance(&self) -> DefaultAppearance {
-        read::text(&self.file, &self.dict(), "DA").map_or_else(DefaultAppearance::default, |da| {
-            DefaultAppearance::parse(da.as_bytes())
-        })
+        acroform_default_appearance(&self.file)
     }
 
     /// Returns the form-wide default text alignment (`/AcroForm /Q`).
     #[must_use]
     pub fn default_align(&self) -> TextAlign {
-        TextAlign::from_quadding(&self.file.get(&self.dict(), "Q"))
+        acroform_default_align(&self.file)
     }
 
     /// Returns the form-wide default resources (`/AcroForm /DR`).
@@ -1252,200 +1266,294 @@ impl Form {
     /// Lists all terminal form fields in document order.
     #[must_use]
     pub fn fields(&self) -> Vec<Field> {
-        let mut nodes = self.nodes();
-        nodes.retain(Field::is_terminal);
-        nodes
+        self.index
+            .nodes
+            .iter()
+            .filter(|field| field.is_terminal)
+            .cloned()
+            .collect()
     }
 
     /// Lists all nodes in the field tree (both non-terminal groups and terminal fields).
     #[must_use]
     pub fn nodes(&self) -> Vec<Field> {
-        let dict = self.dict();
-        let roots = self.file.get(&dict, "Fields");
-        let roots = roots.as_array().unwrap_or_default();
-        let page_map = widget_page_map(&self.file);
-        let mut out = Vec::new();
-        let mut visited = HashSet::new();
-        for root in roots.iter().take(MAX_FIELDS) {
-            self.walk_node(
-                root,
-                None,
-                "",
-                &Inherited::default(),
-                0,
-                &page_map,
-                &mut visited,
-                &mut out,
-            );
-        }
-        out
+        self.index.nodes.clone()
     }
 
-    /// Finds a field or group node by its fully qualified dot-separated name.
+    /// Finds a field or group node by its fully qualified dot-separated name in O(1) time.
     #[must_use]
     pub fn find(&self, full_name: &str) -> Option<Field> {
-        self.nodes()
-            .into_iter()
-            .find(|field| field.full_name == full_name)
+        self.index
+            .by_name
+            .get(full_name)
+            .and_then(|&idx| self.index.nodes.get(idx))
+            .cloned()
     }
 
-    /// Finds a field or group node by its object reference (or any of its widgets' references).
+    /// Finds a field or group node by its object reference (or any of its widgets' references)
+    /// in O(1) time.
     #[must_use]
     pub fn find_by_id(&self, id: ObjRef) -> Option<Field> {
-        self.nodes().into_iter().find(|field| {
-            field.id == Some(id) || field.widgets.iter().any(|widget| widget.id == Some(id))
-        })
+        self.index
+            .by_id
+            .get(&id)
+            .and_then(|&idx| self.index.nodes.get(idx))
+            .cloned()
     }
 
-    /// Finds the terminal field owning `widget_id`, along with the widget's index within that field.
+    /// Finds the terminal field owning `widget_id`, along with the widget's index within that
+    /// field, in O(1) time.
     #[must_use]
     pub fn find_by_widget(&self, widget_id: ObjRef) -> Option<(Field, usize)> {
-        for field in self.fields() {
-            if let Some(index) = field
-                .widgets
-                .iter()
-                .position(|widget| widget.id == Some(widget_id))
-            {
-                return Some((field, index));
-            }
-        }
-        None
+        self.index
+            .by_widget
+            .get(&widget_id)
+            .and_then(|&(node_idx, widget_idx)| {
+                Some((self.index.nodes.get(node_idx)?.clone(), widget_idx))
+            })
+    }
+
+    /// Returns the 0-based page index of `widget_id` in O(1) time, if known.
+    #[must_use]
+    pub fn widget_page(&self, widget_id: ObjRef) -> Option<usize> {
+        self.index.widget_pages.get(&widget_id).copied()
     }
 
     /// Returns all terminal fields whose full name equals `prefix` or starts with `"{prefix}."`.
     #[must_use]
     pub fn fields_with_prefix(&self, prefix: &str) -> Vec<Field> {
         let dotted = format!("{prefix}.");
-        self.fields()
-            .into_iter()
-            .filter(|field| field.full_name == prefix || field.full_name.starts_with(&dotted))
+        self.index
+            .nodes
+            .iter()
+            .filter(|field| {
+                field.is_terminal
+                    && (field.full_name == prefix || field.full_name.starts_with(&dotted))
+            })
+            .cloned()
             .collect()
     }
+}
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "recursive field tree traversal state"
-    )]
-    fn walk_node(
-        &self,
-        object: &Object,
-        parent: Option<ObjRef>,
-        prefix: &str,
-        above: &Inherited,
-        depth: usize,
-        page_map: &HashMap<u32, usize>,
-        visited: &mut HashSet<u32>,
-        out: &mut Vec<Field>,
-    ) {
-        if depth > MAX_TREE_DEPTH || out.len() >= MAX_FIELDS {
-            return;
-        }
-        let id = object.as_reference();
-        if let Some(id) = id
-            && !visited.insert(id.number)
-        {
-            return;
-        }
-        let resolved = self.file.resolve(object);
-        let Some(dict) = resolved.as_dict() else {
-            return;
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive field tree traversal state"
+)]
+fn walk_node(
+    file: &File,
+    object: &Object,
+    parent: Option<ObjRef>,
+    prefix: &str,
+    above: &Inherited,
+    depth: usize,
+    annot_pages: &HashMap<ObjRef, usize>,
+    page_ids: &HashMap<ObjRef, usize>,
+    visited: &mut HashSet<u32>,
+    out: &mut Vec<Field>,
+) {
+    if depth > MAX_TREE_DEPTH || out.len() >= MAX_FIELDS {
+        return;
+    }
+    let id = object.as_reference();
+    if let Some(id) = id
+        && !visited.insert(id.number)
+    {
+        return;
+    }
+    let resolved = file.resolve(object);
+    let Some(dict) = resolved.as_dict() else {
+        return;
+    };
+    let partial_name = read::text(file, dict, "T").unwrap_or_default();
+    let full_name = if prefix.is_empty() {
+        partial_name.clone()
+    } else if partial_name.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}.{partial_name}")
+    };
+    let inherited = above.merge(file, dict);
+    let kids_obj = file.get(dict, "Kids");
+    let kids = kids_obj.as_array().unwrap_or_default();
+    let mut child_fields = Vec::new();
+    let mut widget_objs = Vec::new();
+    for kid in kids.iter().take(MAX_FIELDS) {
+        let kid_resolved = file.resolve(kid);
+        let Some(kid_dict) = kid_resolved.as_dict() else {
+            continue;
         };
-        let partial_name = read::text(&self.file, dict, "T").unwrap_or_default();
-        let full_name = if prefix.is_empty() {
-            partial_name.clone()
-        } else if partial_name.is_empty() {
-            prefix.to_owned()
+        // A kid with its own /T or nested /Kids is a child field rather than a pure widget.
+        if kid_dict.contains_key("T") || kid_dict.contains_key("Kids") {
+            child_fields.push(kid.clone());
         } else {
-            format!("{prefix}.{partial_name}")
-        };
-        let inherited = above.merge(&self.file, dict);
-        let kids_obj = self.file.get(dict, "Kids");
-        let kids = kids_obj.as_array().unwrap_or_default();
-        let mut child_fields = Vec::new();
-        let mut widget_objs = Vec::new();
-        for kid in kids.iter().take(MAX_FIELDS) {
-            let kid_resolved = self.file.resolve(kid);
-            let Some(kid_dict) = kid_resolved.as_dict() else {
-                continue;
-            };
-            // A kid with its own /T or nested /Kids is a child field rather than a pure widget.
-            if kid_dict.contains_key("T") || kid_dict.contains_key("Kids") {
-                child_fields.push(kid.clone());
-            } else {
-                widget_objs.push((kid.as_reference(), kid_dict.clone()));
-            }
-        }
-        let is_terminal = child_fields.is_empty();
-        let opt_hints: Vec<String> = inherited
-            .opt
-            .as_ref()
-            .and_then(|opt| {
-                let resolved = self.file.resolve(opt);
-                Some(
-                    resolved
-                        .as_array()?
-                        .iter()
-                        .take(MAX_OPTIONS)
-                        .filter_map(|item| read::text_of(&self.file, item))
-                        .collect(),
-                )
-            })
-            .unwrap_or_default();
-        let mut widgets = Vec::new();
-        if is_terminal {
-            if !widget_objs.is_empty() {
-                for (index, (wid, wdict)) in widget_objs.into_iter().enumerate() {
-                    let page = widget_page(&self.file, wid, &wdict, page_map);
-                    widgets.push(Widget {
-                        file: self.file.clone(),
-                        id: wid,
-                        page,
-                        dict: wdict,
-                        on_state_hint: opt_hints.get(index).cloned(),
-                    });
-                }
-            } else if dict.contains_key("Rect")
-                || read::name(&self.file, dict, "Subtype").is_some_and(|s| s == "Widget")
-            {
-                let page = widget_page(&self.file, id, dict, page_map);
-                widgets.push(Widget {
-                    file: self.file.clone(),
-                    id,
-                    page,
-                    dict: dict.clone(),
-                    on_state_hint: opt_hints.first().cloned(),
-                });
-            }
-        }
-        let child_ids: Vec<ObjRef> = child_fields
-            .iter()
-            .filter_map(Object::as_reference)
-            .collect();
-        out.push(Field {
-            file: self.file.clone(),
-            id,
-            parent,
-            partial_name,
-            full_name: full_name.clone(),
-            dict: dict.clone(),
-            inherited: inherited.clone(),
-            widgets,
-            is_terminal,
-            child_ids,
-        });
-        for child in &child_fields {
-            self.walk_node(
-                child,
-                id,
-                &full_name,
-                &inherited,
-                depth + 1,
-                page_map,
-                visited,
-                out,
-            );
+            widget_objs.push((kid.as_reference(), kid_dict.clone()));
         }
     }
+    let is_terminal = child_fields.is_empty();
+    let opt_hints: Vec<String> = inherited
+        .opt
+        .as_ref()
+        .and_then(|opt| {
+            let resolved = file.resolve(opt);
+            Some(
+                resolved
+                    .as_array()?
+                    .iter()
+                    .take(MAX_OPTIONS)
+                    .filter_map(|item| read::text_of(file, item))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    let mut widgets = Vec::new();
+    if is_terminal {
+        if !widget_objs.is_empty() {
+            for (index, (wid, wdict)) in widget_objs.into_iter().enumerate() {
+                let page = resolve_widget_page(wid, &wdict, annot_pages, page_ids);
+                widgets.push(Widget {
+                    file: file.clone(),
+                    id: wid,
+                    page,
+                    dict: wdict,
+                    on_state_hint: opt_hints.get(index).cloned(),
+                });
+            }
+        } else if dict.contains_key("Rect")
+            || read::name(file, dict, "Subtype").is_some_and(|s| s == "Widget")
+        {
+            let page = resolve_widget_page(id, dict, annot_pages, page_ids);
+            widgets.push(Widget {
+                file: file.clone(),
+                id,
+                page,
+                dict: dict.clone(),
+                on_state_hint: opt_hints.first().cloned(),
+            });
+        }
+    }
+    let child_ids: Vec<ObjRef> = child_fields
+        .iter()
+        .filter_map(Object::as_reference)
+        .collect();
+    out.push(Field {
+        file: file.clone(),
+        id,
+        parent,
+        partial_name,
+        full_name: full_name.clone(),
+        dict: dict.clone(),
+        inherited: inherited.clone(),
+        widgets,
+        is_terminal,
+        child_ids,
+    });
+    for child in &child_fields {
+        walk_node(
+            file,
+            child,
+            id,
+            &full_name,
+            &inherited,
+            depth + 1,
+            annot_pages,
+            page_ids,
+            visited,
+            out,
+        );
+    }
+}
+
+fn build_form_index(file: &File) -> FormIndex {
+    let acro = file.get(&file.root(), "AcroForm");
+    let Some(acro_dict) = acro.as_dict() else {
+        return FormIndex {
+            nodes: Vec::new(),
+            by_name: HashMap::new(),
+            by_id: HashMap::new(),
+            by_widget: HashMap::new(),
+            widget_pages: HashMap::new(),
+        };
+    };
+    let roots_obj = file.get(acro_dict, "Fields");
+    let roots = roots_obj.as_array().unwrap_or_default();
+    if roots.is_empty() {
+        return FormIndex {
+            nodes: Vec::new(),
+            by_name: HashMap::new(),
+            by_id: HashMap::new(),
+            by_widget: HashMap::new(),
+            widget_pages: HashMap::new(),
+        };
+    }
+
+    let (mut widget_pages, page_ids) = scan_page_annots(file);
+    let mut nodes = Vec::new();
+    let mut visited = HashSet::new();
+    for root in roots.iter().take(MAX_FIELDS) {
+        walk_node(
+            file,
+            root,
+            None,
+            "",
+            &Inherited::default(),
+            0,
+            &widget_pages,
+            &page_ids,
+            &mut visited,
+            &mut nodes,
+        );
+    }
+
+    let mut by_name = HashMap::with_capacity(nodes.len());
+    let mut by_id = HashMap::with_capacity(nodes.len());
+    let mut by_widget = HashMap::with_capacity(nodes.len());
+    for (node_idx, node) in nodes.iter().enumerate() {
+        by_name.entry(node.full_name.clone()).or_insert(node_idx);
+        if let Some(fid) = node.id {
+            by_id.entry(fid).or_insert(node_idx);
+        }
+        for (widget_idx, widget) in node.widgets.iter().enumerate() {
+            if let Some(wid) = widget.id {
+                by_id.entry(wid).or_insert(node_idx);
+                if node.is_terminal {
+                    by_widget.entry(wid).or_insert((node_idx, widget_idx));
+                }
+                if let Some(page) = widget.page {
+                    widget_pages.entry(wid).or_insert(page);
+                }
+            }
+        }
+    }
+
+    FormIndex {
+        nodes,
+        by_name,
+        by_id,
+        by_widget,
+        widget_pages,
+    }
+}
+
+pub(super) fn form_need_appearances(file: &File) -> bool {
+    let form = file.get(&file.root(), "AcroForm");
+    form.as_dict()
+        .is_some_and(|dict| read::bool(file, dict, "NeedAppearances") == Some(true))
+}
+
+fn acroform_default_appearance(file: &File) -> DefaultAppearance {
+    let form = file.get(&file.root(), "AcroForm");
+    form.as_dict()
+        .and_then(|dict| read::text(file, dict, "DA"))
+        .map_or_else(DefaultAppearance::default, |da| {
+            DefaultAppearance::parse(da.as_bytes())
+        })
+}
+
+fn acroform_default_align(file: &File) -> TextAlign {
+    let form = file.get(&file.root(), "AcroForm");
+    form.as_dict().map_or(TextAlign::Left, |dict| {
+        TextAlign::from_quadding(&file.get(dict, "Q"))
+    })
 }
 
 /// Returns the form-wide default resources dictionary (`/AcroForm /DR`), or an empty one.
@@ -1457,13 +1565,17 @@ pub(in crate::interactive) fn form_resources(file: &File) -> Dict {
     read::dict(file, form, "DR")
 }
 
-/// Maps widget object numbers to their page index by scanning page `/Annots` arrays.
-fn widget_page_map(file: &File) -> HashMap<u32, usize> {
-    let mut map = HashMap::new();
+/// Maps annotation `ObjRef`s and page `ObjRef`s to their 0-based page index in a single pass.
+fn scan_page_annots(file: &File) -> (HashMap<ObjRef, usize>, HashMap<ObjRef, usize>) {
+    let mut annot_pages = HashMap::new();
+    let mut page_ids = HashMap::new();
     for page_index in 0..file.page_count() {
         let Ok(page) = file.page(page_index) else {
             continue;
         };
+        if let Some(pid) = page.id() {
+            page_ids.entry(pid).or_insert(page_index);
+        }
         let annots = file.get(page.dict(), "Annots");
         for item in annots
             .as_array()
@@ -1472,27 +1584,26 @@ fn widget_page_map(file: &File) -> HashMap<u32, usize> {
             .take(MAX_FIELDS)
         {
             if let Some(id) = item.as_reference() {
-                map.entry(id.number).or_insert(page_index);
+                annot_pages.entry(id).or_insert(page_index);
             }
         }
     }
-    map
+    (annot_pages, page_ids)
 }
 
-fn widget_page(
-    file: &File,
+fn resolve_widget_page(
     id: Option<ObjRef>,
     dict: &Dict,
-    page_map: &HashMap<u32, usize>,
+    annot_pages: &HashMap<ObjRef, usize>,
+    page_ids: &HashMap<ObjRef, usize>,
 ) -> Option<usize> {
     if let Some(id) = id
-        && let Some(&page) = page_map.get(&id.number)
+        && let Some(&page) = annot_pages.get(&id)
     {
         return Some(page);
     }
     let page_ref = read::reference(dict, "P")?;
-    (0..file.page_count())
-        .find(|&index| file.page(index).ok().and_then(|p| p.id()) == Some(page_ref))
+    page_ids.get(&page_ref).copied()
 }
 
 /// Decodes raw XML stream bytes (UTF-8, UTF-16BE/LE, or `PDFDoc` fallback).

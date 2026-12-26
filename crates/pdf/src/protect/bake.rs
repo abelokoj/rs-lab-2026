@@ -20,6 +20,7 @@ const FLATE_LEVEL: u8 = 6;
 
 const FLAG_HIDDEN: i64 = 1 << 1;
 const FLAG_PRINT: i64 = 1 << 2;
+const FLAG_NO_ZOOM: i64 = 1 << 3;
 const FLAG_NO_ROTATE: i64 = 1 << 4;
 const FLAG_NO_VIEW: i64 = 1 << 5;
 
@@ -111,7 +112,9 @@ pub fn bake(
             continue;
         }
 
-        let rotation = page.geometry(&snapshot).rotation();
+        let geometry = page.geometry(&snapshot);
+        let rotation = geometry.rotation();
+        let user_unit = geometry.user_unit();
         let mut resources = Dict::clone(&read::page_resources(&snapshot, &page));
         let mut xobjects = read::dict(&snapshot, &resources, "XObject");
         let mut ext_gstates = read::dict(&snapshot, &resources, "ExtGState");
@@ -207,7 +210,14 @@ pub fn bake(
                 kept_annots.push(item);
                 continue;
             };
-            let Some(mut placement) = fit_appearance(&snapshot, &appearance, rect) else {
+            let flags = read::int(&snapshot, dict, "F").unwrap_or(0);
+            let Some(mut placement) = fit_appearance(
+                &snapshot,
+                &appearance,
+                rect,
+                flags & FLAG_NO_ZOOM != 0,
+                user_unit,
+            ) else {
                 kept_annots.push(item);
                 continue;
             };
@@ -225,7 +235,6 @@ pub fn bake(
                 }
             }
 
-            let flags = read::int(&snapshot, dict, "F").unwrap_or(0);
             if flags & FLAG_NO_ROTATE != 0 && rotation != 0 {
                 placement = placement
                     .concat(Matrix::translate(-rect.x0, -rect.y1))
@@ -370,18 +379,35 @@ fn normal_appearance(file: &File, annot: &Dict) -> Option<(Object, Arc<Stream>)>
     }
 }
 
-fn fit_appearance(file: &File, appearance: &Stream, rect: Rect) -> Option<Matrix> {
+fn fit_appearance(
+    file: &File,
+    appearance: &Stream,
+    rect: Rect,
+    no_zoom: bool,
+    user_unit: f32,
+) -> Option<Matrix> {
     let bbox = read::rect(file, &appearance.dict, "BBox")?;
     let matrix = read::matrix(file, &appearance.dict, "Matrix");
     let shown = matrix.transform_rect(bbox);
-    let scale = |wanted: f32, own: f32| if own > 0.0 { wanted / own } else { 1.0 };
-    let (sx, sy) = (
-        scale(rect.width(), shown.width()),
-        scale(rect.height(), shown.height()),
-    );
-    let fitted = Matrix::translate(-shown.x0, -shown.y0)
-        .concat(Matrix::scale(sx, sy))
-        .concat(Matrix::translate(rect.x0, rect.y0));
+    let fitted = if no_zoom {
+        let s = if user_unit > 0.0 && (user_unit - 1.0).abs() > 1e-6 {
+            1.0 / user_unit
+        } else {
+            1.0
+        };
+        Matrix::translate(-shown.x0, -shown.y1)
+            .concat(Matrix::scale(s, s))
+            .concat(Matrix::translate(rect.x0, rect.y1))
+    } else {
+        let scale = |wanted: f32, own: f32| if own > 0.0 { wanted / own } else { 1.0 };
+        let (sx, sy) = (
+            scale(rect.width(), shown.width()),
+            scale(rect.height(), shown.height()),
+        );
+        Matrix::translate(-shown.x0, -shown.y0)
+            .concat(Matrix::scale(sx, sy))
+            .concat(Matrix::translate(rect.x0, rect.y0))
+    };
     fitted.is_finite().then_some(fitted)
 }
 

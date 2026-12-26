@@ -176,11 +176,13 @@ impl WriterConformanceState {
                     format!("PDF/A-1b requires PDF version 1.4, found {version}"),
                     None,
                 );
-            } else if pdf_a == PdfALevel::A4 && version != PdfVersion::new(2, 0) {
+            } else if matches!(pdf_a, PdfALevel::A4 | PdfALevel::A4f)
+                && version != PdfVersion::new(2, 0)
+            {
                 report.push(
                     std_name,
                     "ISO 19005-4, 6.1.2",
-                    format!("PDF/A-4 requires PDF version 2.0, found {version}"),
+                    format!("{std_name} requires PDF version 2.0, found {version}"),
                     None,
                 );
             } else if version > required_ver {
@@ -235,7 +237,7 @@ impl WriterConformanceState {
                     std_name,
                     match pdf_a {
                         PdfALevel::A1b => "ISO 19005-1, 6.3.5",
-                        PdfALevel::A4 => "ISO 19005-4, 6.2.10.4",
+                        PdfALevel::A4 | PdfALevel::A4f => "ISO 19005-4, 6.2.10.4",
                         _ => "ISO 19005-2, 6.2.11.4",
                     },
                     format!("font '{font_name}' is not embedded"),
@@ -246,7 +248,7 @@ impl WriterConformanceState {
             if pdf_a.requires_unicode() && self.missing_unicode_glyphs > 0 {
                 report.push(
                     std_name,
-                    if pdf_a == PdfALevel::A4 {
+                    if matches!(pdf_a, PdfALevel::A4 | PdfALevel::A4f) {
                         "ISO 19005-4, 6.2.10.7"
                     } else {
                         "ISO 19005-2, 6.2.11.7.2"
@@ -270,14 +272,25 @@ impl WriterConformanceState {
                     PdfALevel::A2b | PdfALevel::A2u => report.push(
                         std_name,
                         "ISO 19005-2, 6.8",
-                        "non-PDF/A embedded files are forbidden in PDF/A-2; use PDF/A-3b or PDF/A-4 for arbitrary attachments",
+                        "non-PDF/A embedded files are forbidden in PDF/A-2; use PDF/A-3b or PDF/A-4f for arbitrary attachments",
                         None,
                     ),
-                    PdfALevel::A3b | PdfALevel::A4 => {
+                    PdfALevel::A4 => report.push(
+                        std_name,
+                        "ISO 19005-4, 6.8",
+                        "embedded files are forbidden in plain PDF/A-4; use PDF/A-4f or PDF/A-3b",
+                        None,
+                    ),
+                    PdfALevel::A3b | PdfALevel::A4f => {
+                        let clause = if pdf_a == PdfALevel::A4f {
+                            "ISO 19005-4, 6.8"
+                        } else {
+                            "ISO 19005-3, 6.8"
+                        };
                         if self.attachments_missing_af_rel > 0 {
                             report.push(
                                 std_name,
-                                "ISO 19005-3, 6.8",
+                                clause,
                                 "every embedded file must specify /AFRelationship",
                                 None,
                             );
@@ -285,7 +298,7 @@ impl WriterConformanceState {
                         if self.attachments_missing_mime > 0 {
                             report.push(
                                 std_name,
-                                "ISO 19005-3, 6.8",
+                                clause,
                                 "every embedded file stream must specify a MIME /Subtype",
                                 None,
                             );
@@ -299,7 +312,7 @@ impl WriterConformanceState {
                     std_name,
                     match pdf_a {
                         PdfALevel::A1b => "ISO 19005-1, 6.6.1",
-                        PdfALevel::A4 => "ISO 19005-4, 6.6.1",
+                        PdfALevel::A4 | PdfALevel::A4f => "ISO 19005-4, 6.6.1",
                         _ => "ISO 19005-2, 6.6.1",
                     },
                     "Launch, JavaScript, and other non-archival actions are forbidden in PDF/A",
@@ -502,7 +515,7 @@ fn check_pdf_a_file(
             std_name,
             match pdf_a {
                 PdfALevel::A1b => "ISO 19005-1, 6.1.3",
-                PdfALevel::A4 => "ISO 19005-4, 6.1.3",
+                PdfALevel::A4 | PdfALevel::A4f => "ISO 19005-4, 6.1.3",
                 _ => "ISO 19005-2, 6.1.3",
             },
             "encryption is forbidden in PDF/A files",
@@ -518,10 +531,10 @@ fn check_pdf_a_file(
             format!("PDF/A-1b requires PDF version 1.4, found {version}"),
             None,
         ),
-        PdfALevel::A4 if version != PdfVersion::new(2, 0) => report.push(
+        PdfALevel::A4 | PdfALevel::A4f if version != PdfVersion::new(2, 0) => report.push(
             std_name,
             "ISO 19005-4, 6.1.2",
-            format!("PDF/A-4 requires PDF version 2.0, found {version}"),
+            format!("{std_name} requires PDF version 2.0, found {version}"),
             None,
         ),
         PdfALevel::A2b | PdfALevel::A2u | PdfALevel::A3b if version > PdfVersion::new(1, 7) => {
@@ -601,6 +614,23 @@ fn check_pdf_a_file(
     let mut uses_device_rgb = false;
     let mut uses_device_cmyk = false;
     let mut found_transparency = false;
+    let mut visited_substreams: HashSet<ObjRef> = HashSet::new();
+    let mut af_referenced_nums: HashSet<u32> = HashSet::new();
+    let mut has_inline_af = false;
+    let mut collect_af = |dict: &Dict| {
+        if let Some(af_obj) = dict.get("AF")
+            && let Some(arr) = file.resolve(af_obj).as_array()
+        {
+            for entry in arr {
+                if let Some(r) = entry.as_reference() {
+                    af_referenced_nums.insert(r.number);
+                } else if entry.as_dict().is_some() {
+                    has_inline_af = true;
+                }
+            }
+        }
+    };
+    collect_af(root);
 
     for id in file.object_ids().into_iter().take(MAX_WALK) {
         let obj = file.object(id);
@@ -693,6 +723,7 @@ fn check_pdf_a_file(
         let Some(dict) = obj.as_dict() else {
             continue;
         };
+        collect_af(dict);
 
         // Check ExtGState transparency & forbidden keys.
         if dict.is_type("ExtGState")
@@ -735,7 +766,8 @@ fn check_pdf_a_file(
             }
         }
 
-        // Check pages for transparency group and device color spaces in content/resources.
+        // Check pages for transparency group and device color spaces in content/resources,
+        // recursively walking Form XObjects, annotation `/AP` streams, and tiling `/Pattern`s.
         if dict.is_type("Page") {
             if let Some(group) = file.get(dict, "Group").as_dict()
                 && file
@@ -745,26 +777,14 @@ fn check_pdf_a_file(
             {
                 found_transparency = true;
             }
-            if let Some(res) = file.get(dict, "Resources").as_dict()
-                && let Some(cs_dict) = file.get(res, "ColorSpace").as_dict()
-            {
-                for (_, cs) in cs_dict.iter() {
-                    note_color_space(
-                        file,
-                        cs,
-                        &mut uses_device_gray,
-                        &mut uses_device_rgb,
-                        &mut uses_device_cmyk,
-                    );
-                }
-            }
-            // Scan page content for device color operators (`g`/`G`, `rg`/`RG`, `k`/`K`).
-            scan_page_device_colors(
+            walk_page_and_nested_streams(
                 file,
                 dict,
+                &mut visited_substreams,
                 &mut uses_device_gray,
                 &mut uses_device_rgb,
                 &mut uses_device_cmyk,
+                &mut found_transparency,
             );
         }
 
@@ -791,7 +811,7 @@ fn check_pdf_a_file(
                 std_name,
                 match pdf_a {
                     PdfALevel::A1b => "ISO 19005-1, 6.6.1",
-                    PdfALevel::A4 => "ISO 19005-4, 6.6.1",
+                    PdfALevel::A4 | PdfALevel::A4f => "ISO 19005-4, 6.6.1",
                     _ => "ISO 19005-2, 6.6.1",
                 },
                 format!(
@@ -842,14 +862,37 @@ fn check_pdf_a_file(
                 "arbitrary embedded files are forbidden in PDF/A-2 unless each attachment is PDF/A",
                 None,
             ),
-            PdfALevel::A3b | PdfALevel::A4 => {
+            PdfALevel::A4 => report.push(
+                std_name,
+                "ISO 19005-4, 6.8",
+                "embedded files are forbidden in plain PDF/A-4; use PDF/A-4f or PDF/A-3b",
+                None,
+            ),
+            PdfALevel::A3b | PdfALevel::A4f => {
+                let clause = if pdf_a == PdfALevel::A4f {
+                    "ISO 19005-4, 6.8"
+                } else {
+                    "ISO 19005-3, 6.8"
+                };
                 for (_, val) in &attachments {
+                    let is_associated = match val.as_reference() {
+                        Some(r) => af_referenced_nums.contains(&r.number),
+                        None => has_inline_af,
+                    };
+                    if !is_associated {
+                        report.push(
+                            std_name,
+                            clause,
+                            "embedded file specification must be associated via an /AF array",
+                            val.as_reference(),
+                        );
+                    }
                     let resolved = file.resolve(val);
                     if let Some(fs_dict) = resolved.as_dict() {
                         if !fs_dict.contains_key("AFRelationship") {
                             report.push(
                                 std_name,
-                                "ISO 19005-3, 6.8",
+                                clause,
                                 "embedded file specification must include /AFRelationship",
                                 val.as_reference(),
                             );
@@ -860,7 +903,7 @@ fn check_pdf_a_file(
                         {
                             report.push(
                                 std_name,
-                                "ISO 19005-3, 6.8",
+                                clause,
                                 "embedded file stream must specify a MIME /Subtype",
                                 val.as_reference(),
                             );
@@ -971,7 +1014,7 @@ fn check_font_dict(
             std_name,
             match pdf_a {
                 PdfALevel::A1b => "ISO 19005-1, 6.3.5",
-                PdfALevel::A4 => "ISO 19005-4, 6.2.10.4",
+                PdfALevel::A4 | PdfALevel::A4f => "ISO 19005-4, 6.2.10.4",
                 _ => "ISO 19005-2, 6.2.11.4",
             },
             format!("font '{name}' is not embedded"),
@@ -1016,7 +1059,7 @@ fn check_device_colors(
 ) {
     let clause = match pdf_a {
         PdfALevel::A1b => "ISO 19005-1, 6.2.3",
-        PdfALevel::A4 => "ISO 19005-4, 6.2.4",
+        PdfALevel::A4 | PdfALevel::A4f => "ISO 19005-4, 6.2.4",
         _ => "ISO 19005-2, 6.2.4",
     };
     if uses_rgb && oi_space != Some(IccSpace::Rgb) {
@@ -1056,7 +1099,7 @@ fn check_info_xmp_sync(
     let Some(info) = info.as_dict() else {
         return;
     };
-    if pdf_a == PdfALevel::A4 {
+    if matches!(pdf_a, PdfALevel::A4 | PdfALevel::A4f) {
         for (key, _) in info.iter() {
             if *key != "ModDate" && *key != "CreationDate" {
                 report.push(
@@ -1512,21 +1555,16 @@ fn note_color_space(file: &File, obj: &Object, gray: &mut bool, rgb: &mut bool, 
     }
 }
 
-fn scan_page_device_colors(
+fn walk_page_and_nested_streams(
     file: &File,
     page: &Dict,
+    visited: &mut HashSet<ObjRef>,
     gray: &mut bool,
     rgb: &mut bool,
     cmyk: &mut bool,
+    transparency: &mut bool,
 ) {
-    // Check DefaultGray/DefaultRGB/DefaultCMYK overrides in Resources first.
-    let res = file.get(page, "Resources");
-    let cs = res.as_dict().map(|d| file.get(d, "ColorSpace"));
-    let cs_dict = cs.as_ref().and_then(Object::as_dict);
-    let has_def_gray = cs_dict.is_some_and(|d| d.contains_key("DefaultGray"));
-    let has_def_rgb = cs_dict.is_some_and(|d| d.contains_key("DefaultRGB"));
-    let has_def_cmyk = cs_dict.is_some_and(|d| d.contains_key("DefaultCMYK"));
-
+    let page_res = file.get(page, "Resources").as_dict().cloned();
     let contents = file.get(page, "Contents");
     let streams: Vec<_> = match contents {
         Object::Stream(s) => vec![s],
@@ -1539,21 +1577,315 @@ fn scan_page_device_colors(
             .collect(),
         _ => Vec::new(),
     };
-    for stream in streams {
-        let bytes = file.stream_bytes(&stream).data;
-        for op in OperationParser::new(&bytes, 64) {
-            match op {
-                Operation::Gray(_, _) if !has_def_gray => *gray = true,
-                Operation::Rgb(_, _) if !has_def_rgb => *rgb = true,
-                Operation::Cmyk(_, _) if !has_def_cmyk => *cmyk = true,
-                Operation::ColorSpace(_, name) => match name.as_bytes() {
-                    b"DeviceGray" if !has_def_gray => *gray = true,
-                    b"DeviceRGB" if !has_def_rgb => *rgb = true,
-                    b"DeviceCMYK" if !has_def_cmyk => *cmyk = true,
-                    _ => {}
-                },
+    for stream in &streams {
+        let bytes = file.stream_bytes(stream).data;
+        scan_content_bytes(file, &bytes, page_res.as_deref(), gray, rgb, cmyk);
+    }
+    if let Some(res) = page_res.as_deref() {
+        walk_resources_recursively(file, res, visited, gray, rgb, cmyk, transparency, 0);
+    }
+
+    // Walk annotation `/AP` appearance streams (`/N`, `/R`, `/D`).
+    if let Object::Array(annots) = file.get(page, "Annots") {
+        for annot_item in annots.iter() {
+            let resolved = file.resolve(annot_item);
+            let Some(adict) = resolved.as_dict() else {
+                continue;
+            };
+            if let Some(ca) = file.get(adict, "CA").as_f64()
+                && ca < 1.0 - 1e-6
+            {
+                *transparency = true;
+            }
+            if let Some(bm) = file.get(adict, "BM").as_name()
+                && *bm != "Normal"
+                && *bm != "Compatible"
+            {
+                *transparency = true;
+            }
+            let Some(ap) = file.get(adict, "AP").as_dict().cloned() else {
+                continue;
+            };
+            for key in ["N", "R", "D"] {
+                let Some(entry) = ap.get(key) else {
+                    continue;
+                };
+                walk_appearance_entry(
+                    file,
+                    entry,
+                    page_res.as_deref(),
+                    visited,
+                    gray,
+                    rgb,
+                    cmyk,
+                    transparency,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_appearance_entry(
+    file: &File,
+    entry: &Object,
+    fallback_res: Option<&Dict>,
+    visited: &mut HashSet<ObjRef>,
+    gray: &mut bool,
+    rgb: &mut bool,
+    cmyk: &mut bool,
+    transparency: &mut bool,
+) {
+    if let Some(id) = entry.as_reference()
+        && !visited.insert(id)
+    {
+        return;
+    }
+    match file.resolve(entry) {
+        Object::Stream(stream) => {
+            walk_form_or_pattern_stream(
+                file,
+                &stream,
+                fallback_res,
+                visited,
+                gray,
+                rgb,
+                cmyk,
+                transparency,
+                0,
+            );
+        }
+        Object::Dict(states) => {
+            for (_, state_val) in states.iter() {
+                if let Some(sid) = state_val.as_reference()
+                    && !visited.insert(sid)
+                {
+                    continue;
+                }
+                if let Object::Stream(stream) = file.resolve(state_val) {
+                    walk_form_or_pattern_stream(
+                        file,
+                        &stream,
+                        fallback_res,
+                        visited,
+                        gray,
+                        rgb,
+                        cmyk,
+                        transparency,
+                        0,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_form_or_pattern_stream(
+    file: &File,
+    stream: &Stream,
+    fallback_res: Option<&Dict>,
+    visited: &mut HashSet<ObjRef>,
+    gray: &mut bool,
+    rgb: &mut bool,
+    cmyk: &mut bool,
+    transparency: &mut bool,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    if let Some(group) = file.get(&stream.dict, "Group").as_dict() {
+        if file
+            .get(group, "S")
+            .as_name()
+            .is_some_and(|n| *n == "Transparency")
+        {
+            *transparency = true;
+        }
+        if let Some(cs) = group.get("CS") {
+            note_color_space(file, cs, gray, rgb, cmyk);
+        }
+    }
+    let own_res = file.get(&stream.dict, "Resources").as_dict().cloned();
+    let active_res = own_res.as_deref().or(fallback_res);
+    let bytes = file.stream_bytes(stream).data;
+    scan_content_bytes(file, &bytes, active_res, gray, rgb, cmyk);
+    if let Some(res) = own_res.as_deref() {
+        walk_resources_recursively(file, res, visited, gray, rgb, cmyk, transparency, depth + 1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_resources_recursively(
+    file: &File,
+    res: &Dict,
+    visited: &mut HashSet<ObjRef>,
+    gray: &mut bool,
+    rgb: &mut bool,
+    cmyk: &mut bool,
+    transparency: &mut bool,
+    depth: usize,
+) {
+    if depth > 64 || visited.len() > MAX_WALK {
+        return;
+    }
+    if let Some(cs_dict) = file.get(res, "ColorSpace").as_dict() {
+        for (_, cs) in cs_dict.iter() {
+            note_color_space(file, cs, gray, rgb, cmyk);
+        }
+    }
+    if let Some(gs_dict) = file.get(res, "ExtGState").as_dict() {
+        for (_, gs_val) in gs_dict.iter() {
+            if let Some(gs) = file.resolve(gs_val).as_dict() {
+                if file.get(gs, "ca").as_f64().is_some_and(|v| v < 1.0 - 1e-6)
+                    || file.get(gs, "CA").as_f64().is_some_and(|v| v < 1.0 - 1e-6)
+                {
+                    *transparency = true;
+                }
+                if let Some(bm) = file.get(gs, "BM").as_name()
+                    && *bm != "Normal"
+                    && *bm != "Compatible"
+                {
+                    *transparency = true;
+                }
+                if let Some(sm) = gs.get("SMask") {
+                    let sm_res = file.resolve(sm);
+                    if !sm_res.is_null() && sm_res.as_name().is_none_or(|n| *n != "None") {
+                        *transparency = true;
+                        if let Some(sm_dict) = sm_res.as_dict()
+                            && let Some(g) = sm_dict.get("G")
+                        {
+                            if let Some(gid) = g.as_reference()
+                                && !visited.insert(gid)
+                            {
+                                continue;
+                            }
+                            if let Object::Stream(g_stream) = file.resolve(g) {
+                                walk_form_or_pattern_stream(
+                                    file,
+                                    &g_stream,
+                                    Some(res),
+                                    visited,
+                                    gray,
+                                    rgb,
+                                    cmyk,
+                                    transparency,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(sh_dict) = file.get(res, "Shading").as_dict() {
+        for (_, sh_val) in sh_dict.iter() {
+            if let Some(sd) = file.resolve(sh_val).as_dict()
+                && let Some(cs) = sd.get("ColorSpace")
+            {
+                note_color_space(file, cs, gray, rgb, cmyk);
+            }
+        }
+    }
+    if let Some(pat_dict) = file.get(res, "Pattern").as_dict() {
+        for (_, pat_val) in pat_dict.iter() {
+            if let Some(pid) = pat_val.as_reference()
+                && !visited.insert(pid)
+            {
+                continue;
+            }
+            match file.resolve(pat_val) {
+                Object::Stream(pat_stream) => {
+                    walk_form_or_pattern_stream(
+                        file,
+                        &pat_stream,
+                        Some(res),
+                        visited,
+                        gray,
+                        rgb,
+                        cmyk,
+                        transparency,
+                        depth + 1,
+                    );
+                }
+                Object::Dict(pat_d) => {
+                    if let Some(sh) = pat_d.get("Shading")
+                        && let Some(sd) = file.resolve(sh).as_dict()
+                        && let Some(cs) = sd.get("ColorSpace")
+                    {
+                        note_color_space(file, cs, gray, rgb, cmyk);
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+    if let Some(xobj_dict) = file.get(res, "XObject").as_dict() {
+        for (_, xval) in xobj_dict.iter() {
+            if let Some(xid) = xval.as_reference()
+                && !visited.insert(xid)
+            {
+                continue;
+            }
+            if let Object::Stream(xstream) = file.resolve(xval) {
+                match file.get(&xstream.dict, "Subtype").as_name() {
+                    Some(n) if *n == "Form" => {
+                        walk_form_or_pattern_stream(
+                            file,
+                            &xstream,
+                            Some(res),
+                            visited,
+                            gray,
+                            rgb,
+                            cmyk,
+                            transparency,
+                            depth + 1,
+                        );
+                    }
+                    Some(n) if *n == "Image" => {
+                        if xstream.dict.contains_key("SMask") {
+                            *transparency = true;
+                        }
+                        if let Some(cs) = xstream.dict.get("ColorSpace") {
+                            note_color_space(file, cs, gray, rgb, cmyk);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn scan_content_bytes(
+    file: &File,
+    bytes: &[u8],
+    res: Option<&Dict>,
+    gray: &mut bool,
+    rgb: &mut bool,
+    cmyk: &mut bool,
+) {
+    let cs = res.map(|d| file.get(d, "ColorSpace"));
+    let cs_dict = cs.as_ref().and_then(Object::as_dict);
+    let has_def_gray = cs_dict.is_some_and(|d| d.contains_key("DefaultGray"));
+    let has_def_rgb = cs_dict.is_some_and(|d| d.contains_key("DefaultRGB"));
+    let has_def_cmyk = cs_dict.is_some_and(|d| d.contains_key("DefaultCMYK"));
+
+    for op in OperationParser::new(bytes, 64) {
+        match op {
+            Operation::Gray(_, _) if !has_def_gray => *gray = true,
+            Operation::Rgb(_, _) if !has_def_rgb => *rgb = true,
+            Operation::Cmyk(_, _) if !has_def_cmyk => *cmyk = true,
+            Operation::ColorSpace(_, name) => match name.as_bytes() {
+                b"DeviceGray" if !has_def_gray => *gray = true,
+                b"DeviceRGB" if !has_def_rgb => *rgb = true,
+                b"DeviceCMYK" if !has_def_cmyk => *cmyk = true,
+                _ => {}
+            },
+            _ => {}
         }
     }
 }

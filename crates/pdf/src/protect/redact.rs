@@ -97,7 +97,7 @@ pub enum AttachmentCheck {
 pub struct RedactOverlay {
     /// RGB fill color of the box (each channel in `0.0..=1.0`).
     pub fill_color: [f32; 3],
-    /// Optional overlay text centered inside the box.
+    /// Optional overlay text drawn inside the box.
     pub text: Option<String>,
     /// RGB color of the overlay text (each channel in `0.0..=1.0`).
     pub text_color: [f32; 3],
@@ -105,6 +105,10 @@ pub struct RedactOverlay {
     pub font_size: Option<f32>,
     /// Optional RGB border color.
     pub border_color: Option<[f32; 3]>,
+    /// Horizontal alignment of [`Self::text`] (`/Q`).
+    pub align: crate::interactive::TextAlign,
+    /// Repeat [`Self::text`] to fill the redaction box (`/Repeat`).
+    pub repeat: bool,
 }
 
 impl RedactOverlay {
@@ -117,6 +121,8 @@ impl RedactOverlay {
             text_color: [1.0, 1.0, 1.0],
             font_size: None,
             border_color: None,
+            align: crate::interactive::TextAlign::Center,
+            repeat: false,
         }
     }
 
@@ -129,6 +135,8 @@ impl RedactOverlay {
             text_color,
             font_size: None,
             border_color: None,
+            align: crate::interactive::TextAlign::Center,
+            repeat: false,
         }
     }
 }
@@ -256,6 +264,10 @@ pub struct RedactionReport {
     pub scrubbed_metadata_entries: usize,
     /// Attachments removed because they contained redacted terms.
     pub removed_attachments: usize,
+    /// Embedded files (`/Names /EmbeddedFiles` and `/FileAttachment` annotations) that were not
+    /// text-redacted (for example when `scrub_attachments` is disabled, or binary/embedded PDF
+    /// payloads that require separate inspection).
+    pub uninspected_attachments: Vec<String>,
 }
 
 /// Redacts all `areas` from `file`, performs a full rewrite without earlier revisions, and
@@ -311,7 +323,12 @@ pub fn redact(
         if quads.is_empty() {
             continue;
         }
-        let mut filter = PageRedactor::new(quads, options);
+        let page_bounds = edit
+            .file()
+            .page(page_index)
+            .map(|p| p.geometry(edit.file()).bounds())
+            .unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
+        let mut filter = PageRedactor::new(quads, page_bounds, options);
         rewrite_pages(&mut edit, loader, &[page_index], &mut filter, cancel)?;
         filter.merge_into(&mut report, &mut unredacted_page_text);
     }
@@ -379,7 +396,8 @@ pub fn redact(
     }
 
     // 5. Scrub attachments on request.
-    if options.scrub_attachments && !scrub_terms.is_empty() {
+    let scrubbed_text_attachments = options.scrub_attachments && !scrub_terms.is_empty();
+    if scrubbed_text_attachments {
         report.removed_attachments += scrub_attachments(&mut edit, &scrub_terms);
     }
 
@@ -397,7 +415,11 @@ pub fn redact(
         password: options.password.clone(),
         ..OpenOptions::default()
     };
-    let clean = File::open(Arc::from(rewritten_bytes), &open_opts)?;
+    let clean =
+        File::open_with_security(Arc::from(rewritten_bytes), &open_opts, committed.security())?;
+
+    report.uninspected_attachments =
+        collect_uninspected_attachments(&clean, scrubbed_text_attachments);
 
     // 7. Post-redaction verification check.
     if options.verify_removed {
@@ -511,8 +533,9 @@ pub fn apply_redact_annotations(
             }
         }
         if removed > 0 {
+            let committed_annots = edit.commit();
             let bytes = write(
-                &edit.commit(),
+                &committed_annots,
                 &WriteOptions {
                     mode: WriteMode::Rewrite,
                     garbage: Garbage::Compact,
@@ -523,7 +546,11 @@ pub fn apply_redact_annotations(
                 password: options.password.clone(),
                 ..OpenOptions::default()
             };
-            result = File::open(Arc::from(bytes), &open_opts)?;
+            result = File::open_with_security(
+                Arc::from(bytes),
+                &open_opts,
+                committed_annots.security(),
+            )?;
             report.removed_annotations += removed;
         }
     }
@@ -1211,9 +1238,13 @@ impl BufferedPath {
 
 struct PageRedactor<'a> {
     quads: Vec<Quad>,
+    page_bounds: Rect,
     options: &'a RedactOptions,
     /// Per-stream-depth buffered paths (since Form `XObject`s nest).
     paths: BTreeMap<usize, BufferedPath>,
+    /// Per-stream-depth active clip rectangle and `q`/`Q` clip stack in page space.
+    active_clips: BTreeMap<usize, Option<Rect>>,
+    clip_stacks: BTreeMap<usize, Vec<Option<Rect>>>,
     removed_glyphs: usize,
     removed_runs: Vec<String>,
     pending_removed_run: String,
@@ -1226,11 +1257,14 @@ struct PageRedactor<'a> {
 }
 
 impl<'a> PageRedactor<'a> {
-    fn new(quads: Vec<Quad>, options: &'a RedactOptions) -> Self {
+    fn new(quads: Vec<Quad>, page_bounds: Rect, options: &'a RedactOptions) -> Self {
         Self {
             quads,
+            page_bounds,
             options,
             paths: BTreeMap::new(),
+            active_clips: BTreeMap::new(),
+            clip_stacks: BTreeMap::new(),
             removed_glyphs: 0,
             removed_runs: Vec::new(),
             pending_removed_run: String::new(),
@@ -1576,6 +1610,19 @@ impl ContentFilter for PageRedactor<'_> {
     ) -> Result<Step, ContentError> {
         let depth = context.depth();
 
+        // Track q / Q graphics state stack for active clip bounds used by `sh` shading redaction.
+        if matches!(operation, Operation::Save) {
+            let cur = self.active_clips.get(&depth).copied().flatten();
+            self.clip_stacks.entry(depth).or_default().push(cur);
+        } else if matches!(operation, Operation::Restore) {
+            let prev = self
+                .clip_stacks
+                .get_mut(&depth)
+                .and_then(Vec::pop)
+                .flatten();
+            self.active_clips.insert(depth, prev);
+        }
+
         // 1. Path construction & painting.
         if operation.builds_path() {
             if self.options.graphics == RedactGraphicsMode::Keep {
@@ -1607,7 +1654,15 @@ impl ContentFilter for PageRedactor<'_> {
             if buf.is_empty() {
                 return Ok(Step::Keep);
             }
-            let mut page_bounds = buf.path.transformed(context.state().ctm).bounds();
+            let raw_clip_bounds = buf.path.transformed(context.state().ctm).bounds();
+            let mut page_bounds = raw_clip_bounds;
+            if buf.clip.is_some() && raw_clip_bounds.is_valid() {
+                let next_clip = match self.active_clips.get(&depth).copied().flatten() {
+                    Some(prev) => prev.intersect(raw_clip_bounds),
+                    None => raw_clip_bounds,
+                };
+                self.active_clips.insert(depth, Some(next_clip));
+            }
             if painting.strokes() && page_bounds.is_valid() {
                 let half = (context.state().line.width * context.state().ctm.max_expansion()) * 0.5;
                 page_bounds = page_bounds.inset(-half, -half);
@@ -1656,6 +1711,32 @@ impl ContentFilter for PageRedactor<'_> {
             }
             Operation::InlineImage(stream) => {
                 return self.redact_image(stream, true, context);
+            }
+            Operation::Shading(name) if self.options.graphics != RedactGraphicsMode::Keep => {
+                let ctm = context.state().ctm;
+                let active_clip = self.active_clips.get(&depth).copied().flatten();
+                let mut bounds = context
+                    .resource(ResourceKind::Shading, name)
+                    .and_then(|listed| {
+                        let file = context.loader().file();
+                        let resolved = file.resolve(&listed);
+                        let dict = resolved.as_dict()?;
+                        let bbox = read::rect(file, dict, "BBox")?;
+                        Some(ctm.transform_rect(bbox))
+                    })
+                    .unwrap_or_else(|| active_clip.unwrap_or(self.page_bounds));
+                if let Some(clip) = active_clip {
+                    bounds = bounds.intersect(clip);
+                }
+                let remove_shading = match self.options.graphics {
+                    RedactGraphicsMode::Keep => false,
+                    RedactGraphicsMode::RemoveIfTouched => self.touches_area(bounds),
+                    RedactGraphicsMode::RemoveIfCovered => self.covered_by_area(bounds),
+                };
+                if remove_shading {
+                    self.removed_paths += 1;
+                    return Ok(Step::Drop);
+                }
             }
             // Strip ActualText / Alt / E from inline or named BDC property dictionaries when
             // scrubbing structure.
@@ -2511,30 +2592,66 @@ fn draw_overlays(
             if let Some(text) = overlay.text.as_deref().filter(|t| !t.is_empty()) {
                 needs_font = true;
                 let bounds = pdf_quad.bounds();
-                let chars = text.chars().count().max(1) as f32;
-                let size = overlay.font_size.unwrap_or_else(|| {
-                    (bounds.height() * 0.7)
-                        .min(bounds.width() / (chars * 0.58))
-                        .clamp(4.0, 24.0)
-                });
-                let est_w = chars * size * 0.52;
-                let tx = bounds.x0 + ((bounds.width() - est_w) * 0.5).max(1.0);
-                let ty = bounds.y0 + (bounds.height() - size * 0.72) * 0.5;
-                let [tr, tg, tb] = overlay.text_color;
-                overlay_stream.push_str(&format!(
-                    "{} {} {} {} re W n\n{} {} {} rg\nBT /RuRedactF {} Tf 1 0 0 1 {} {} Tm ({}) Tj ET\n",
-                    num(bounds.x0),
-                    num(bounds.y0),
-                    num(bounds.width()),
-                    num(bounds.height()),
-                    num(tr.clamp(0.0, 1.0)),
-                    num(tg.clamp(0.0, 1.0)),
-                    num(tb.clamp(0.0, 1.0)),
-                    num(size),
-                    num(tx),
-                    num(ty),
-                    escape_pdf_literal(text)
-                ));
+                if !bounds.is_empty() {
+                    let unit_em_w = estimate_winansi_em_width(text).max(0.3);
+                    let size = overlay.font_size.unwrap_or_else(|| {
+                        if overlay.repeat {
+                            (bounds.height() * 0.7).clamp(4.0, 12.0)
+                        } else {
+                            (bounds.height() * 0.7)
+                                .min(bounds.width() / (unit_em_w * 1.08))
+                                .clamp(4.0, 24.0)
+                        }
+                    });
+                    let [tr, tg, tb] = overlay.text_color;
+                    overlay_stream.push_str(&format!(
+                        "{} {} {} {} re W n\n{} {} {} rg\nBT /RuRedactF {} Tf\n",
+                        num(bounds.x0),
+                        num(bounds.y0),
+                        num(bounds.width()),
+                        num(bounds.height()),
+                        num(tr.clamp(0.0, 1.0)),
+                        num(tg.clamp(0.0, 1.0)),
+                        num(tb.clamp(0.0, 1.0)),
+                        num(size),
+                    ));
+                    if overlay.repeat {
+                        let unit_with_space = format!("{text} ");
+                        let unit_pts =
+                            (estimate_winansi_em_width(&unit_with_space) * size).max(1.0);
+                        let cols = ((bounds.width() / unit_pts).ceil() as usize + 1).clamp(1, 512);
+                        let line_text = unit_with_space.repeat(cols);
+                        let line_text = line_text.trim_end();
+                        let line_w = estimate_winansi_em_width(line_text) * size;
+                        let line_h = (size * 1.15).max(1.0);
+                        let rows = ((bounds.height() / line_h).ceil() as usize).clamp(1, 512);
+                        let encoded = encode_winansi_pdf_literal(line_text);
+                        for row in 0..rows {
+                            let ty = bounds.y1 - size * 0.85 - (row as f32) * line_h;
+                            if row > 0 && ty + size < bounds.y0 {
+                                break;
+                            }
+                            let tx = aligned_overlay_x(bounds, line_w, overlay.align);
+                            overlay_stream.push_str(&format!(
+                                "1 0 0 1 {} {} Tm ({}) Tj\n",
+                                num(tx),
+                                num(ty),
+                                encoded,
+                            ));
+                        }
+                    } else {
+                        let est_w = unit_em_w * size;
+                        let tx = aligned_overlay_x(bounds, est_w, overlay.align);
+                        let ty = bounds.y0 + (bounds.height() - size * 0.72) * 0.5;
+                        overlay_stream.push_str(&format!(
+                            "1 0 0 1 {} {} Tm ({}) Tj\n",
+                            num(tx),
+                            num(ty),
+                            encode_winansi_pdf_literal(text),
+                        ));
+                    }
+                    overlay_stream.push_str("ET\n");
+                }
             }
             overlay_stream.push_str("Q\n");
         }
@@ -2810,6 +2927,7 @@ fn scrub_attachments(edit: &mut Edit, terms: &[String]) -> usize {
             .is_some_and(|d| contains_any_term(d, terms));
         let data_hit = spec
             .data(&file)
+            .filter(|d| !is_binary_or_pdf_payload(&name, &spec, &d.data, d.error.is_some()))
             .and_then(|d| String::from_utf8(d.data).ok())
             .is_some_and(|text| contains_any_term(&text, terms));
         if name_hit || desc_hit || data_hit {
@@ -2822,7 +2940,175 @@ fn scrub_attachments(edit: &mut Edit, terms: &[String]) -> usize {
             removed += 1;
         }
     }
+
+    // Also scrub matching `/FileAttachment` annotations on pages.
+    let snap = edit.file().clone();
+    for page_index in 0..snap.page_count() {
+        let Ok(page) = snap.page(page_index) else {
+            continue;
+        };
+        let Some(page_id) = page.id() else {
+            continue;
+        };
+        let annots = read::array(&snap, page.dict(), "Annots");
+        if annots.is_empty() {
+            continue;
+        }
+        let mut page_removed = 0_usize;
+        let kept: Vec<Object> = annots
+            .into_iter()
+            .filter(|item| {
+                let resolved = snap.resolve(item);
+                let Some(adict) = resolved.as_dict() else {
+                    return true;
+                };
+                if read::name(&snap, adict, "Subtype").as_deref() != Some("FileAttachment") {
+                    return true;
+                }
+                let Some(fs_obj) = adict.get("FS") else {
+                    return true;
+                };
+                let Some(spec) = crate::syntax::FileSpec::read(&snap, fs_obj) else {
+                    return true;
+                };
+                let name_hit = contains_any_term(&spec.name, terms);
+                let desc_hit = spec
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| contains_any_term(d, terms));
+                let data_hit = spec
+                    .data(&snap)
+                    .filter(|d| {
+                        !is_binary_or_pdf_payload(&spec.name, &spec, &d.data, d.error.is_some())
+                    })
+                    .and_then(|d| String::from_utf8(d.data).ok())
+                    .is_some_and(|text| contains_any_term(&text, terms));
+                if name_hit || desc_hit || data_hit {
+                    page_removed += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if page_removed > 0 {
+            removed += page_removed;
+            let _ = edit.update_dict(page_id, |d| {
+                if kept.is_empty() {
+                    d.remove("Annots");
+                } else {
+                    d.set("Annots", kept);
+                }
+            });
+        }
+    }
     removed
+}
+
+fn is_binary_or_pdf_payload(
+    label: &str,
+    spec: &crate::syntax::FileSpec,
+    bytes: &[u8],
+    has_decode_error: bool,
+) -> bool {
+    if has_decode_error {
+        return true;
+    }
+    let lower_label = label.to_ascii_lowercase();
+    let lower_spec = spec.name.to_ascii_lowercase();
+    if lower_label.ends_with(".pdf")
+        || lower_spec.ends_with(".pdf")
+        || spec
+            .mime_type
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"))
+    {
+        return true;
+    }
+    let trimmed = trim_ascii_ws(bytes);
+    if trimmed.starts_with(b"%PDF-") {
+        return true;
+    }
+    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
+}
+
+fn collect_uninspected_attachments(file: &File, scrubbed_text_attachments: bool) -> Vec<String> {
+    let mut uninspected: Vec<String> = Vec::new();
+    let mut record = |label: String| {
+        let display = if label.trim().is_empty() {
+            "<unnamed attachment>".to_owned()
+        } else {
+            label
+        };
+        if !uninspected.contains(&display) {
+            uninspected.push(display);
+        }
+    };
+
+    for (tree_name, spec) in file.attachments() {
+        let label = if !spec.name.is_empty() {
+            spec.name.clone()
+        } else {
+            tree_name.clone()
+        };
+        let needs_report = if !scrubbed_text_attachments {
+            true
+        } else {
+            match spec.data(file) {
+                None => true,
+                Some(d) => is_binary_or_pdf_payload(&tree_name, &spec, &d.data, d.error.is_some()),
+            }
+        };
+        if needs_report {
+            record(label);
+        }
+    }
+
+    for page_index in 0..file.page_count() {
+        let Ok(page) = file.page(page_index) else {
+            continue;
+        };
+        for item in read::array(file, page.dict(), "Annots") {
+            let resolved = file.resolve(&item);
+            let Some(adict) = resolved.as_dict() else {
+                continue;
+            };
+            if read::name(file, adict, "Subtype").as_deref() != Some("FileAttachment") {
+                continue;
+            }
+            let spec_opt = adict
+                .get("FS")
+                .and_then(|fs| crate::syntax::FileSpec::read(file, fs));
+            let fallback_name = read::text(file, adict, "Contents")
+                .or_else(|| read::text(file, adict, "NM"))
+                .unwrap_or_else(|| format!("page_{}_file_attachment", page_index + 1));
+            match spec_opt {
+                None => record(fallback_name),
+                Some(spec) => {
+                    let label = if !spec.name.is_empty() {
+                        spec.name.clone()
+                    } else {
+                        fallback_name
+                    };
+                    let needs_report = if !scrubbed_text_attachments {
+                        true
+                    } else {
+                        match spec.data(file) {
+                            None => true,
+                            Some(d) => {
+                                is_binary_or_pdf_payload(&label, &spec, &d.data, d.error.is_some())
+                            }
+                        }
+                    };
+                    if needs_report {
+                        record(label);
+                    }
+                }
+            }
+        }
+    }
+
+    uninspected
 }
 
 // =========================================================================
@@ -3040,7 +3326,10 @@ fn redact_annot_quads(file: &File, dict: &Dict, to_page: Matrix) -> Vec<Quad> {
 fn redact_annot_overlay(file: &File, dict: &Dict) -> Option<RedactOverlay> {
     let ic = read::numbers(file, dict, "IC");
     let text = read::text(file, dict, "OverlayText").filter(|s| !s.is_empty());
-    if ic.is_empty() && text.is_none() {
+    let repeat = file.get(dict, "Repeat").as_bool() == Some(true);
+    let has_da = dict.contains_key("DA");
+    let has_q = dict.contains_key("Q");
+    if ic.is_empty() && text.is_none() && !repeat && !has_da && !has_q {
         return None;
     }
     let fill_color = match ic.as_slice() {
@@ -3048,13 +3337,97 @@ fn redact_annot_overlay(file: &File, dict: &Dict) -> Option<RedactOverlay> {
         [r, g, b, ..] => [*r, *g, *b],
         _ => [0.0, 0.0, 0.0],
     };
+    let (da_size, da_color) = read::text(file, dict, "DA")
+        .map(|da| parse_redact_da(&da))
+        .unwrap_or((None, None));
+    let luminance = 0.299 * fill_color[0] + 0.587 * fill_color[1] + 0.114 * fill_color[2];
+    let default_text_color = if luminance > 0.5 {
+        [0.0, 0.0, 0.0]
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let align = crate::interactive::TextAlign::from_quadding(&file.get(dict, "Q"));
     Some(RedactOverlay {
         fill_color,
         text,
-        text_color: [1.0, 1.0, 1.0],
-        font_size: None,
+        text_color: da_color.unwrap_or(default_text_color),
+        font_size: da_size,
         border_color: None,
+        align,
+        repeat,
     })
+}
+
+fn parse_redact_da(da: &str) -> (Option<f32>, Option<[f32; 3]>) {
+    let mut font_size = None;
+    let mut color = None;
+    let mut nums: Vec<f32> = Vec::new();
+    for token in da.split_whitespace() {
+        if let Ok(v) = token.parse::<f32>() {
+            if v.is_finite() {
+                nums.push(v);
+            }
+            continue;
+        }
+        match token {
+            "Tf" => {
+                if let Some(&sz) = nums.last()
+                    && sz > 0.0
+                {
+                    font_size = Some(sz);
+                }
+                nums.clear();
+            }
+            "g" | "G" => {
+                if let Some(&g) = nums.last() {
+                    let v = g.clamp(0.0, 1.0);
+                    color = Some([v, v, v]);
+                }
+                nums.clear();
+            }
+            "rg" | "RG" => {
+                if nums.len() >= 3 {
+                    let n = nums.len();
+                    color = Some([
+                        nums[n - 3].clamp(0.0, 1.0),
+                        nums[n - 2].clamp(0.0, 1.0),
+                        nums[n - 1].clamp(0.0, 1.0),
+                    ]);
+                }
+                nums.clear();
+            }
+            "k" | "K" => {
+                if nums.len() >= 4 {
+                    let n = nums.len();
+                    let c = nums[n - 4].clamp(0.0, 1.0);
+                    let m = nums[n - 3].clamp(0.0, 1.0);
+                    let y = nums[n - 2].clamp(0.0, 1.0);
+                    let k = nums[n - 1].clamp(0.0, 1.0);
+                    color = Some([
+                        (1.0 - c) * (1.0 - k),
+                        (1.0 - m) * (1.0 - k),
+                        (1.0 - y) * (1.0 - k),
+                    ]);
+                }
+                nums.clear();
+            }
+            _ => nums.clear(),
+        }
+    }
+    (font_size, color)
+}
+
+fn aligned_overlay_x(bounds: Rect, text_w: f32, align: crate::interactive::TextAlign) -> f32 {
+    let pad = 2.0_f32.min(bounds.width() * 0.1);
+    match align {
+        crate::interactive::TextAlign::Left | crate::interactive::TextAlign::Justify => {
+            bounds.x0 + pad
+        }
+        crate::interactive::TextAlign::Center => {
+            bounds.x0 + ((bounds.width() - text_w) * 0.5).max(0.0)
+        }
+        crate::interactive::TextAlign::Right => (bounds.x1 - text_w - pad).max(bounds.x0),
+    }
 }
 
 /// Tests whether an axis-aligned rectangle overlaps a convex quadrilateral.
@@ -3113,20 +3486,68 @@ fn segments_intersect(a0: Point, a1: Point, b0: Point, b1: Point) -> bool {
     (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
 }
 
-fn escape_pdf_literal(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn unicode_to_winansi(ch: char) -> Option<u8> {
+    let code = u32::from(ch);
+    match code {
+        0x20..=0x7E | 0xA0..=0xFF => Some(code as u8),
+        0x20AC => Some(0x80),
+        0x201A => Some(0x82),
+        0x0192 => Some(0x83),
+        0x201E => Some(0x84),
+        0x2026 => Some(0x85),
+        0x2020 => Some(0x86),
+        0x2021 => Some(0x87),
+        0x02C6 => Some(0x88),
+        0x2030 => Some(0x89),
+        0x0160 => Some(0x8A),
+        0x2039 => Some(0x8B),
+        0x0152 => Some(0x8C),
+        0x017D => Some(0x8E),
+        0x2018 => Some(0x91),
+        0x2019 => Some(0x92),
+        0x201C => Some(0x93),
+        0x201D => Some(0x94),
+        0x2022 => Some(0x95),
+        0x2013 => Some(0x96),
+        0x2014 => Some(0x97),
+        0x02DC => Some(0x98),
+        0x2122 => Some(0x99),
+        0x0161 => Some(0x9A),
+        0x203A => Some(0x9B),
+        0x0153 => Some(0x9C),
+        0x017E => Some(0x9E),
+        0x0178 => Some(0x9F),
+        _ => None,
+    }
+}
+
+fn estimate_winansi_em_width(text: &str) -> f32 {
+    text.chars()
+        .map(|ch| match ch {
+            ' ' | 'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 0.28,
+            'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' => 0.34,
+            'm' | 'w' | 'M' | 'W' => 0.82,
+            'A'..='Z' => 0.67,
+            '0'..='9' => 0.56,
+            _ => 0.54,
+        })
+        .sum()
+}
+
+fn encode_winansi_pdf_literal(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len() * 2);
     for ch in text.chars() {
-        let byte = if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u8)) {
-            ch as u8
-        } else {
-            b'?'
-        };
+        let byte = unicode_to_winansi(ch).unwrap_or(b'?');
         match byte {
             b'(' | b')' | b'\\' => {
                 out.push('\\');
                 out.push(char::from(byte));
             }
-            _ => out.push(char::from(byte)),
+            0x20..=0x7E => out.push(char::from(byte)),
+            _ => {
+                let _ = write!(out, "\\{byte:03o}");
+            }
         }
     }
     out
@@ -3461,6 +3882,149 @@ mod tests {
         assert!(
             matches!(err, Err(ProtectError::TextRemains(_))),
             "incremental save retaining old revision must fail verification, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn redacts_shading_operators_and_reports_uninspected_embedded_attachments() {
+        let mut edit = Edit::new(&page_file(
+            "/Shading << /Sh1 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /BBox [10 10 90 90] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>",
+            "q /Sh1 sh Q",
+            "",
+        ));
+        let mut pdf_spec = crate::syntax::FileSpec::default();
+        pdf_spec.name = "nested.pdf".to_owned();
+        pdf_spec.mime_type = Some("application/pdf".to_owned());
+        edit.add_attachment(pdf_spec, b"%PDF-1.7\n%%EOF\n".to_vec());
+        let file = edit.commit();
+
+        let loader = test_loader(file.clone());
+        let area = RedactionArea::rect(0, Rect::new(5.0, 5.0, 95.0, 95.0));
+        let mut opts = RedactOptions::default();
+        opts.scrub_attachments = true;
+        opts.extra_terms = vec!["SECRET".to_owned()];
+        let (clean, report) =
+            redact(&file, &loader, &[area], &opts, &CancelToken::default()).expect("redacts");
+
+        assert_eq!(report.removed_paths, 1, "expected shading op to be removed");
+        assert!(
+            report
+                .uninspected_attachments
+                .iter()
+                .any(|n| n == "nested.pdf"),
+            "expected nested.pdf in uninspected_attachments, got {:?}",
+            report.uninspected_attachments
+        );
+        let content = read::page_content(&clean, &clean.page(0).expect("page")).expect("content");
+        assert!(
+            !String::from_utf8_lossy(&content).contains("/Sh1 sh"),
+            "shading operator must be stripped"
+        );
+    }
+
+    #[test]
+    fn redacts_authenticated_encrypted_file_without_password_in_options() {
+        use crate::syntax::crypt::{EncryptionMethod, EncryptionSettings};
+        use crate::syntax::write::EncryptionChange;
+
+        let plain = page_file(
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>",
+            "BT /F1 12 Tf 20 50 Td (CONFIDENTIAL) Tj ET",
+            "",
+        );
+        let enc_bytes = write(
+            &plain,
+            &WriteOptions {
+                deterministic: true,
+                encryption: EncryptionChange::Set(EncryptionSettings {
+                    method: EncryptionMethod::Aes256,
+                    user_password: "pw".into(),
+                    owner_password: "owner".into(),
+                    ..EncryptionSettings::default()
+                }),
+                ..WriteOptions::default()
+            },
+        )
+        .expect("encrypts");
+        let authed = File::open(
+            Arc::from(enc_bytes),
+            &OpenOptions {
+                password: Some("pw".into()),
+                ..OpenOptions::default()
+            },
+        )
+        .expect("opens encrypted");
+        let loader = test_loader(authed.clone());
+
+        // RedactOptions::default() has password: None -- must preserve existing authentication!
+        let area = RedactionArea::rect(0, Rect::new(0.0, 0.0, 200.0, 100.0));
+        let (clean, report) = redact(
+            &authed,
+            &loader,
+            &[area],
+            &RedactOptions::default(),
+            &CancelToken::default(),
+        )
+        .expect("redacts encrypted file");
+        assert!(clean.is_encrypted());
+        assert!(report.removed_glyphs > 0);
+    }
+
+    #[test]
+    fn redact_annotation_overlay_honors_da_quadding_repeat_and_winansi_encoding() {
+        let mut edit = Edit::new(&page_file("", "BT ET", ""));
+        let page_id = edit.file().page(0).expect("p0").id().expect("p0 id");
+        let mut annot = Dict::new();
+        annot.set("Type", Object::name("Annot"));
+        annot.set("Subtype", Object::name("Redact"));
+        annot.set(
+            "Rect",
+            vec![
+                Object::Int(10),
+                Object::Int(20),
+                Object::Int(180),
+                Object::Int(60),
+            ],
+        );
+        annot.set("IC", vec![Object::Int(1), Object::Int(1), Object::Int(1)]);
+        annot.set(
+            "OverlayText",
+            PdfString::from_text("Caf\u{00E9} \u{20AC} \u{201C}X\u{201D}"),
+        );
+        annot.set("DA", PdfString::from_text("/Helv 11 Tf 0.8 0.1 0.2 rg"));
+        annot.set("Q", 2);
+        annot.set("Repeat", true);
+        let annot_id = edit.add(annot);
+        edit.update_dict(page_id, |d| d.set("Annots", vec![Object::from(annot_id)]))
+            .expect("sets annots");
+        let file = edit.commit();
+
+        let loader = test_loader(file.clone());
+        let (clean, _report) = apply_redact_annotations(
+            &file,
+            &loader,
+            &RedactOptions::default(),
+            &CancelToken::default(),
+        )
+        .expect("applies redact annot");
+        let raw_content = read::page_content(&clean, &clean.page(0).expect("p0")).expect("content");
+        let text = String::from_utf8_lossy(&raw_content);
+        assert!(
+            text.contains("/RuRedactF 11 Tf"),
+            "expected /DA size 11: {text}"
+        );
+        assert!(
+            text.contains("0.8 0.1 0.2 rg"),
+            "expected /DA color: {text}"
+        );
+        // WinAnsi octal escapes: e-acute = 0xE9 = \351, Euro = 0x80 = \200, left quote = 0x93 = \223.
+        assert!(
+            text.contains("\\351") && text.contains("\\200") && text.contains("\\223"),
+            "expected WinAnsi octal escapes, got: {text}"
+        );
+        assert!(
+            !text.contains('?'),
+            "WinAnsi characters must not become '?': {text}"
         );
     }
 }

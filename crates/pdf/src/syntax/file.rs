@@ -202,6 +202,16 @@ impl File {
     /// [`SyntaxError::MissingData`] if a partly loaded file needs more bytes, and
     /// [`SyntaxError::Cancelled`] if the work was cancelled.
     pub fn open(bytes: Arc<[u8]>, options: &OpenOptions) -> Result<Self, SyntaxError> {
+        Self::open_with_security(bytes, options, None)
+    }
+
+    /// Opens `bytes`, reusing `existing_security` when `options.password` is `None` and the file's
+    /// `/Encrypt` dictionary is unchanged.
+    pub(crate) fn open_with_security(
+        bytes: Arc<[u8]>,
+        options: &OpenOptions,
+        existing_security: Option<&Arc<Security>>,
+    ) -> Result<Self, SyntaxError> {
         check_cancel(&options.cancel)?;
         let available = options
             .available
@@ -233,7 +243,7 @@ impl File {
         let opened = seed.load_xref().and_then(|xref| {
             let trailer = xref.trailer.clone();
             let mut base = seed.base(xref);
-            base.open_security(&trailer, options.password.as_deref())?;
+            base.open_security(&trailer, options.password.as_deref(), existing_security)?;
             let file = Self::from_base(base, trailer);
             Ok((file.is_usable()?, file))
         });
@@ -255,7 +265,7 @@ impl File {
             available.require(0..available.total_len)?;
         }
         check_cancel(&options.cancel)?;
-        seed.repair(found.is_some())
+        seed.repair(found.is_some(), existing_security)
     }
 
     /// Creates a new document with no pages.
@@ -473,6 +483,23 @@ impl File {
         data.into_owned()
     }
 
+    /// Decrypts a stream without undoing filters, returning [`SyntaxError::Encryption`] if
+    /// decryption fails instead of substituting an empty byte vector.
+    pub(crate) fn try_stream_raw(&self, stream: &Stream) -> Result<Vec<u8>, SyntaxError> {
+        let stored = stream.data.stored();
+        let Some(crypt) = stream.data.crypt() else {
+            return Ok(stored.to_vec());
+        };
+        let filters = self.stream_filters(stream);
+        crypt
+            .decrypt(&stream.dict, &filters, self, stored)
+            .map(|cow| cow.into_owned())
+            .map_err(|err| match err {
+                SyntaxError::Encryption(msg) => SyntaxError::Encryption(msg),
+                other => SyntaxError::Encryption(other.to_string()),
+            })
+    }
+
     /// Lists the filters of a stream in the order to undo them, by their full names.
     #[must_use]
     pub fn stream_filters(&self, stream: &Stream) -> Vec<StreamFilter> {
@@ -503,6 +530,12 @@ impl File {
     #[must_use]
     pub fn cancel_token(&self) -> &CancelToken {
         &self.snapshot.base.cancel
+    }
+
+    /// Returns whether the file is encrypted.
+    #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        self.security().is_some()
     }
 
     /// Returns which password opened the file, or `None` if it is not encrypted.
@@ -763,7 +796,11 @@ impl Seed<'_> {
     }
 
     /// Opens the file from the objects found by scanning it.
-    fn repair(&self, has_header: bool) -> Result<File, SyntaxError> {
+    fn repair(
+        &self,
+        has_header: bool,
+        existing_security: Option<&Arc<Security>>,
+    ) -> Result<File, SyntaxError> {
         let scan = repair::scan(&self.bytes, self.options.limits.max_depth);
         check_cancel(&self.options.cancel)?;
         if scan.objects.is_empty() {
@@ -786,7 +823,11 @@ impl Seed<'_> {
         });
         base.scanned = true;
         base.repaired = AtomicBool::new(true);
-        base.open_security(&trailer, self.options.password.as_deref())?;
+        base.open_security(
+            &trailer,
+            self.options.password.as_deref(),
+            existing_security,
+        )?;
         base.table = base.expand(&scan);
         pages::restore_structure(File::from_base(base, trailer))
     }
@@ -1223,7 +1264,12 @@ impl Base {
     }
 
     /// Opens the security handler, if the trailer names one.
-    fn open_security(&mut self, trailer: &Dict, password: Option<&str>) -> Result<(), SyntaxError> {
+    fn open_security(
+        &mut self,
+        trailer: &Dict,
+        password: Option<&str>,
+        existing_security: Option<&Arc<Security>>,
+    ) -> Result<(), SyntaxError> {
         let Some(entry) = trailer.get("Encrypt").filter(|entry| !entry.is_null()) else {
             return Ok(());
         };
@@ -1241,6 +1287,15 @@ impl Base {
         let dict = dict
             .as_dict()
             .ok_or(SyntaxError::Damaged("the encryption dictionary is missing"))?;
+        if password.is_none()
+            && let Some(existing) = existing_security
+            && existing.matches_dict(dict)
+        {
+            self.encrypt_number = encrypt_number;
+            self.security = Some(Arc::clone(existing));
+            self.table.reset(encrypt_number);
+            return Ok(());
+        }
         let id = resolver.resolve_inside(trailer.get("ID").unwrap_or(&Object::Null), 1)?;
         let id = id
             .as_array()

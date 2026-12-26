@@ -1,42 +1,61 @@
 //! Creates the corpus files that public test suites lack: `rupdf-parity corpus make`.
 //!
-//! `MuPDF` makes the encrypted, annotated, and long files. The damaged files are made here, always
-//! the same way, so everybody gets the same bytes.
+//! `MuPDF` (falling back to `RuPDF` when a distro `mutool` omits encryption or `mutool run`) makes
+//! the encrypted, annotated, and long files. The damaged files are made here deterministically.
 
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use crate::cases::{self, FILES};
-use crate::program::{self, Ending, Oracle, Program, Tool};
+use crate::program::{self, Ending, Program, Tool};
 
 /// How many damaged files to make; `parity/corpus.tsv` lists them all.
 const DAMAGED: usize = 200;
-/// The file that the encrypted ones are made from.
+/// Preferred plain base file when `tests/corpus/` is present.
 const PLAIN: &str = "zlib-manual.pdf";
 const NON_ASCII_NAME: &str = "\u{442}\u{435}\u{441}\u{442}_\u{444}\u{430}\u{439}\u{43b}.pdf";
 const SCRIPT: &str = "crates/parity/scripts/make.js";
 const LIMIT: Duration = Duration::from_secs(300);
 /// Prefix marking files in the corpus table that this tool generates locally.
 const MADE_HERE_PREFIX: &str = "rupdf-parity ";
+const EXPECTED_MADE: [&str; 3] = [
+    "made/hundred.pdf",
+    "made/thousand.pdf",
+    "made/annotations.pdf",
+];
 
 /// Makes all generated files, replacing older ones.
 pub(crate) fn make(root: &Path) -> Result<(), String> {
+    let require_local = root.join("tests/corpus").is_dir();
     let originals: Vec<String> = cases::read_corpus(root)?
         .into_iter()
         .filter(|row| row.file.ends_with(".pdf") && !row.url.starts_with(MADE_HERE_PREFIX))
+        .filter(|row| require_local || cases::is_corpus_row_available(root, row))
         .map(|row| row.file)
         .collect();
+    if originals.is_empty() {
+        return Err(
+            "no base PDF corpus files are available; run `cargo xtask fetch-corpus` first"
+                .to_owned(),
+        );
+    }
     cases::prepare(root, originals.iter().map(String::as_str))?;
     let files = root.join(FILES);
     for folder in ["damaged", "encrypted", "made"] {
         fs::create_dir_all(files.join(folder))
             .map_err(|error| format!("cannot create {folder}: {error}"))?;
     }
-    fs::copy(files.join(PLAIN), files.join(NON_ASCII_NAME))
-        .map_err(|error| format!("cannot copy {PLAIN}: {error}"))?;
 
-    let mut sources = Vec::new();
+    let plain_rel = if files.join(PLAIN).is_file() {
+        PLAIN
+    } else {
+        originals[0].as_str()
+    };
+    fs::copy(files.join(plain_rel), files.join(NON_ASCII_NAME))
+        .map_err(|error| format!("cannot copy {plain_rel}: {error}"))?;
+
+    let mut sources = Vec::with_capacity(originals.len());
     for name in &originals {
         let bytes = fs::read(files.join(name)).map_err(|error| format!("{name}: {error}"))?;
         sources.push(bytes);
@@ -47,7 +66,9 @@ pub(crate) fn make(root: &Path) -> Result<(), String> {
             .map_err(|error| format!("cannot write {name}: {error}"))?;
     }
 
-    let mutool = Oracle::find(root)?.mutool(root, "release")?;
+    let mutool = program::find_mutool(root).ok();
+    let mut fallback_ours: Option<Tool> = None;
+
     for (name, method, user) in [
         ("rc4-40", "rc4-40", "user"),
         ("rc4-128", "rc4-128", "user"),
@@ -60,29 +81,89 @@ pub(crate) fn make(root: &Path) -> Result<(), String> {
         ),
     ] {
         let (from, to) = (
-            format!("{FILES}/{PLAIN}"),
+            format!("{FILES}/{plain_rel}"),
             format!("{FILES}/encrypted/{name}.pdf"),
         );
-        let arguments = ["clean", "-E", method, "-U", user, "-O", "owner", &from, &to];
-        run_mutool(root, &mutool, &arguments)?;
+        let _ = fs::remove_file(root.join(&to));
+        let mut made_with_mutool = false;
+        if let Some(ref ref_tool) = mutool {
+            let args = ["clean", "-E", method, "-U", user, "-O", "owner", &from, &to];
+            if run_tool(root, ref_tool, "mutool-enc", &args).is_ok() && root.join(&to).is_file() {
+                made_with_mutool = true;
+            }
+        }
+        if !made_with_mutool {
+            let ours = ensure_our_tool(root, &mut fallback_ours)?;
+            let args = ["clean", "-E", method, "-u", user, "-O", "owner", &from, &to];
+            run_tool(root, ours, "rupdf-enc", &args)?;
+        }
     }
-    run_mutool(root, &mutool, &["run", SCRIPT, &format!("{FILES}/made")])?;
+
+    for rel in EXPECTED_MADE {
+        let _ = fs::remove_file(files.join(rel));
+    }
+    let made_folder = format!("{FILES}/made");
+    let mut made_js_ok = false;
+    if let Some(ref ref_tool) = mutool
+        && run_tool(root, ref_tool, "mutool-js", &["run", SCRIPT, &made_folder]).is_ok()
+        && EXPECTED_MADE.iter().all(|rel| files.join(rel).is_file())
+    {
+        made_js_ok = true;
+    }
+    if !made_js_ok {
+        println!(
+            "note: mutool run unavailable or incomplete; generating made/*.pdf with rupdf run"
+        );
+        let ours = ensure_our_tool(root, &mut fallback_ours)?;
+        run_tool(
+            root,
+            ours,
+            "rupdf-js",
+            &[
+                "run",
+                "--max-steps",
+                "200000000",
+                "--max-memory",
+                "512",
+                SCRIPT,
+                &made_folder,
+            ],
+        )?;
+        for rel in EXPECTED_MADE {
+            if !files.join(rel).is_file() {
+                return Err(format!("expected generated file {FILES}/{rel} is missing"));
+            }
+        }
+    }
+
     println!("made {DAMAGED} damaged, 5 encrypted, and 4 other files in {FILES}");
     Ok(())
 }
 
-fn run_mutool(root: &Path, mutool: &Tool, arguments: &[&str]) -> Result<(), String> {
-    let stem = program::work_folder(root, "make")?.join("mutool");
-    let words: Vec<String> = arguments.iter().map(|word| (*word).to_owned()).collect();
-    let finished = mutool.launcher().run(root, &words, &stem, LIMIT)?;
-    let messages = finished.stderr.trim();
-    if !messages.is_empty() {
-        println!("{messages}");
+fn ensure_our_tool<'a>(root: &Path, slot: &'a mut Option<Tool>) -> Result<&'a Tool, String> {
+    if slot.is_none() {
+        *slot = Some(program::our_tool(root)?);
     }
+    slot.as_ref()
+        .ok_or_else(|| "failed to initialize rupdf fallback tool".to_owned())
+}
+
+fn run_tool(root: &Path, tool: &Tool, tag: &str, arguments: &[&str]) -> Result<(), String> {
+    let stem = program::work_folder(root, "make")?.join(tag);
+    let words: Vec<String> = arguments.iter().map(|word| (*word).to_owned()).collect();
+    let finished = tool.launcher().run(root, &words, &stem, LIMIT)?;
+    let messages = finished.stderr.trim();
     if finished.ending == Ending::Succeeded {
+        if !messages.is_empty() {
+            println!("{messages}");
+        }
         Ok(())
     } else {
-        Err(format!("mutool {} failed: {messages}", words.join(" ")))
+        Err(format!(
+            "{} {} failed: {messages}",
+            tool.name(),
+            words.join(" ")
+        ))
     }
 }
 

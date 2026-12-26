@@ -4427,7 +4427,10 @@ dependencies = [
  "rupdf-reflow",
  "rupdf-render",
  "rupdf-stext",
+ "rustls",
+ "rustls-pure",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]

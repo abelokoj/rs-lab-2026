@@ -705,7 +705,7 @@ fn size_of(style: &Style, context: Context) -> f32 {
 impl Setter<'_> {
     fn heights(&self, style: &Style, scale: f32) -> (f32, f32) {
         let size = style.font_size * scale;
-        let font = self.fonts.choose(style).first().cloned();
+        let font = self.fonts.choose(style).first().map(|cf| cf.font.clone());
         font.map_or((0.8 * size, 0.2 * size), |font| {
             (font.ascent() * size, -font.descent() * size)
         })
@@ -1061,13 +1061,13 @@ impl Setter<'_> {
     /// Sets text at a size across and along the baseline. The heights are those of the ink.
     fn text(&self, style: &Arc<Style>, text: &str, size: (f32, f32)) -> MathLayout {
         let mut layout = MathLayout::default();
-        let fonts = self.fonts.choose(style);
-        let Some(first) = fonts.first() else {
+        if text.is_empty() {
             return layout;
-        };
-        let has_all =
-            |font: &&rupdf_font::Font| text.chars().all(|c| font.glyph_for_char(c).is_some());
-        let font = fonts.iter().find(has_all).unwrap_or(first);
+        }
+        let fonts = self.fonts.choose(style);
+        if fonts.is_empty() {
+            return layout;
+        }
         let options = ShapeOptions {
             direction: Some(ShapeDirection::LeftToRight),
             ..ShapeOptions::default()
@@ -1075,47 +1075,70 @@ impl Setter<'_> {
         let query = Fonts::fallback_query(style);
         let whole: Arc<str> = Arc::from(text);
         let (mut top, mut bottom) = (f32::NEG_INFINITY, f32::INFINITY);
-        for run in shape_with_fallback(self.fonts.library(), font, text, &options, &query) {
-            let start = layout.width;
-            let mut x = 0.0;
-            let mut glyphs = Vec::with_capacity(run.glyphs.len());
-            let mut last = usize::MAX;
-            for (index, glyph) in run.glyphs.iter().enumerate() {
-                let end = run.glyphs[index..]
-                    .iter()
-                    .map(|next| next.cluster)
-                    .find(|&next| next != glyph.cluster)
-                    .unwrap_or(run.range.end);
-                let bounds = run.font.glyph_bounds(glyph.glyph);
-                if !bounds.is_empty() {
-                    top = top.max(bounds.y1 * glyph.scale + glyph.y_offset);
-                    bottom = bottom.min(bounds.y0 * glyph.scale + glyph.y_offset);
-                }
-                glyphs.push(RunGlyph {
-                    glyph: glyph.glyph,
-                    x: x + glyph.x_offset * size.0,
-                    y: -glyph.y_offset * size.1,
-                    advance: glyph.x_advance * size.0,
-                    scale: glyph.scale,
-                    text: if glyph.cluster == last {
-                        (0, 0)
-                    } else {
-                        (glyph.cluster as u32, end as u32)
-                    },
-                });
-                last = glyph.cluster;
-                x += glyph.x_advance * size.0;
+        let mut pieces: Vec<((usize, usize), Option<usize>)> = Vec::new();
+        for (offset, c) in text.char_indices() {
+            let end = offset + c.len_utf8();
+            let chosen = match pieces.last() {
+                Some((_, prev)) if c.is_whitespace() => *prev,
+                _ => fonts.iter().position(|cf| cf.covers(c)),
+            };
+            match pieces.last_mut() {
+                Some((range, prev)) if *prev == chosen => range.1 = end,
+                _ => pieces.push(((offset, end), chosen)),
             }
-            layout.items.push(MathItem::Glyphs {
-                x: start,
-                y: 0.0,
-                font: run.font,
-                style: Arc::clone(style),
-                size,
-                text: Arc::clone(&whole),
-                glyphs,
-            });
-            layout.width += x;
+        }
+        for ((piece_start, piece_end), chosen) in pieces {
+            let sub = &text[piece_start..piece_end];
+            let font = chosen
+                .and_then(|i| fonts.get(i).map(|cf| cf.font.clone()))
+                .or_else(|| self.fonts.fallback_font(style, sub));
+            let Some(font) = font else {
+                continue;
+            };
+            for run in shape_with_fallback(self.fonts.library(), &font, sub, &options, &query) {
+                let start = layout.width;
+                let mut x = 0.0;
+                let mut glyphs = Vec::with_capacity(run.glyphs.len());
+                let mut last = usize::MAX;
+                for (index, glyph) in run.glyphs.iter().enumerate() {
+                    let end = run.glyphs[index..]
+                        .iter()
+                        .map(|next| next.cluster)
+                        .find(|&next| next != glyph.cluster)
+                        .unwrap_or(run.range.end);
+                    let bounds = run.font.glyph_bounds(glyph.glyph);
+                    if !bounds.is_empty() {
+                        top = top.max(bounds.y1 * glyph.scale + glyph.y_offset);
+                        bottom = bottom.min(bounds.y0 * glyph.scale + glyph.y_offset);
+                    }
+                    let cluster_start = piece_start + glyph.cluster;
+                    let cluster_end = piece_start + end;
+                    glyphs.push(RunGlyph {
+                        glyph: glyph.glyph,
+                        x: x + glyph.x_offset * size.0,
+                        y: -glyph.y_offset * size.1,
+                        advance: glyph.x_advance * size.0,
+                        scale: glyph.scale,
+                        text: if glyph.cluster == last {
+                            (0, 0)
+                        } else {
+                            (cluster_start as u32, cluster_end as u32)
+                        },
+                    });
+                    last = glyph.cluster;
+                    x += glyph.x_advance * size.0;
+                }
+                layout.items.push(MathItem::Glyphs {
+                    x: start,
+                    y: 0.0,
+                    font: run.font,
+                    style: Arc::clone(style),
+                    size,
+                    text: Arc::clone(&whole),
+                    glyphs,
+                });
+                layout.width += x;
+            }
         }
         if top > bottom {
             layout.ascent = top * size.1;

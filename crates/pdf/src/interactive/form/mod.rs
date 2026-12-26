@@ -9,8 +9,8 @@ pub use appearance::InteractiveAppearances;
 pub(in crate::interactive) use appearance::{draw_widget, draw_widget_with_display, inner_box};
 pub(in crate::interactive) use edit::detach_widget;
 pub use edit::{
-    ButtonIconSlot, ExportFilter, FieldEdit, FormEdit, NeedAppearances, ResetScope, SubmitFlags,
-    SubmitFormat, SubmitOptions, SubmittedData, WritePolicy, export_values,
+    ButtonIconSlot, ExportFilter, FieldEdit, FormEdit, HttpMethod, NeedAppearances, ResetScope,
+    SubmitFlags, SubmitFormat, SubmitOptions, SubmittedData, WritePolicy, export_values,
     parse_url_encoded_values, parse_xfdf_values, submit_data,
 };
 pub(in crate::interactive) use model::form_resources;

@@ -981,6 +981,121 @@ impl<'a> Painter<'a> {
         self.close(closers);
     }
 
+    /// Resolves an `feImage` reference (either an internal `#id` element or an embedded/archive
+    /// image) into a page-space [`DisplayList`] and optional raster `(Image, Matrix)`.
+    pub(super) fn load_fe_image(
+        &mut self,
+        node: Node<'a>,
+        style: &Style,
+        prim_rect: Rect,
+        prim_to_page: Matrix,
+        clip_area: Rect,
+        viewport: (f32, f32),
+    ) -> Option<(Arc<DisplayList>, Option<(rupdf_display::Image, Matrix)>)> {
+        let raw_addr = address(node)?.trim();
+        if raw_addr.is_empty() {
+            return None;
+        }
+        if raw_addr.starts_with('#') {
+            let target_node = self.referenced(node)?;
+            if self.is_active(target_node) || ancestors(node).any(|outer| outer == target_node) {
+                self.warn("feImage refers to an active element");
+                return None;
+            }
+            let parent_style = target_node
+                .parent()
+                .filter(|p| p.is_element())
+                .map(|p| self.tree_style(p))
+                .unwrap_or_else(|| Rc::clone(&self.initial));
+            let (role, transform) = if matches!(target_node.local_name(), "svg" | "symbol") {
+                (
+                    Role::Instance(Some(prim_rect.width()), Some(prim_rect.height())),
+                    Matrix::translate(prim_rect.x0, prim_rect.y0).concat(prim_to_page),
+                )
+            } else {
+                (Role::Child, prim_to_page)
+            };
+            let ref_state = State {
+                transform,
+                clip: clip_area,
+                viewport,
+            };
+            let sub = DisplayList::builder(clip_area);
+            let outer_out = std::mem::replace(&mut self.out, sub);
+            let outer_mode = std::mem::replace(&mut self.mode, Mode::Draw);
+            let res = self.in_resource(target_node, |painter| {
+                painter.element(target_node, &parent_style, ref_state, role)
+            });
+            self.mode = outer_mode;
+            let list = std::mem::replace(&mut self.out, outer_out).finish();
+            if res.is_err() {
+                return None;
+            }
+            return Some((Arc::new(list), None));
+        }
+
+        let content = self.image_content(node)?;
+        let natural = match &content {
+            Content::Picture(picture) => picture.size(),
+            Content::Drawing { size, .. } => *size,
+        };
+        if prim_rect.is_empty() || !(natural.0 > 0.0 && natural.1 > 0.0) {
+            return None;
+        }
+        let own = Rect::new(0.0, 0.0, natural.0, natural.1);
+        let fit = Fit::read(node);
+        let place = fit.matrix(own, prim_rect).concat(prim_to_page);
+        let mut sub = DisplayList::builder(clip_area);
+        let needs_slice_clip = matches!(fit, Fit::Keep { covers: true, .. });
+        if needs_slice_clip {
+            sub.push(Event::ClipPath {
+                path: Arc::new(rect_path(prim_to_page.transform_rect(prim_rect))),
+                rule: FillRule::NonZero,
+                transform: Matrix::IDENTITY,
+            });
+        }
+        let mut raster_pair = None;
+        match content {
+            Content::Picture(picture) => {
+                let ev = picture.event(own, place, 1.0, style.interpolation);
+                if let Event::FillImage {
+                    image, transform, ..
+                } = &ev
+                {
+                    raster_pair = Some((image.clone(), *transform));
+                }
+                sub.push(ev);
+            }
+            Content::Drawing {
+                document,
+                size,
+                base,
+                cost,
+            } => {
+                let options = SvgOptions {
+                    size: None,
+                    element: None,
+                    transform: Matrix::scale(1.0 / PIXEL, 1.0 / PIXEL).concat(place),
+                    base: base.to_string(),
+                    color: [0.0; 3],
+                    ..self.options.clone()
+                };
+                self.budget = self.budget.saturating_sub(cost);
+                let mut budget = self.budget;
+                let images = self.images.saturating_sub(1);
+                let drawn = draw_nested(&document, &options, size, images, &mut budget);
+                self.budget = budget;
+                for event in drawn.list.events() {
+                    sub.push(event.clone());
+                }
+            }
+        }
+        if needs_slice_clip {
+            sub.push(Event::PopClip);
+        }
+        Some((Arc::new(sub.finish()), raster_pair))
+    }
+
     /// Loads the contents of an `image` element, once for each address.
     fn image_content(&mut self, node: Node<'a>) -> Option<Content> {
         let address = address(node)?.trim();

@@ -20,8 +20,10 @@ pub enum PdfALevel {
     A2u,
     /// PDF/A-3b (ISO 19005-3, PDF 1.7, arbitrary associated files allowed).
     A3b,
-    /// PDF/A-4 (ISO 19005-4, PDF 2.0, Unicode mapping required for text).
+    /// PDF/A-4 (ISO 19005-4, PDF 2.0, Unicode mapping required for text, no embedded files).
     A4,
+    /// PDF/A-4f (ISO 19005-4, PDF 2.0, allows embedded files associated via `/AF`).
+    A4f,
 }
 
 impl PdfALevel {
@@ -32,25 +34,26 @@ impl PdfALevel {
             Self::A1b => 1,
             Self::A2b | Self::A2u => 2,
             Self::A3b => 3,
-            Self::A4 => 4,
+            Self::A4 | Self::A4f => 4,
         }
     }
 
-    /// Returns the PDF/A conformance letter (`"B"` or `"U"`), or `None` for PDF/A-4.
+    /// Returns the PDF/A conformance letter (`"B"`, `"U"`, or `"F"`), or `None` for plain PDF/A-4.
     #[must_use]
     pub const fn conformance_letter(self) -> Option<&'static str> {
         match self {
             Self::A1b | Self::A2b | Self::A3b => Some("B"),
             Self::A2u => Some("U"),
             Self::A4 => None,
+            Self::A4f => Some("F"),
         }
     }
 
-    /// Returns the PDF/A revision year for XMP (`"2020"` for PDF/A-4, `None` for earlier parts).
+    /// Returns the PDF/A revision year for XMP (`"2020"` for PDF/A-4/4f, `None` for earlier parts).
     #[must_use]
     pub const fn revision(self) -> Option<&'static str> {
         match self {
-            Self::A4 => Some("2020"),
+            Self::A4 | Self::A4f => Some("2020"),
             Self::A1b | Self::A2b | Self::A2u | Self::A3b => None,
         }
     }
@@ -64,6 +67,7 @@ impl PdfALevel {
             Self::A2u => "PDF/A-2u",
             Self::A3b => "PDF/A-3b",
             Self::A4 => "PDF/A-4",
+            Self::A4f => "PDF/A-4f",
         }
     }
 
@@ -73,7 +77,7 @@ impl PdfALevel {
         match self {
             Self::A1b => PdfVersion::new(1, 4),
             Self::A2b | Self::A2u | Self::A3b => PdfVersion::new(1, 7),
-            Self::A4 => PdfVersion::new(2, 0),
+            Self::A4 | Self::A4f => PdfVersion::new(2, 0),
         }
     }
 
@@ -86,7 +90,7 @@ impl PdfALevel {
     /// Returns whether every font must provide a Unicode mapping for every glyph.
     #[must_use]
     pub const fn requires_unicode(self) -> bool {
-        matches!(self, Self::A2u | Self::A4)
+        matches!(self, Self::A2u | Self::A4 | Self::A4f)
     }
 
     /// Returns whether JPEG 2000 and JBIG2 streams are permitted.
@@ -106,7 +110,7 @@ impl PdfALevel {
     pub const fn icc_version(self) -> IccVersion {
         match self {
             Self::A1b => IccVersion::V2,
-            Self::A2b | Self::A2u | Self::A3b | Self::A4 => IccVersion::V4,
+            Self::A2b | Self::A2u | Self::A3b | Self::A4 | Self::A4f => IccVersion::V4,
         }
     }
 }
@@ -223,7 +227,7 @@ impl Conformance {
             (None, Some(ua)) => Some(ua.pdf_version()),
             (Some(PdfALevel::A1b), Some(PdfUaLevel::Ua1)) => None,
             (Some(PdfALevel::A1b), Some(PdfUaLevel::Ua2)) => None,
-            (Some(PdfALevel::A4), Some(PdfUaLevel::Ua1)) => None,
+            (Some(PdfALevel::A4 | PdfALevel::A4f), Some(PdfUaLevel::Ua1)) => None,
             (Some(PdfALevel::A2b | PdfALevel::A2u | PdfALevel::A3b), Some(PdfUaLevel::Ua2)) => None,
             (Some(a), Some(_)) => Some(a.pdf_version()),
         }

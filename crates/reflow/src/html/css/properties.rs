@@ -36,7 +36,7 @@ pub(crate) struct Sources<'s> {
 }
 
 /// Names of properties that only change the `Style` through others or do nothing on a page.
-const IGNORED: [&str; 8] = [
+const IGNORED: [&str; 10] = [
     "border-image",
     "background-attachment",
     "cursor",
@@ -45,6 +45,8 @@ const IGNORED: [&str; 8] = [
     "src",
     "size",
     "marks",
+    "unicode-range",
+    "font-display",
 ];
 
 macro_rules! longhands {
@@ -88,6 +90,12 @@ macro_rules! longhands {
                 })*
                 _ => {}
             }
+            if name == "line-height"
+                && matches!(style.leading, Leading::Height(_))
+                && (wide.is_some() || accepts("line-height", tokens, sources.units))
+            {
+                style.leading = Leading::Auto;
+            }
         }
 
         impl Style {
@@ -121,9 +129,13 @@ macro_rules! longhands {
 
 longhands! {
     "color" Inherited color = text_color;
+    "text-fill-color" Inherited text_fill_color = parse_color;
+    "text-stroke-width" Inherited text_stroke_width = border_width;
+    "text-stroke-color" Inherited text_stroke_color = parse_color;
     "font-family" Inherited font_family = font_family;
     "font-size" Inherited font_size = font_size;
     "font-weight" Inherited font_weight = font_weight;
+    "font-stretch" Inherited font_stretch = font_stretch;
     "font-style" Inherited font_style = font_style;
     "font-variant-caps" Inherited font_caps = FontCaps::parse;
     "font-variant-ligatures" Inherited font_ligatures = font_ligatures;
@@ -132,6 +144,7 @@ longhands! {
     "font-kerning" Inherited font_kerning = font_kerning;
     "font-feature-settings" Inherited font_features = font_features;
     "line-height" Inherited line_height = line_height;
+    "-mupdf-leading" Inherited leading = mupdf_leading;
     "letter-spacing" Inherited letter_spacing = spacing;
     "word-spacing" Inherited word_spacing = spacing;
     "text-align" Inherited text_align = TextAlign::parse;
@@ -369,6 +382,7 @@ fn shorthand(name: &str) -> Option<&'static [&'static str]> {
             "text-decoration-thickness",
             "text-decoration-color",
         ],
+        "text-stroke" => &["text-stroke-width", "text-stroke-color"],
         "list-style" => &["list-style-type", "list-style-position", "list-style-image"],
         "flex-flow" => &["flex-direction", "flex-wrap"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
@@ -406,6 +420,7 @@ fn shorthand(name: &str) -> Option<&'static [&'static str]> {
             "font-style",
             "font-variant-caps",
             "font-weight",
+            "font-stretch",
             "font-size",
             "line-height",
             "font-family",
@@ -443,6 +458,7 @@ pub(crate) fn canonical_name(name: &str) -> &str {
 fn canonical_alias(name: &str) -> &str {
     match name {
         "word-wrap" => "overflow-wrap",
+        "font-width" => "font-stretch",
         "page-break-before" | "column-break-before" => "break-before",
         "page-break-after" | "column-break-after" => "break-after",
         "page-break-inside" | "column-break-inside" => "break-inside",
@@ -977,7 +993,12 @@ fn expand_grid(tokens: &[Token]) -> Option<Longhands> {
 }
 
 fn expand_font(parts: &[&[Token]], units: &Units) -> Option<Longhands> {
-    const BEFORE_SIZE: [&str; 3] = ["font-style", "font-variant-caps", "font-weight"];
+    const BEFORE_SIZE: [&str; 4] = [
+        "font-style",
+        "font-variant-caps",
+        "font-weight",
+        "font-stretch",
+    ];
     if let [[Token::Ident(word)]] = parts {
         // Fonts of the user interface.
         return [
@@ -1287,6 +1308,50 @@ fn font_weight(tokens: &[Token], units: &Units) -> Option<f32> {
 /// Stand for the relative font weights until the weight of the parent is known.
 pub(crate) const BOLDER: f32 = -1.0;
 pub(crate) const LIGHTER: f32 = -2.0;
+
+/// Maps a CSS `font-stretch` keyword to its percentage width (`100.0` is `normal`).
+pub(crate) fn font_stretch_keyword(word: &str) -> Option<f32> {
+    Some(match word.to_ascii_lowercase().as_str() {
+        "ultra-condensed" => 50.0,
+        "extra-condensed" => 62.5,
+        "condensed" => 75.0,
+        "semi-condensed" => 87.5,
+        "normal" => 100.0,
+        "semi-expanded" => 112.5,
+        "expanded" => 125.0,
+        "extra-expanded" => 150.0,
+        "ultra-expanded" => 200.0,
+        _ => return None,
+    })
+}
+
+fn font_stretch(tokens: &[Token], units: &Units) -> Option<f32> {
+    match tokens {
+        [Token::Ident(word)] => font_stretch_keyword(word),
+        [Token::Percent(pct)] => (*pct >= 0.0).then(|| pct.clamp(0.0, 1000.0)),
+        _ => {
+            if tokens.iter().any(|tok| matches!(tok, Token::Number(_)))
+                && !tokens.iter().any(|tok| matches!(tok, Token::Function(_)))
+            {
+                return None;
+            }
+            number_or_percent(tokens, units)
+                .filter(|&v| v >= 0.0)
+                .map(|v| (v * 100.0).clamp(0.0, 1000.0))
+        }
+    }
+}
+
+fn mupdf_leading(tokens: &[Token], units: &Units) -> Option<Leading> {
+    if let [Token::Ident(word)] = tokens {
+        match word.to_ascii_lowercase().as_str() {
+            "auto" => return Some(Leading::Auto),
+            "exact" | "none" | "font" => return Some(Leading::Exact),
+            _ => {}
+        }
+    }
+    line_height(tokens, units).map(Leading::Height)
+}
 
 fn font_style(tokens: &[Token], units: &Units) -> Option<FontStyle> {
     match split_spaces(tokens).as_slice() {
@@ -2366,6 +2431,7 @@ mod tests {
             "columns",
             "gap",
             "text-decoration",
+            "text-stroke",
             "list-style",
             "flex-flow",
             "flex",

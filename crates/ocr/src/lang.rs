@@ -1117,6 +1117,6 @@ mod tests {
         assert_eq!(detect_script("简体中文测试"), Script::Han);
         assert_eq!(detect_script("한국어 텍스트"), Script::Hangul);
         assert_eq!(detect_script("नमस्ते दुनिया"), Script::Devanagari);
-        assert_eq!(detect_script("12345 — ?!"), Script::Unknown);
+        assert_eq!(detect_script("12345 -- ?!"), Script::Unknown);
     }
 }

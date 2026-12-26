@@ -663,3 +663,21 @@ reflow-mobi-600x800-18	10	raster	draw -q -r 72 -W 600 -H 800 -S 18 -F pam -o {ou
 reflow-mobi-text	10	text	draw -q -F txt -o {out} {files}/formats.mobi
 run-geometry	11	text	run {parity}/probe/run.js
 ocr-zlib-manual	12	text	draw -q -r 300 -F ocr.txt -o {out} {files}/zlib-manual.pdf 1
+ext-pages-pdfjs-basicapi	2	text	pages {files}/pdfjs/basicapi.pdf
+ext-draw-150-pdfjs-basicapi	5	raster	draw -q -r 150 -F pam -o {out} {files}/pdfjs/basicapi.pdf 1
+ext-txt-pdfjs-basicapi	6	text	draw -q -F txt -o {out} {files}/pdfjs/basicapi.pdf 1
+ext-draw-150-pdfjs-shading	5	raster	draw -q -r 150 -F pam -o {out} {files}/pdfjs/ShowText-ShadingPattern.pdf 1
+ext-draw-150-pdfjs-alphatrans	5	raster	draw -q -r 150 -F pam -o {out} {files}/pdfjs/alphatrans.pdf 1
+ext-draw-150-pdfjs-blendmode	5	raster	draw -q -r 150 -F pam -o {out} {files}/pdfjs/blendmode.pdf 1
+ext-draw-150-pdfjs-type3	5	raster	draw -q -r 150 -F pam -o {out} {files}/pdfjs/Type3WordSpacing.pdf 1
+ext-draw-150-pdfjs-cjk	5	raster	draw -q -r 150 -F pam -o {out} {files}/pdfjs/XiaoBiaoSong.pdf 1
+ext-draw-150-pdfjs-jbig2	5	raster	draw -q -r 150 -F pam -o {out} {files}/pdfjs/perf_codecs_jbig2.pdf 1
+ext-draw-150-pdfjs-jpx	5	raster	draw -q -r 150 -F pam -o {out} {files}/pdfjs/jpx_subsampling.pdf 1
+ext-draw-150-pdfjs-rotated	5	raster	draw -q -r 150 -F pam -o {out} {files}/pdfjs/rotated.pdf 1
+ext-draw-150-pdfjs-ocg	5	raster	draw -q -r 150 -F pam -o {out} {files}/pdfjs/hidden_oc_form_cm.pdf 1
+ext-pages-qpdf-linearized	2	text	pages {files}/qpdf/c-linearized.pdf
+ext-draw-150-verapdf-pdfa2b	5	raster	draw -q -r 150 -F pam -o {out} {files}/verapdf/pdfa2b-6-2-10-t01-pass-a.pdf 1
+ext-draw-150-w3c-svg	9	raster	draw -q -r 150 -F pam -o {out} {files}/svg/w3c-shape.svg 1
+ext-draw-150-tika-xps	9	raster	draw -q -r 150 -F pam -o {out} {files}/xps/testXLSX.xps 1
+ext-txt-tika-epub3	10	text	draw -q -F txt -o {out} {files}/epub/testEPUB.epub
+ext-txt-tika-html	10	text	draw -q -F txt -o {out} {files}/html/testHTML.html

@@ -6,7 +6,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rupdf::{Conformance, Document, OpenOptions, RenderConfig, validate_pdf_detailed};
+use rupdf::{
+    Conformance, Document, OpenOptions, PdfALevel, PdfUaLevel, RenderConfig, validate_pdf_detailed,
+};
 use rupdf_color::ColorSpaceKind;
 use rupdf_core::{CancelToken, Point, Rect};
 use rupdf_display::{Layout, MetadataKey};
@@ -357,6 +359,11 @@ fn register_document(runtime: &mut Runtime, state: SharedScriptState) -> Result<
         })
         .method("isPDF", 0, |this, _, _| {
             Ok(Value::Bool(this.doc.borrow().pdf_file().is_some()))
+        })
+        .method("validate", 1, |this, scope, args| {
+            let target = parse_js_conformance(scope, arg(args, 0))?;
+            let doc = this.doc.borrow();
+            validate_doc_to_js(scope, &doc, target)
         })
         .method("asPDF", 0, |this, scope, _| {
             let Some(file) = this.doc.borrow().pdf_file().cloned() else {
@@ -1107,18 +1114,10 @@ fn register_pdf_document(
             )?;
             Ok(Value::Object(obj))
         })
-        .method("validate", 0, |this, scope, _| {
+        .method("validate", 1, |this, scope, args| {
+            let target = parse_js_conformance(scope, arg(args, 0))?;
             let doc = this.0.borrow().snapshot_doc();
-            let rep = validate_pdf_detailed(&doc, Conformance::default())
-                .map_err(|err| ScriptError::error(err.to_string()))?;
-            let obj = scope.object()?;
-            scope.set(&obj, "valid", &Value::Bool(rep.is_valid()))?;
-            scope.set(
-                &obj,
-                "violationCount",
-                &Value::Number(rep.conformance.violations.len() as f64),
-            )?;
-            Ok(Value::Object(obj))
+            validate_doc_to_js(scope, &doc, target)
         })
         .method("save", 2, |this, scope, args| {
             let path = val_to_string(scope, arg(args, 0))?;
@@ -1165,16 +1164,30 @@ fn parse_pdf_save_options(scope: &mut Scope<'_>, v: &Value) -> Result<WriteOptio
     for raw in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let (key, val) = raw.split_once('=').unwrap_or((raw, ""));
         match key.to_ascii_lowercase().as_str() {
-            "compress" | "compress-images" | "compress-fonts" => {
+            "compress" => {
                 opts.streams = StreamMode::Compress;
+            }
+            "compress-images" => {
+                opts.streams = StreamMode::Compress;
+                opts.compress_images = Some(val.is_empty() || val != "no");
+            }
+            "compress-fonts" => {
+                opts.streams = StreamMode::Compress;
+                opts.compress_fonts = Some(val.is_empty() || val != "no");
             }
             "decompress" => opts.streams = StreamMode::Decompress,
             "ascii" => opts.ascii = true,
             "pretty" => opts.pretty = true,
             "linear" | "linearize" => opts.linearize = true,
-            "incremental" => opts.mode = WriteMode::Incremental,
+            "incremental" => {
+                opts.mode = if val.eq_ignore_ascii_case("no") {
+                    WriteMode::Snapshot
+                } else {
+                    WriteMode::Incremental
+                };
+            }
             "snapshot" => opts.mode = WriteMode::Snapshot,
-            "objstms" | "object-streams" => opts.object_streams = true,
+            "objstms" | "object-streams" => opts.object_streams = val.is_empty() || val != "no",
             "garbage" => {
                 let level = val.parse::<u8>().unwrap_or(1);
                 opts.garbage = match level {
@@ -1189,6 +1202,140 @@ fn parse_pdf_save_options(scope: &mut Scope<'_>, v: &Value) -> Result<WriteOptio
         }
     }
     Ok(opts)
+}
+
+/// Global `validate(doc, level?)` implementation supporting both `PDFDocument` and `Document`.
+pub(crate) fn js_validate_global(
+    scope: &mut Scope<'_>,
+    args: &[Value],
+) -> Result<Value, ScriptError> {
+    let Value::Object(doc_obj) = arg(args, 0) else {
+        return Err(ScriptError::type_error(
+            "validate(doc, level?) requires a PDFDocument or Document",
+        ));
+    };
+    let snapshot = if let Some(pdf_doc) = scope.host_value::<JsPdfDocument>(doc_obj) {
+        pdf_doc.0.borrow().snapshot_doc()
+    } else if let Some(gen_doc) = scope.host_value::<JsDocument>(doc_obj) {
+        gen_doc.doc.borrow().clone()
+    } else {
+        return Err(ScriptError::type_error(
+            "validate(doc, level?) requires a PDFDocument or Document",
+        ));
+    };
+    let target = parse_js_conformance(scope, arg(args, 1))?;
+    validate_doc_to_js(scope, &snapshot, target)
+}
+
+fn parse_js_conformance(scope: &mut Scope<'_>, v: &Value) -> Result<Conformance, ScriptError> {
+    let mut target = Conformance::default();
+    match v {
+        Value::Undefined | Value::Null => Ok(target),
+        Value::Object(obj) => {
+            let pdfa_val = scope.get(obj, "pdfa")?;
+            if !pdfa_val.is_nullish() {
+                let s = val_to_string(scope, &pdfa_val)?;
+                apply_conformance_token(&mut target, &s)?;
+            }
+            let pdfua_val = scope.get(obj, "pdfua")?;
+            if !pdfua_val.is_nullish() {
+                let s = val_to_string(scope, &pdfua_val)?;
+                let normalized = match s.trim().to_ascii_lowercase().as_str() {
+                    "1" => "pdfua-1".to_owned(),
+                    "2" => "pdfua-2".to_owned(),
+                    other => other.to_owned(),
+                };
+                apply_conformance_token(&mut target, &normalized)?;
+            }
+            Ok(target)
+        }
+        other => {
+            let raw = val_to_string(scope, other)?;
+            for tok in raw
+                .split([',', '+', ' '])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                apply_conformance_token(&mut target, tok)?;
+            }
+            Ok(target)
+        }
+    }
+}
+
+fn apply_conformance_token(target: &mut Conformance, tok: &str) -> Result<(), ScriptError> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "" | "pdf" | "syntax" | "none" | "default" => {}
+        "1b" | "a-1b" | "pdfa-1b" | "pdf/a-1b" => target.pdf_a = Some(PdfALevel::A1b),
+        "2b" | "a-2b" | "pdfa-2b" | "pdf/a-2b" => target.pdf_a = Some(PdfALevel::A2b),
+        "2u" | "a-2u" | "pdfa-2u" | "pdf/a-2u" => target.pdf_a = Some(PdfALevel::A2u),
+        "3b" | "a-3b" | "pdfa-3b" | "pdf/a-3b" => target.pdf_a = Some(PdfALevel::A3b),
+        "4" | "a-4" | "pdfa-4" | "pdf/a-4" => target.pdf_a = Some(PdfALevel::A4),
+        "4f" | "a-4f" | "pdfa-4f" | "pdf/a-4f" => target.pdf_a = Some(PdfALevel::A4f),
+        "ua-1" | "ua1" | "pdfua-1" | "pdf/ua-1" => target.pdf_ua = Some(PdfUaLevel::Ua1),
+        "ua-2" | "ua2" | "pdfua-2" | "pdf/ua-2" => target.pdf_ua = Some(PdfUaLevel::Ua2),
+        other => {
+            return Err(ScriptError::range_error(format!(
+                "unknown conformance profile {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_doc_to_js(
+    scope: &mut Scope<'_>,
+    doc: &Document,
+    target: Conformance,
+) -> Result<Value, ScriptError> {
+    let rep =
+        validate_pdf_detailed(doc, target).map_err(|err| ScriptError::error(err.to_string()))?;
+    let obj = scope.object()?;
+    scope.set(&obj, "valid", &Value::Bool(rep.is_valid()))?;
+    scope.set(
+        &obj,
+        "conformance",
+        &Value::String(rep.conformance.conformance.to_string()),
+    )?;
+    scope.set(
+        &obj,
+        "violationCount",
+        &Value::Number(rep.conformance.violations.len() as f64),
+    )?;
+    scope.set(
+        &obj,
+        "syntaxProblemCount",
+        &Value::Number(rep.syntax.problems.len() as f64),
+    )?;
+
+    let mut violations = Vec::with_capacity(rep.conformance.violations.len());
+    for v in &rep.conformance.violations {
+        let entry = scope.object()?;
+        scope.set(&entry, "standard", &Value::String(v.standard.to_owned()))?;
+        scope.set(&entry, "clause", &Value::String(v.clause.to_owned()))?;
+        scope.set(&entry, "message", &Value::String(v.message.clone()))?;
+        let obj_val = v.object.map_or(Value::Null, |id| {
+            Value::String(format!("{} {} R", id.number, id.generation))
+        });
+        scope.set(&entry, "object", &obj_val)?;
+        violations.push(Value::Object(entry));
+    }
+    scope.set(&obj, "violations", &Value::Array(violations))?;
+
+    let mut syntax_problems = Vec::with_capacity(rep.syntax.problems.len());
+    for p in &rep.syntax.problems {
+        let entry = scope.object()?;
+        scope.set(&entry, "message", &Value::String(p.message.clone()))?;
+        scope.set(&entry, "isFixed", &Value::Bool(p.is_fixed))?;
+        let obj_val = p.object.map_or(Value::Null, |id| {
+            Value::String(format!("{} {} R", id.number, id.generation))
+        });
+        scope.set(&entry, "object", &obj_val)?;
+        syntax_problems.push(Value::Object(entry));
+    }
+    scope.set(&obj, "syntaxProblems", &Value::Array(syntax_problems))?;
+
+    Ok(Value::Object(obj))
 }
 
 fn register_pdf_object(runtime: &mut Runtime) -> Result<(), ScriptError> {

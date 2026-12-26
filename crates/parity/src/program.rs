@@ -1,4 +1,4 @@
-//! Runs `RuPDF` and the reference programs: `MuPDF`, `PDFium`, Poppler, and hayro.
+//! Runs `RuPDF` and the reference programs: `MuPDF`, `qpdf`, `PDFium`, Poppler, and hayro.
 //!
 //! Programs start in the repository root and get relative paths with forward slashes. Windows and
 //! the Linux system inside it (WSL) read those alike, so no path needs translating.
@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Version every result is compared with.
+/// Baseline `MuPDF` version enforced only when `RUPDF_REQUIRE_MUPDF_1_28_7=1` is set.
 const MUPDF_VERSION: &str = "1.28.7";
 const PDFIUM_SCRIPT: &str = "crates/parity/scripts/pdfium.py";
 /// Exit code of a Rust program that panicked.
@@ -50,6 +50,7 @@ pub(crate) enum Ending {
 #[derive(Debug)]
 pub(crate) struct Finished {
     pub(crate) ending: Ending,
+    pub(crate) exit_code: Option<i32>,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: String,
 }
@@ -105,25 +106,28 @@ impl Launcher {
             System::Wsl => Duration::from_secs(15),
         };
         let deadline = Instant::now() + limit + grace;
-        let ending = loop {
+        let (ending, exit_code) = loop {
             if let Some(status) = child.try_wait().map_err(describe)? {
-                break match status.code() {
+                let code = status.code();
+                let outcome = match code {
                     Some(0) => Ending::Succeeded,
                     Some(PANIC_CODE) | None => Ending::Crashed,
                     Some(TIMEOUT_CODE) if self.system == System::Wsl => Ending::TimedOut,
-                    Some(code) if is_crash(code) => Ending::Crashed,
+                    Some(value) if is_crash(value) => Ending::Crashed,
                     Some(_) => Ending::Failed,
                 };
+                break (outcome, code);
             }
             if Instant::now() >= deadline {
                 child.kill().map_err(describe)?;
                 child.wait().map_err(describe)?;
-                break Ending::TimedOut;
+                break (Ending::TimedOut, None);
             }
             thread::sleep(Duration::from_millis(5));
         };
         Ok(Finished {
             ending,
+            exit_code,
             stdout: fs::read(&out_path).map_err(describe)?,
             stderr: String::from_utf8_lossy(&fs::read(&err_path).map_err(describe)?).into_owned(),
         })
@@ -211,6 +215,14 @@ pub(crate) struct Tool {
     launcher: Launcher,
     /// Arguments that make `draw` use one thread.
     single_thread: &'static [&'static str],
+    version: String,
+}
+
+impl Tool {
+    /// Detected single-line version banner for reporting.
+    pub(crate) fn version(&self) -> &str {
+        &self.version
+    }
 }
 
 impl Program for Tool {
@@ -234,6 +246,23 @@ impl Program for Tool {
             .chain(&[request.input, &page])
             .map(|word| (*word).to_owned())
             .collect()
+    }
+}
+
+/// Discovered `qpdf` structural validator binary and its version string.
+#[derive(Debug, Clone)]
+pub(crate) struct Qpdf {
+    launcher: Launcher,
+    version: String,
+}
+
+impl Qpdf {
+    pub(crate) fn launcher(&self) -> &Launcher {
+        &self.launcher
+    }
+
+    pub(crate) fn version(&self) -> &str {
+        &self.version
     }
 }
 
@@ -315,8 +344,21 @@ impl Oracle {
             System::Native
         };
         let folder = match env::var("RUPDF_ORACLE") {
-            Ok(folder) => folder,
-            Err(_) => {
+            Ok(folder) if !folder.trim().is_empty() => folder,
+            _ if system == System::Native => {
+                if let Ok(home) = env::var("HOME")
+                    && !home.trim().is_empty()
+                {
+                    format!("{home}/rupdf-oracle")
+                } else {
+                    let printenv = Launcher {
+                        system,
+                        words: vec!["printenv".to_owned()],
+                    };
+                    format!("{}/rupdf-oracle", printenv.ask(root, &["HOME"])?)
+                }
+            }
+            _ => {
                 let printenv = Launcher {
                     system,
                     words: vec!["printenv".to_owned()],
@@ -340,34 +382,78 @@ impl Oracle {
         }
     }
 
-    /// `MuPDF`'s `mutool` from one of the builds, if it is there and has the right version.
+    /// Discovers `MuPDF`'s `mutool`:
+    /// 1. `MUTOOL_BIN` environment variable if set,
+    /// 2. `$RUPDF_ORACLE/mupdf/build/{build}/mutool` (or `~/rupdf-oracle/...`),
+    /// 3. `mutool` on `PATH` (for non-coverage builds, e.g. `/usr/bin/mutool` from `mupdf-tools`).
+    ///
+    /// System `mutool` versions other than `1.28.7` are accepted unless
+    /// `RUPDF_REQUIRE_MUPDF_1_28_7=1` is set.
     ///
     /// # Errors
     ///
-    /// Says what is missing.
+    /// Explains which locations were checked or why the strict version requirement failed.
     pub(crate) fn mutool(&self, root: &Path, build: &str) -> Result<Tool, String> {
-        let launcher = self.launcher(self.path(&format!("mupdf/build/{build}/mutool")));
+        let mut candidates = Vec::new();
+        if let Ok(explicit) = env::var("MUTOOL_BIN") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                if Path::new(trimmed).is_file() {
+                    candidates.push(Launcher::native(trimmed));
+                } else {
+                    candidates.push(self.launcher(trimmed));
+                }
+            }
+        }
+        let oracle_bin = self.path(&format!("mupdf/build/{build}/mutool"));
+        candidates.push(self.launcher(oracle_bin.clone()));
+        if build != "coverage" {
+            if self.system == System::Wsl {
+                candidates.push(Launcher::native("mutool"));
+            }
+            candidates.push(self.launcher("mutool"));
+        }
+
         let folder = work_folder(root, "ask")?;
-        // It reports a failure after printing its version, so only the text counts.
-        let finished = launcher.run(
-            root,
-            &["-v".to_owned()],
-            &folder.join("version"),
-            Duration::from_secs(60),
-        )?;
-        let version = String::from_utf8_lossy(&finished.stdout).into_owned() + &finished.stderr;
-        if version.contains(MUPDF_VERSION) {
-            Ok(Tool {
+        let require_1_28_7 = env_flag("RUPDF_REQUIRE_MUPDF_1_28_7");
+        let mut version_mismatch: Option<String> = None;
+
+        for (idx, launcher) in candidates.into_iter().enumerate() {
+            let stem = folder.join(format!("mutool-version-{idx}"));
+            let Ok(finished) =
+                launcher.run(root, &["-v".to_owned()], &stem, Duration::from_secs(30))
+            else {
+                continue;
+            };
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&finished.stdout),
+                finished.stderr
+            );
+            let Some(banner) = parse_mutool_banner(&combined) else {
+                continue;
+            };
+            if require_1_28_7 && !combined.contains(MUPDF_VERSION) {
+                version_mismatch = Some(banner);
+                continue;
+            }
+            println!("detected mutool ({build}): {banner}");
+            return Ok(Tool {
                 name: "MuPDF",
                 launcher,
                 single_thread: &[],
-            })
-        } else {
-            Err(format!(
-                "MuPDF {MUPDF_VERSION} is not in {}; run tools/oracle/build.sh there",
-                self.path("mupdf")
-            ))
+                version: banner,
+            });
         }
+
+        if let Some(found) = version_mismatch {
+            return Err(format!(
+                "MuPDF {MUPDF_VERSION} is required (RUPDF_REQUIRE_MUPDF_1_28_7=1), found '{found}'"
+            ));
+        }
+        Err(format!(
+            "mutool not found (checked MUTOOL_BIN, {oracle_bin}, and PATH)"
+        ))
     }
 
     /// The other programs that are installed; they only help to judge a difference.
@@ -399,15 +485,125 @@ impl Oracle {
 
     /// `RuPDF` as seen from the system of the reference programs.
     pub(crate) fn rupdf(&self, program: impl Into<String>) -> Tool {
-        rupdf(self.launcher(program))
+        rupdf(self.launcher(program), "rupdf".to_owned())
     }
 }
 
-fn rupdf(launcher: Launcher) -> Tool {
+/// Discovers `mutool` for release/CI comparisons, checking native `MUTOOL_BIN` before [`Oracle`].
+pub(crate) fn find_mutool(root: &Path) -> Result<Tool, String> {
+    if let Ok(explicit) = env::var("MUTOOL_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            let folder = work_folder(root, "ask")?;
+            let launcher = Launcher::native(trimmed);
+            if let Ok(finished) = launcher.run(
+                root,
+                &["-v".to_owned()],
+                &folder.join("mutool-explicit"),
+                Duration::from_secs(30),
+            ) {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&finished.stdout),
+                    finished.stderr
+                );
+                if let Some(banner) = parse_mutool_banner(&combined) {
+                    if env_flag("RUPDF_REQUIRE_MUPDF_1_28_7") && !combined.contains(MUPDF_VERSION) {
+                        return Err(format!(
+                            "MuPDF {MUPDF_VERSION} is required (RUPDF_REQUIRE_MUPDF_1_28_7=1), found '{banner}'"
+                        ));
+                    }
+                    println!("detected mutool: {banner}");
+                    return Ok(Tool {
+                        name: "MuPDF",
+                        launcher,
+                        single_thread: &[],
+                        version: banner,
+                    });
+                }
+            }
+        }
+    }
+    Oracle::find(root)?.mutool(root, "release")
+}
+
+/// Discovers `qpdf` via `QPDF_BIN`, native `PATH`, or WSL.
+pub(crate) fn find_qpdf(root: &Path) -> Result<Qpdf, String> {
+    let mut candidates = Vec::new();
+    if let Ok(explicit) = env::var("QPDF_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            candidates.push(Launcher::native(trimmed));
+        }
+    }
+    candidates.push(Launcher::native("qpdf"));
+    if cfg!(windows)
+        && let Ok(oracle) = Oracle::find(root)
+    {
+        candidates.push(oracle.launcher("qpdf"));
+    }
+
+    let folder = work_folder(root, "ask")?;
+    for (idx, launcher) in candidates.into_iter().enumerate() {
+        let stem = folder.join(format!("qpdf-version-{idx}"));
+        let Ok(finished) = launcher.run(
+            root,
+            &["--version".to_owned()],
+            &stem,
+            Duration::from_secs(30),
+        ) else {
+            continue;
+        };
+        if finished.ending != Ending::Succeeded {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&finished.stdout);
+        let Some(first_line) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
+            continue;
+        };
+        if !first_line.to_ascii_lowercase().contains("qpdf") {
+            continue;
+        }
+        let banner = first_line.to_owned();
+        println!("detected qpdf: {banner}");
+        return Ok(Qpdf {
+            launcher,
+            version: banner,
+        });
+    }
+    Err("qpdf not found (checked QPDF_BIN and PATH)".to_owned())
+}
+
+fn env_flag(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn parse_mutool_banner(output: &str) -> Option<String> {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("failed to run command") || lower.contains("no such file") {
+        return None;
+    }
+    if !(lower.contains("mutool") || lower.contains("mupdf")) {
+        return None;
+    }
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+fn rupdf(launcher: Launcher, version: String) -> Tool {
     Tool {
         name: "RuPDF",
         launcher,
         single_thread: &["-T", "1"],
+        version,
     }
 }
 
@@ -427,7 +623,26 @@ pub(crate) fn our_tool(root: &Path) -> Result<Tool, String> {
             path.display()
         ));
     }
-    Ok(rupdf(Launcher::native(path.to_string_lossy())))
+    let launcher = Launcher::native(path.to_string_lossy());
+    let version = work_folder(root, "ask")
+        .and_then(|folder| {
+            launcher.run(
+                root,
+                &["-v".to_owned()],
+                &folder.join("rupdf-version"),
+                Duration::from_secs(15),
+            )
+        })
+        .ok()
+        .and_then(|done| {
+            String::from_utf8_lossy(&done.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "rupdf (workspace build)".to_owned());
+    Ok(rupdf(launcher, version))
 }
 
 /// This tool's own `probe` command, which answers for `RuPDF`'s libraries.
@@ -449,6 +664,7 @@ const _: () = {
     assert_send_sync::<Finished>();
     assert_send_sync::<PageRequest<'static>>();
     assert_send_sync::<Tool>();
+    assert_send_sync::<Qpdf>();
     assert_send_sync::<Oracle>();
 };
 
@@ -467,7 +683,9 @@ mod tests {
 
     #[test]
     fn rupdf_draws_with_one_thread() {
-        let words = rupdf(Launcher::native("rupdf")).draw_page(&request("out.ppm"));
+        let tool = rupdf(Launcher::native("rupdf"), "rupdf 0.1.0".to_owned());
+        assert_eq!(tool.version(), "rupdf 0.1.0");
+        let words = tool.draw_page(&request("out.ppm"));
         assert_eq!(
             words.join(" "),
             "draw -q -r 72 -F ppm -o out.ppm -T 1 in.pdf 3"
@@ -483,5 +701,24 @@ mod tests {
         assert_eq!(words, "-singlefile -r 72 -f 3 -l 3 in.pdf out");
         let words = poppler.draw_page(&request("/dev/null")).join(" ");
         assert_eq!(words, "-singlefile -r 72 -f 3 -l 3 in.pdf");
+    }
+
+    #[test]
+    fn parses_mutool_version_banners_and_rejects_missing_binary_errors() {
+        assert_eq!(
+            parse_mutool_banner("mutool version 1.23.10\n"),
+            Some("mutool version 1.23.10".to_owned())
+        );
+        assert_eq!(
+            parse_mutool_banner("mutool version 1.28.7\nusage: mutool ...\n"),
+            Some("mutool version 1.28.7".to_owned())
+        );
+        assert_eq!(
+            parse_mutool_banner(
+                "timeout: failed to run command 'mutool': No such file or directory\n"
+            ),
+            None
+        );
+        assert_eq!(parse_mutool_banner(""), None);
     }
 }

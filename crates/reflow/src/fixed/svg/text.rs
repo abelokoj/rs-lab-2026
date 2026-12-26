@@ -650,11 +650,63 @@ impl<'a> Painter<'a> {
 
     fn shape_piece(&mut self, piece: &Piece<'_>, language: Option<&str>, items: &mut Vec<Item>) {
         let style = piece.style;
-        let size = style.font_size;
+        if self.has_ranged_faces() {
+            let mut sub_pieces: Vec<((usize, usize), usize, usize, Option<Font>)> = Vec::new();
+            for (char_idx, (byte_offset, c)) in piece.text.char_indices().enumerate() {
+                let byte_end = byte_offset + c.len_utf8();
+                let font = match sub_pieces.last() {
+                    Some((_, _, _, prev)) if c.is_whitespace() => prev.clone(),
+                    _ => self.font_for_char(style, c),
+                };
+                let same_font = sub_pieces.last().is_some_and(|(_, _, _, prev)| {
+                    prev.as_ref().map(Font::id) == font.as_ref().map(Font::id)
+                });
+                if let Some((bytes, _, char_end, _)) = sub_pieces.last_mut()
+                    && same_font
+                {
+                    bytes.1 = byte_end;
+                    *char_end = char_idx + 1;
+                } else {
+                    sub_pieces.push(((byte_offset, byte_end), char_idx, char_idx + 1, font));
+                }
+            }
+            if piece.direction == ShapeDirection::RightToLeft {
+                sub_pieces.reverse();
+            }
+            for ((byte_start, byte_end), char_start, char_end, font) in sub_pieces {
+                let Some(font) = font else {
+                    self.warn("there is no font for text");
+                    continue;
+                };
+                let sub = Piece {
+                    text: &piece.text[byte_start..byte_end],
+                    chars: piece.chars.get(char_start..char_end).unwrap_or_default(),
+                    start: piece.start + char_start,
+                    style: piece.style,
+                    level: piece.level,
+                    layout: piece.layout,
+                    direction: piece.direction,
+                };
+                self.shape_piece_with_font(&sub, &font, language, items);
+            }
+            return;
+        }
         let Some(font) = self.font(style, piece.text) else {
             self.warn("there is no font for text");
             return;
         };
+        self.shape_piece_with_font(piece, &font, language, items);
+    }
+
+    fn shape_piece_with_font(
+        &mut self,
+        piece: &Piece<'_>,
+        font: &Font,
+        language: Option<&str>,
+        items: &mut Vec<Item>,
+    ) {
+        let style = piece.style;
+        let size = style.font_size;
         // Joined letters could not be spaced or moved one by one.
         let is_loose =
             style.letter_spacing != 0.0 || piece.chars.iter().skip(1).any(|char| char.is_moved());
@@ -681,7 +733,7 @@ impl<'a> Painter<'a> {
             },
         };
         let library = Arc::clone(&self.options.fonts);
-        let mut runs = shape_with_fallback(&library, &font, piece.text, &options, &query(style));
+        let mut runs = shape_with_fallback(&library, font, piece.text, &options, &query(style));
         if piece.direction == ShapeDirection::RightToLeft {
             runs.reverse();
         }
@@ -743,6 +795,32 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn has_ranged_faces(&self) -> bool {
+        self.font_faces()
+            .iter()
+            .any(|face| !face.unicode_range.is_empty())
+    }
+
+    fn imitate_font(style: &Style, font: Font) -> Font {
+        let is_thin = style.weight >= BOLD && !font.is_bold();
+        let is_upright = style.is_italic && !font.is_italic();
+        if !is_thin && !is_upright {
+            return font;
+        }
+        font.with_synthetic(SyntheticStyle {
+            embolden: if is_thin {
+                SyntheticStyle::BOLD_STRENGTH
+            } else {
+                0.0
+            },
+            slant: if is_upright {
+                SyntheticStyle::ITALIC_SLANT
+            } else {
+                0.0
+            },
+        })
+    }
+
     /// Finds the font for a style.
     fn font(&mut self, style: &Style, sample: &str) -> Option<Font> {
         let key = (Rc::clone(&style.families), style.weight, style.is_italic);
@@ -751,29 +829,45 @@ impl<'a> Painter<'a> {
         {
             return known.clone();
         }
-        let font = self.find_font(style, sample).map(|font| {
-            let is_thin = style.weight >= BOLD && !font.is_bold();
-            let is_upright = style.is_italic && !font.is_italic();
-            if !is_thin && !is_upright {
-                return font;
-            }
-            font.with_synthetic(SyntheticStyle {
-                embolden: if is_thin {
-                    SyntheticStyle::BOLD_STRENGTH
-                } else {
-                    0.0
-                },
-                slant: if is_upright {
-                    SyntheticStyle::ITALIC_SLANT
-                } else {
-                    0.0
-                },
-            })
-        });
+        let font = self
+            .find_font(style, sample)
+            .map(|font| Self::imitate_font(style, font));
         if font.is_some() {
             self.fonts.known.insert(key, font.clone());
         }
         font
+    }
+
+    fn font_for_char(&mut self, style: &Style, c: char) -> Option<Font> {
+        let library = Arc::clone(&self.options.fonts);
+        let query = query(style);
+        let fallback = || {
+            library
+                .fallback(c, &query)
+                .or_else(|| library.fallback('a', &query))
+        };
+        for family in &*style.families {
+            let found = match family {
+                Family::Named(name) => {
+                    let has_named_face = self
+                        .font_faces()
+                        .iter()
+                        .any(|face| face.family.eq_ignore_ascii_case(name));
+                    if has_named_face {
+                        self.own_face(name, style, Some(c))
+                    } else {
+                        library
+                            .find(name, &query)
+                            .filter(|font| font.glyph_for_char(c).is_some())
+                    }
+                }
+                Family::Serif | Family::SansSerif | Family::Monospace => fallback(),
+            };
+            if let Some(font) = found {
+                return Some(Self::imitate_font(style, font));
+            }
+        }
+        fallback().map(|font| Self::imitate_font(style, font))
     }
 
     fn find_font(&mut self, style: &Style, sample: &str) -> Option<Font> {
@@ -787,7 +881,7 @@ impl<'a> Painter<'a> {
         for family in &*style.families {
             let found = match family {
                 Family::Named(name) => self
-                    .own_face(name, style)
+                    .own_face(name, style, None)
                     .or_else(|| library.find(name, &query)),
                 Family::Serif | Family::SansSerif | Family::Monospace => fallback(),
             };
@@ -799,13 +893,15 @@ impl<'a> Painter<'a> {
     }
 
     /// Finds a font that a style sheet of the drawing brings along.
-    fn own_face(&mut self, name: &str, style: &Style) -> Option<Font> {
+    fn own_face(&mut self, name: &str, style: &Style, target: Option<char>) -> Option<Font> {
         let weight = f32::from(style.weight);
         let mut candidates: Vec<(usize, bool, f32)> = self
             .font_faces()
             .iter()
             .enumerate()
-            .filter(|(_, face)| face.family.eq_ignore_ascii_case(name))
+            .filter(|(_, face)| {
+                face.family.eq_ignore_ascii_case(name) && target.is_none_or(|c| face.covers_char(c))
+            })
             .map(|(number, face)| {
                 let distance = (face.weight.0 - weight)
                     .max(weight - face.weight.1)
@@ -814,9 +910,10 @@ impl<'a> Painter<'a> {
             })
             .collect();
         candidates.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)));
-        candidates
-            .into_iter()
-            .find_map(|(number, ..)| self.load_face(number))
+        candidates.into_iter().find_map(|(number, ..)| {
+            self.load_face(number)
+                .filter(|font| target.is_none_or(|c| font.glyph_for_char(c).is_some()))
+        })
     }
 
     fn load_face(&mut self, number: usize) -> Option<Font> {

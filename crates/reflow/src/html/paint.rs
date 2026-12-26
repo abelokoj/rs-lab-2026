@@ -742,12 +742,26 @@ impl<'p> Painter<'p> {
     /// Draws text with its shadows.
     fn text(&mut self, text: &Arc<Text>, style: &Style, turn: Matrix, page: Matrix) {
         let transform = turn.concat(page);
+        let stroke = (style.text_stroke_width > 0.0).then(|| {
+            Arc::new(StrokeStyle {
+                width: style.text_stroke_width,
+                ..StrokeStyle::default()
+            })
+        });
         if self.is_mask {
             self.out.push(Event::FillText {
                 text: Arc::clone(text),
                 transform,
                 paint: Paint::gray(0.0),
             });
+            if let Some(stroke) = stroke {
+                self.out.push(Event::StrokeText {
+                    text: Arc::clone(text),
+                    style: stroke,
+                    transform,
+                    paint: Paint::gray(0.0),
+                });
+            }
             return;
         }
         for shadow in style.text_shadow.iter().rev() {
@@ -777,13 +791,29 @@ impl<'p> Painter<'p> {
                 });
             }
         }
-        if style.color.alpha > 0.0 {
+        let fill_color = style.text_fill_color.or_current(style.color);
+        let stroke_color = style.text_stroke_color.or_current(style.color);
+        let mut painted = false;
+        if fill_color.alpha > 0.0 {
             self.out.push(Event::FillText {
                 text: Arc::clone(text),
                 transform,
-                paint: paint(style.color),
+                paint: paint(fill_color),
             });
-        } else {
+            painted = true;
+        }
+        if let Some(stroke) = stroke
+            && stroke_color.alpha > 0.0
+        {
+            self.out.push(Event::StrokeText {
+                text: Arc::clone(text),
+                style: stroke,
+                transform,
+                paint: paint(stroke_color),
+            });
+            painted = true;
+        }
+        if !painted {
             self.out.push(Event::IgnoreText {
                 text: Arc::clone(text),
                 transform,

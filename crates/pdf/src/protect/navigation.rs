@@ -342,13 +342,39 @@ fn attach_target(file: &File, dict: &mut Dict, target: &LinkTarget) -> Result<()
 fn remote_dest_object(target: &LinkTarget) -> Option<Object> {
     match target {
         LinkTarget::Named(name) => Some(PdfString::from_text(name).into()),
-        LinkTarget::Internal(dest) => Some(
-            vec![
-                Object::Int(i64::try_from(dest.page).unwrap_or(0)),
-                Object::name("Fit"),
-            ]
-            .into(),
-        ),
+        LinkTarget::Internal(dest) => {
+            let page = Object::Int(i64::try_from(dest.page).unwrap_or(0));
+            let items: Vec<Object> = match dest.view {
+                DestinationView::Position { x, y, zoom } => vec![
+                    page,
+                    Object::name("XYZ"),
+                    x.map_or(Object::Null, read::number),
+                    y.map_or(Object::Null, read::number),
+                    zoom.map_or(Object::Null, read::number),
+                ],
+                DestinationView::Fit => vec![page, Object::name("Fit")],
+                DestinationView::FitWidth(top) => vec![
+                    page,
+                    Object::name("FitH"),
+                    top.map_or(Object::Null, read::number),
+                ],
+                DestinationView::FitHeight(left) => vec![
+                    page,
+                    Object::name("FitV"),
+                    left.map_or(Object::Null, read::number),
+                ],
+                DestinationView::FitArea(rect) => vec![
+                    page,
+                    Object::name("FitR"),
+                    read::number(rect.x0),
+                    read::number(rect.y0),
+                    read::number(rect.x1),
+                    read::number(rect.y1),
+                ],
+                _ => vec![page, Object::name("Fit")],
+            };
+            Some(items.into())
+        }
         _ => None,
     }
 }

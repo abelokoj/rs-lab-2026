@@ -288,9 +288,11 @@ pub(super) fn apply_metadata(
 }
 
 /// Preserves extension `<rdf:Description>` elements (e.g. PDF/A, PDF/UA, Factur-X/`ZUGFeRD`) from
-/// an existing XMP packet while dropping the core Dublin Core / XMP / PDF / PDFX blocks that
-/// [`build_xmp_packet`] regenerates.
+/// an existing XMP packet while stripping core Dublin Core / XMP / PDF / PDFX properties and
+/// attributes so [`build_xmp_packet`] never emits duplicate XMP tags.
 pub(super) fn extract_preserved_xmp_descriptions(file: &File) -> Vec<String> {
+    use rupdf_core::xml::escape_attribute;
+
     let Object::Stream(xmp) = file.get(&file.root(), "Metadata") else {
         return Vec::new();
     };
@@ -299,35 +301,118 @@ pub(super) fn extract_preserved_xmp_descriptions(file: &File) -> Vec<String> {
     let Some(root) = doc.root() else {
         return Vec::new();
     };
-    let core_prefixes = ["dc:", "xmp:", "pdf:", "pdfx:"];
-    let core_namespaces = [
-        "http://purl.org/dc/elements/1.1/",
-        "http://ns.adobe.com/xap/1.0/",
-        "http://ns.adobe.com/pdf/1.3/",
-        "http://ns.adobe.com/pdfx/1.3/",
-    ];
+
     let mut out = Vec::new();
     for desc in root
         .descendants()
         .filter(|n| n.is_element() && n.local_name() == "Description")
     {
-        let has_extension = desc.attributes().any(|a| {
-            let name = a.name();
-            if name == "rdf:about" || name == "xmlns:rdf" {
-                return false;
+        let mut kept_children = Vec::new();
+        for child in desc.elements() {
+            if !is_stripped_core_xmp_prop(child.name(), child.local_name(), child.namespace()) {
+                kept_children.push(child.to_xml());
+            }
+        }
+
+        let mut kept_regular_attrs: Vec<(&str, &str)> = Vec::new();
+        let mut xmlns_attrs: Vec<(&str, &str)> = Vec::new();
+        let mut about_val = "";
+        for attr in desc.attributes() {
+            let name = attr.name();
+            if name == "rdf:about" || attr.local_name() == "about" {
+                about_val = attr.value();
+                continue;
+            }
+            if name == "xmlns:rdf" {
+                continue;
             }
             if name.starts_with("xmlns:") {
-                return !core_namespaces.contains(&a.value());
+                xmlns_attrs.push((name, attr.value()));
+                continue;
             }
-            !core_prefixes.iter().any(|p| name.starts_with(p))
-        }) || desc
-            .elements()
-            .any(|child| !core_prefixes.iter().any(|p| child.name().starts_with(p)));
-        if has_extension {
-            out.push(desc.to_xml());
+            if !is_stripped_core_xmp_prop(name, attr.local_name(), attr.namespace()) {
+                kept_regular_attrs.push((name, attr.value()));
+            }
         }
+
+        if kept_regular_attrs.is_empty() && kept_children.is_empty() {
+            continue;
+        }
+
+        let mut block = format!(
+            "<rdf:Description rdf:about=\"{}\"",
+            escape_attribute(about_val)
+        );
+        for (xmlns_name, xmlns_uri) in xmlns_attrs {
+            let prefix = xmlns_name.trim_start_matches("xmlns:");
+            let is_core_ns = matches!(
+                xmlns_uri,
+                "http://purl.org/dc/elements/1.1/"
+                    | "http://ns.adobe.com/xap/1.0/"
+                    | "http://ns.adobe.com/pdf/1.3/"
+                    | "http://ns.adobe.com/pdfx/1.3/"
+            );
+            let prefix_colon = format!("{prefix}:");
+            let used = kept_regular_attrs
+                .iter()
+                .any(|(n, _)| n.starts_with(&prefix_colon))
+                || kept_children.iter().any(|xml| xml.contains(&prefix_colon));
+            if !is_core_ns || used {
+                block.push_str(&format!(
+                    " {xmlns_name}=\"{}\"",
+                    escape_attribute(xmlns_uri)
+                ));
+            }
+        }
+        for (attr_name, attr_val) in kept_regular_attrs {
+            block.push_str(&format!(" {attr_name}=\"{}\"", escape_attribute(attr_val)));
+        }
+
+        if kept_children.is_empty() {
+            block.push_str("/>");
+        } else {
+            block.push_str(">\n");
+            for child_xml in kept_children {
+                block.push_str("  ");
+                block.push_str(&child_xml);
+                if !child_xml.ends_with('\n') {
+                    block.push('\n');
+                }
+            }
+            block.push_str("</rdf:Description>");
+        }
+        out.push(block);
     }
     out
+}
+
+fn is_stripped_core_xmp_prop(qname: &str, local: &str, ns: Option<&str>) -> bool {
+    if qname.starts_with("pdfx:") || ns == Some("http://ns.adobe.com/pdfx/1.3/") {
+        return true;
+    }
+    let is_dc = qname.starts_with("dc:") || ns == Some("http://purl.org/dc/elements/1.1/");
+    if is_dc
+        && matches!(
+            local,
+            "title" | "creator" | "description" | "subject" | "format"
+        )
+    {
+        return true;
+    }
+    let is_pdf = qname.starts_with("pdf:") || ns == Some("http://ns.adobe.com/pdf/1.3/");
+    if is_pdf && matches!(local, "Keywords" | "Producer" | "Trapped") {
+        return true;
+    }
+    let is_xmp = qname.starts_with("xmp:") || ns == Some("http://ns.adobe.com/xap/1.0/");
+    if is_xmp
+        && matches!(
+            local,
+            "CreatorTool" | "CreateDate" | "ModifyDate" | "MetadataDate"
+        )
+    {
+        return true;
+    }
+    false
 }
 
 fn build_xmp_packet(metadata: &DocumentMetadata, extra_descriptions: &[String]) -> String {
@@ -555,5 +640,78 @@ mod tests {
         let stripped = strip_metadata(&updated);
         assert!(stripped.get(stripped.trailer(), "Info").is_null());
         assert!(stripped.get(&stripped.root(), "Metadata").is_null());
+    }
+
+    #[test]
+    fn updating_mixed_rdf_description_preserves_extensions_without_duplicate_core_tags() {
+        use crate::syntax::Edit;
+
+        let mixed_xmp = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+        xmlns:dc="http://purl.org/dc/elements/1.1/"
+        xmlns:pdf="http://ns.adobe.com/pdf/1.3/"
+        xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+        xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"
+        pdf:Producer="OldProducer"
+        xmp:CreatorTool="OldTool"
+        xmp:MetadataDate="2020-01-01T00:00:00Z"
+        pdfaid:part="3"
+        pdfaid:conformance="B">
+      <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Old Title</rdf:li></rdf:Alt></dc:title>
+      <dc:creator><rdf:Seq><rdf:li>Old Author</rdf:li></rdf:Seq></dc:creator>
+      <dc:description><rdf:Alt><rdf:li xml:lang="x-default">Old Desc</rdf:li></rdf:Alt></dc:description>
+      <dc:subject><rdf:Bag><rdf:li>oldtag</rdf:li></rdf:Bag></dc:subject>
+      <pdf:Keywords>old, keywords</pdf:Keywords>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+
+        let mut edit = Edit::new(&page_file("", "", ""));
+        let mut xmp_dict = Dict::new();
+        xmp_dict.set("Type", Object::name("Metadata"));
+        xmp_dict.set("Subtype", Object::name("XML"));
+        let xmp_ref = edit.add(Stream::new(xmp_dict, mixed_xmp.to_vec()));
+        edit.update_root(|r| r.set("Metadata", xmp_ref));
+        let base = edit.commit();
+
+        let updated = update_metadata(&base, |meta| {
+            meta.title = Some("New Title".into());
+            meta.producer = Some("NewProducer".into());
+            meta.creator = Some("NewTool".into());
+        });
+
+        let Object::Stream(out_xmp) = updated.get(&updated.root(), "Metadata") else {
+            panic!("missing XMP");
+        };
+        let xml = String::from_utf8(updated.stream_bytes(&out_xmp).data).expect("utf8");
+        assert!(xml.contains("pdfaid:part=\"3\"") && xml.contains("pdfaid:conformance=\"B\""));
+        assert_eq!(
+            xml.matches("dc:title").count(),
+            2,
+            "only one <dc:title>..</dc:title>: {xml}"
+        );
+        assert!(
+            !xml.contains("Old Title"),
+            "stale dc:title must be stripped: {xml}"
+        );
+        assert!(
+            !xml.contains("OldProducer"),
+            "stale pdf:Producer must be stripped: {xml}"
+        );
+        assert!(
+            !xml.contains("OldTool"),
+            "stale xmp:CreatorTool must be stripped: {xml}"
+        );
+        assert!(
+            !xml.contains("MetadataDate"),
+            "stale xmp:MetadataDate must be stripped: {xml}"
+        );
+        assert!(
+            !xml.contains("dc:subject"),
+            "stale dc:subject must be stripped: {xml}"
+        );
     }
 }

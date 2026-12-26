@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::mem;
 use std::num::NonZeroU16;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rupdf_color::{ColorSpace, Converter};
 use rupdf_core::{CancelToken, ColorRgba8, Matrix, Path, Point, Quad, Rect};
@@ -11,7 +11,7 @@ use rupdf_display::{
     Device, DeviceError, DisplayList, Event, Image, MetatextKind, Paint, ReplayOptions, Text,
     TextFont, TextGlyph, TextSpan,
 };
-use rupdf_font::{Font, GlyphMatcher, WritingMode};
+use rupdf_font::{FontLibrary, GlyphMatcher, WritingMode};
 
 use crate::frame::{Frame, overlap, touches};
 use crate::letters::{is_mark, is_private, is_rtl, split_ligature};
@@ -42,6 +42,46 @@ const MAX_VECTORS_CHECKED: usize = 8;
 const VECTOR_GAP: f32 = 1.0;
 /// Copies closer than this, in em, are at the same place.
 const SAME_PLACE: f32 = 0.005;
+
+static BUNDLED_MATCHER: OnceLock<Arc<GlyphMatcher>> = OnceLock::new();
+
+/// Lazily builds a glyph-shape matcher from the 14 bundled standard PDF fonts.
+fn bundled_glyph_matcher() -> &'static Arc<GlyphMatcher> {
+    BUNDLED_MATCHER.get_or_init(|| {
+        let library = FontLibrary::bundled();
+        let mut matcher = GlyphMatcher::new();
+        const LATIN_FONTS: [&str; 12] = [
+            "Helvetica",
+            "Helvetica-Bold",
+            "Helvetica-Oblique",
+            "Helvetica-BoldOblique",
+            "Times-Roman",
+            "Times-Bold",
+            "Times-Italic",
+            "Times-BoldItalic",
+            "Courier",
+            "Courier-Bold",
+            "Courier-Oblique",
+            "Courier-BoldOblique",
+        ];
+        const EXTRA_PUNCTUATION: [char; 19] = [
+            '\u{2013}', '\u{2014}', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201C}', '\u{201D}',
+            '\u{201E}', '\u{2020}', '\u{2021}', '\u{2022}', '\u{2026}', '\u{2030}', '\u{2039}',
+            '\u{203A}', '\u{20AC}', '\u{2122}', '\u{FB01}', '\u{FB02}',
+        ];
+        for name in LATIN_FONTS {
+            if let Some(font) = library.standard14(name) {
+                matcher.add(&font, '!'..='~');
+                matcher.add(&font, '\u{00A1}'..='\u{017F}');
+                matcher.add(&font, EXTRA_PUNCTUATION);
+            }
+        }
+        if let Some(symbol) = library.standard14("Symbol") {
+            matcher.add(&symbol, '\u{0391}'..='\u{03C9}');
+        }
+        Arc::new(matcher)
+    })
+}
 
 /// The current clip.
 #[derive(Debug, Clone, Copy)]
@@ -134,10 +174,13 @@ impl TextDevice {
     /// Creates a device for a page with the given bounds.
     #[must_use]
     pub fn new(bounds: Rect, options: StextOptions) -> Self {
+        let matcher = options
+            .recover_text
+            .then(|| Arc::clone(bundled_glyph_matcher()));
         Self {
             bounds,
             options,
-            matcher: None,
+            matcher,
             cancel: CancelToken::new(),
             scope: Scope {
                 area: Rect::INFINITE,
@@ -530,7 +573,11 @@ impl TextDevice {
         let (TextFont::Font(font), Some(glyph)) = (&span.font, glyph.id) else {
             return None;
         };
-        let matcher = self.matcher.as_deref();
+        let matcher = self.matcher.as_deref().or_else(|| {
+            self.options
+                .recover_text
+                .then(|| bundled_glyph_matcher().as_ref())
+        });
         *self.recovered.entry((font_id, glyph.0)).or_insert_with(|| {
             let stated = if has_private {
                 None
@@ -1157,5 +1204,67 @@ fn is_continued(a: Rect, b: Rect) -> bool {
         near(a.x0, b.x0) && near(a.x1, b.x1) && meet(a.y0, a.y1, b.y0, b.y1)
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FlattenOptions;
+
+    #[test]
+    fn recover_text_option_uses_bundled_glyph_matcher_automatically() {
+        let library = FontLibrary::bundled();
+        let font = library
+            .standard14("Helvetica")
+            .expect("bundled Helvetica font");
+        let mut span = TextSpan::new(
+            TextFont::Font(font.clone()),
+            Matrix::new(16.0, 0.0, 0.0, -16.0, 0.0, 0.0),
+            WritingMode::Horizontal,
+        );
+        let mut x = 20.0_f32;
+        for (idx, ch) in "Hello".chars().enumerate() {
+            let gid = font.glyph_for_char(ch).expect("glyph id");
+            let adv = font.advance(gid, WritingMode::Horizontal);
+            let pua = char::from_u32(0xE000 + idx as u32).expect("pua char");
+            let mut buf = [0_u8; 4];
+            span.push(
+                Some(gid),
+                Point::new(x, 60.0),
+                adv,
+                u32::from(pua),
+                pua.encode_utf8(&mut buf),
+            );
+            x += adv * 16.0;
+        }
+        let bounds = Rect::new(0.0, 0.0, 300.0, 120.0);
+        let mut builder = DisplayList::builder(bounds);
+        builder
+            .fill_text(
+                &Text { spans: vec![span] },
+                Matrix::IDENTITY,
+                &Paint::solid(ColorSpace::device_gray(), [0.0]),
+            )
+            .expect("fill_text");
+        let list = builder.finish();
+
+        let (without_opts, _) = StextOptions::parse("").expect("default options");
+        let unrecovered = TextPage::from_display_list(&list, &without_opts, &CancelToken::new())
+            .expect("text page");
+        assert_ne!(
+            unrecovered.flatten(&FlattenOptions::default()).text.trim(),
+            "Hello"
+        );
+
+        let (recover_opts, warnings) =
+            StextOptions::parse("recover-text").expect("recover-text options");
+        assert!(warnings.is_empty());
+        let recovered = TextPage::from_display_list(&list, &recover_opts, &CancelToken::new())
+            .expect("recovered text page");
+        assert_eq!(
+            recovered.flatten(&FlattenOptions::default()).text.trim(),
+            "Hello"
+        );
     }
 }

@@ -13,13 +13,13 @@ use crate::OcrError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum OcrScope {
-    /// OCR every page unconditionally (matches `MuPDF`'s default behavior).
-    #[default]
+    /// OCR every page unconditionally.
     AllPages,
     /// OCR only pages that lack usable existing text.
     TextlessPages,
     /// Preserve existing searchable text and OCR only textless pages or uncovered raster image
     /// regions (such as scanned figures or embedded tables on a hybrid page).
+    #[default]
     TextlessRegions,
 }
 
@@ -71,7 +71,7 @@ pub struct SelectiveOptions {
 impl Default for SelectiveOptions {
     fn default() -> Self {
         Self {
-            scope: OcrScope::AllPages,
+            scope: OcrScope::TextlessRegions,
             min_existing_chars: 16,
             min_image_points: 36.0,
             max_text_coverage_ratio: 0.15,

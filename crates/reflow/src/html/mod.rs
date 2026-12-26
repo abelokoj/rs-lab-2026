@@ -334,11 +334,12 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
     let head: String = text.chars().take(1024).collect();
     let is_xhtml = text.trim_start().starts_with("<?xml")
         || head.contains("http://www.w3.org/1999/xhtml\"") && !head.contains("<!doctype html>");
-    let (format, source) = if is_xhtml {
+    let (format, mut source) = if is_xhtml {
         (DocumentFormat::Xhtml, HtmlSource::xhtml(text, ""))
     } else {
         (DocumentFormat::Html, HtmlSource::new(text, ""))
     };
+    source.page = PageSizing::Document;
     let book = Book::builder(format).chapter(source).build(options);
     Ok(Arc::new(book))
 }
@@ -423,5 +424,27 @@ mod tests {
         let chapter = Chapter::deferred("a.html", || Ok(HtmlSource::new("<p>x", "other.html")));
         assert_eq!(chapter.base(), "a.html");
         assert_eq!(chapter.load().expect("it loads").base, "a.html");
+    }
+
+    #[test]
+    fn standalone_viewport_meta_sizes_page() {
+        let opts = testing::options(200.0, 300.0);
+        let px_html = "<!doctype html><html><head>\
+            <meta name=\"viewport\" content=\"width=800, height=600\">\
+            </head><body><p>Hello</p></body></html>";
+        let px_doc = open(Arc::from(px_html.as_bytes()), &opts).expect("opens");
+        assert_eq!(px_doc.page_size(0).ok(), Some((600.0, 450.0)));
+
+        let pt_html = "<?xml version=\"1.0\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head>\
+            <meta name=\"viewport\" content=\"width=500pt, height=400pt\"/>\
+            </head><body><p>Hello</p></body></html>";
+        let pt_doc = open(Arc::from(pt_html.as_bytes()), &opts).expect("opens");
+        assert_eq!(pt_doc.page_size(0).ok(), Some((500.0, 400.0)));
+
+        let device_html = "<!doctype html><html><head>\
+            <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\
+            </head><body><p>Hello</p></body></html>";
+        let device_doc = open(Arc::from(device_html.as_bytes()), &opts).expect("opens");
+        assert_eq!(device_doc.page_size(0).ok(), Some((200.0, 300.0)));
     }
 }

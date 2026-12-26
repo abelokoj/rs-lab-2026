@@ -152,7 +152,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bindings/java
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -193,3 +193,39 @@ jobs:
         run: |
           npm install
           npx tsc --noEmit
+
+  parity:
+    name: Differential Parity (mutool & qpdf)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install mutool, qpdf, and poppler-utils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mupdf-tools qpdf poppler-utils
+      - name: Fetch and verify external public test corpus
+        run: |
+          cargo xtask fetch-corpus
+          cargo xtask fetch-corpus --verify
+      - name: Build release rupdf-cli and rupdf-parity binaries
+        run: cargo build --release -p rupdf-cli -p rupdf-parity
+      - name: Generate encrypted, multi-page, and damaged corpus fixtures
+        run: target/release/rupdf-parity corpus make
+      - name: Run live differential parity and qpdf structural validation
+        run: target/release/rupdf-parity ci-report --dpi 150 --out-dir target/parity
+      - name: Publish differential parity summary
+        if: always()
+        run: |
+          if [ -f target/parity/ci-summary.md ]; then
+            cat target/parity/ci-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload differential parity report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-parity-report
+          path: |
+            target/parity/ci-report.tsv
+            target/parity/ci-summary.md

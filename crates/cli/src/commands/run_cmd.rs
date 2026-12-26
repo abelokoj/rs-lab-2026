@@ -1,6 +1,7 @@
-//! `rupdf run`: MuPDF-compatible JavaScript scripting runtime (`mutool run`).
+//! `rupdf run`: `MuPDF`-compatible `JavaScript` scripting runtime (`mutool run`).
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rupdf_core::Limits;
@@ -9,7 +10,7 @@ use serde_json::json;
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult, EXIT_OK};
 use crate::output_fmt::RunIo;
-use crate::script::{FileAccess, ScriptConfig, run_script};
+use crate::script::{FileAccess, ScriptConfig, run_script_capturing_stdout};
 
 const RUN_SHORT: &str = "e:";
 const RUN_LONG: &[LongFlag] = &[
@@ -24,7 +25,7 @@ const RUN_LONG: &[LongFlag] = &[
 /// Runs `rupdf run`.
 ///
 /// Stops parsing options at the first positional script filename so every subsequent flag or
-/// argument is forwarded verbatim into JavaScript `scriptArgs`.
+/// argument is forwarded verbatim into `JavaScript` `scriptArgs`.
 pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     let spec = FlagSpec {
         short: RUN_SHORT,
@@ -135,7 +136,22 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             .map(PathBuf::from),
     };
 
-    let outcome = run_script(&source_name, &source_code, config)?;
+    let (partial_stdout, result) = run_script_capturing_stdout(&source_name, &source_code, config);
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if !partial_stdout.is_empty() {
+                if json_mode {
+                    write!(io.stderr, "{partial_stdout}")?;
+                    io.stderr.flush()?;
+                } else {
+                    write!(io.stdout, "{partial_stdout}")?;
+                    io.stdout.flush()?;
+                }
+            }
+            return Err(err);
+        }
+    };
 
     if json_mode {
         io.write_json(&json!({
@@ -147,6 +163,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         }))?;
     } else if !outcome.stdout.is_empty() {
         write!(io.stdout, "{}", outcome.stdout)?;
+        io.stdout.flush()?;
     }
 
     Ok(u8::try_from(outcome.exit_code).unwrap_or(1))

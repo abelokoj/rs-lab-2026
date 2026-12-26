@@ -1,5 +1,6 @@
 //! Turning elements and their styles into the boxes that are laid out.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rupdf_core::text::Script;
@@ -84,11 +85,33 @@ pub(super) struct Table {
 }
 
 impl Table {
-    /// Drops everything but the header, which is shown again where the table goes on.
+    /// Drops everything before the current row except header and footer groups.
     fn drop_content(&mut self) {
         self.captions.clear();
-        self.groups.retain(|group| group.kind == GroupKind::Head);
+        self.groups
+            .retain(|group| matches!(group.kind, GroupKind::Head | GroupKind::Foot));
     }
+}
+
+/// Where a story continues after an area of a different width.
+#[derive(Debug, Clone)]
+pub(super) struct Resume {
+    /// First unreached node and collapsed-text byte offset in document order.
+    pub(super) main: (NodeId, usize),
+    /// Per-cell progress for table rows that were split in a previous layout.
+    pub(super) cells: HashMap<NodeId, CellResume>,
+}
+
+/// How a table cell continues when its row is re-laid out at a new width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CellResume {
+    /// Cell still has content starting at `target`.
+    At {
+        target: (NodeId, usize),
+        cut_top: bool,
+    },
+    /// Cell was already completely shown in an earlier placement.
+    Done,
 }
 
 #[derive(Debug)]
@@ -256,15 +279,19 @@ impl BoxTree {
 }
 
 /// Builds the boxes of a document, or of what is left of it from a place on: a node with an offset
-/// in its text.
+/// in its text, plus any per-cell table split state.
 pub(super) fn build(
     dom: &Dom,
     styler: Styler<'_>,
     resources: &Resources,
     base: &str,
-    from: Option<(NodeId, usize)>,
+    resume: Option<&Resume>,
     cancel: &CancelToken,
 ) -> Result<BoxTree, Cancelled> {
+    let (from, cell_resumes) = match resume {
+        Some(resume) => (Some(resume.main), resume.cells.clone()),
+        None => (None, HashMap::new()),
+    };
     let mut builder = Builder {
         dom,
         styler,
@@ -277,6 +304,8 @@ pub(super) fn build(
         generated: 0,
         steps: 0,
         from,
+        cell_resumes,
+        in_table_head: false,
         is_cut: false,
     };
     let Some(root) = dom.child_elements(dom.root()).next() else {
@@ -332,6 +361,10 @@ struct Builder<'b> {
     /// Where the content starts, until it is found. What comes before is built, so that counters
     /// are right, and then dropped.
     from: Option<(NodeId, usize)>,
+    /// Per-cell resume targets for multi-column table rows split across areas of differing widths.
+    cell_resumes: HashMap<NodeId, CellResume>,
+    /// Whether the builder is currently inside a repeating `<thead>` group.
+    in_table_head: bool,
     /// Whether something was dropped.
     is_cut: bool,
 }
@@ -421,22 +454,26 @@ impl Builder<'_> {
         let id = result?;
         if was_waiting && self.from.is_none() && self.is_cut {
             // This is the rest of a box that started before.
-            let own = &mut self.tree.boxes[id.0 as usize];
-            let mut style = Style::clone(&own.style);
-            style.margin.top = Some(Length::ZERO);
-            style.border_width.top = 0.0;
-            style.padding.top = Length::ZERO;
-            style.text_indent = TextIndent::default();
-            own.style = Arc::new(style);
-            own.marker = None;
-            own.first_line = None;
-            if let BoxKind::Lines(paragraph) = &mut own.kind
-                && let Some(root) = paragraph.spans.first_mut()
-            {
-                root.style = Arc::clone(&own.style);
-            }
+            self.strip_top(id);
         }
         Ok(id)
+    }
+
+    fn strip_top(&mut self, id: BoxId) {
+        let own = &mut self.tree.boxes[id.0 as usize];
+        let mut style = Style::clone(&own.style);
+        style.margin.top = Some(Length::ZERO);
+        style.border_width.top = 0.0;
+        style.padding.top = Length::ZERO;
+        style.text_indent = TextIndent::default();
+        own.style = Arc::new(style);
+        own.marker = None;
+        own.first_line = None;
+        if let BoxKind::Lines(paragraph) = &mut own.kind
+            && let Some(root) = paragraph.spans.first_mut()
+        {
+            root.style = Arc::clone(&own.style);
+        }
     }
 
     fn element_content(
@@ -1070,8 +1107,10 @@ impl Builder<'_> {
                 first: self.dom.first_child(node),
                 end: None,
             };
+            let prev_head = std::mem::replace(&mut self.in_table_head, kind == GroupKind::Head);
             let was_waiting = self.from.is_some();
             let rows = self.rows(rows, &own, depth)?;
+            self.in_table_head = prev_head;
             if was_waiting && self.from.is_none() {
                 self.is_cut |= !table.groups.is_empty();
                 table.drop_content();
@@ -1191,10 +1230,48 @@ impl Builder<'_> {
             }
             let was_waiting = self.from.is_some();
             if own.display == Display::TableCell && depth < MAX_DEPTH {
-                let content = self.element_box(node, &own, depth + 1)?;
-                if was_waiting && self.from.is_none() {
-                    self.empty(&cells);
-                }
+                let cell_resume = (!self.in_table_head)
+                    .then(|| self.cell_resumes.remove(&node))
+                    .flatten();
+                let content = match cell_resume {
+                    Some(CellResume::Done) => {
+                        let saved_from = self.from.take();
+                        let saved_cut = std::mem::replace(&mut self.is_cut, false);
+                        let id = self.element_box(node, &own, depth + 1)?;
+                        self.from = saved_from;
+                        self.is_cut = saved_cut;
+                        let box_ref = &mut self.tree.boxes[id.0 as usize];
+                        box_ref.kind = BoxKind::Blocks(Vec::new());
+                        box_ref.marker = None;
+                        self.strip_top(id);
+                        id
+                    }
+                    Some(CellResume::At { target, cut_top }) => {
+                        let saved_cut = std::mem::replace(&mut self.is_cut, false);
+                        self.from = Some(target);
+                        let id = self.element_box(node, &own, depth + 1)?;
+                        if was_waiting {
+                            if self.from.is_none() {
+                                self.empty(&cells);
+                            }
+                        } else {
+                            self.from = None;
+                        }
+                        let cell_cut = self.is_cut || cut_top;
+                        self.is_cut = saved_cut || cell_cut;
+                        if cell_cut {
+                            self.strip_top(id);
+                        }
+                        id
+                    }
+                    None => {
+                        let id = self.element_box(node, &own, depth + 1)?;
+                        if was_waiting && self.from.is_none() {
+                            self.empty(&cells);
+                        }
+                        id
+                    }
+                };
                 cells.push(Cell {
                     content,
                     column_span: span_attribute(self.dom, node, "colspan").clamp(1, 1000),
@@ -1238,6 +1315,7 @@ impl Builder<'_> {
             let content = &mut self.tree.boxes[cell.content.0 as usize];
             content.kind = BoxKind::Blocks(Vec::new());
             content.marker = None;
+            self.strip_top(cell.content);
             self.is_cut = true;
         }
     }

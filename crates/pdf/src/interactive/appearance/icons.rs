@@ -132,8 +132,12 @@ pub(super) fn draw_icon(annotation: &Annotation, kind: AnnotationKind) -> Look {
         },
     };
     let mut rect = annotation.rect();
-    if rect.is_empty() {
-        // The upper left corner is what stays in place.
+    if rect.is_empty()
+        || annotation
+            .flags()
+            .contains(crate::interactive::style::AnnotationFlags::NO_ZOOM)
+    {
+        // The upper left corner stays in place at fixed icon size.
         rect = Rect::new(rect.x0, rect.y1 - SIZE, rect.x0 + SIZE, rect.y1);
     }
     let mut canvas = Canvas::new();
