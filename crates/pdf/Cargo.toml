@@ -19,16 +19,16 @@ miniz_oxide = "0.9"
 rayon = "1.12"
 read-fonts = "0.47"
 stringprep = "0.1.5"
-rsa = "0.9"
-p256 = "0.13"
-p384 = "0.13"
-p521 = "0.13"
-sha1 = { version = "0.10", features = ["oid"] }
-sha2 = { version = "0.10", features = ["oid"] }
-cbc = "0.1"
-des = "0.8"
-hmac = "0.12"
-pbkdf2 = "0.12"
+rsa = { version = "0.10", features = ["pkcs1v15", "sha1"] }
+p256 = "0.14"
+p384 = "0.14"
+p521 = "0.14"
+sha1 = { version = "0.11", features = ["oid"] }
+sha2 = { version = "0.11", features = ["oid"] }
+cbc = "0.2"
+des = "0.9"
+hmac = "0.13"
+pbkdf2 = "0.13"
 
 [lints]
 workspace = true

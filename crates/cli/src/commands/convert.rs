@@ -6,12 +6,17 @@ use std::path::PathBuf;
 
 use rupdf::{Document, Sink, convert_document};
 use rupdf_core::options::Options;
-use rupdf_ocr::{OcrOptions, OcrScope, OcrWriteOptions, ocr_document, write_ocr_output};
+use rupdf_ocr::{
+    LanguageSpec, OcrEngineKind, OcrOptions, OcrScope, OcrWriteOptions, ocr_document,
+    write_ocr_output,
+};
 use rupdf_output::{OutputFormat, WriterOptions};
 use serde_json::json;
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
-use crate::commands::draw::{build_ocr_engine, resolve_ocr_model_dirs};
+use crate::commands::draw::{
+    CliOcrEngineRequest, build_ocr_engine, load_optional_ocr_font, resolve_ocr_model_dirs,
+};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{OpenOptionFlags, RunIo, TargetFormat, build_open_options, is_null_output};
 use crate::pages::parse_page_ranges;
@@ -21,6 +26,9 @@ const CONVERT_LONG: &[LongFlag] = &[
     LongFlag::value("models"),
     LongFlag::value("model-dir"),
     LongFlag::value("scope"),
+    LongFlag::value("engine"),
+    LongFlag::switch("template-ocr"),
+    LongFlag::value("font"),
     LongFlag::value("pdfa"),
     LongFlag::value("pdfua"),
     LongFlag::value("font-dir"),
@@ -75,22 +83,51 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     match target {
         TargetFormat::Ocr(ocr_fmt) => {
-            let lang = parsed.value('l').unwrap_or("eng");
-            let mut ocr_opts = OcrOptions::for_language(lang)?;
+            let opt_str = parsed.values('O').join(",");
+            let mut ocr_opts = if !opt_str.is_empty() {
+                let (opts, warnings) = OcrOptions::parse(&opt_str)?;
+                for w in warnings {
+                    writeln!(io.stderr, "warning: {w}")?;
+                }
+                opts
+            } else {
+                OcrOptions::default()
+            };
+            if let Some(lang) = parsed.value('l') {
+                ocr_opts.language = LanguageSpec::parse(lang)?;
+            }
+            ocr_opts.limits = doc.limits();
             if let Some(scope_name) = parsed.long_value("scope") {
                 ocr_opts.selective.scope = OcrScope::parse(scope_name)?;
             }
+            if let Some(eng_name) = parsed.long_value("engine") {
+                ocr_opts.engine = OcrEngineKind::parse(eng_name)
+                    .map_err(|err| CliError::usage(err.to_string()))?;
+            }
+            let explicit_template = parsed.has_long("template-ocr");
+            if explicit_template {
+                ocr_opts.engine = OcrEngineKind::Template;
+            }
+            let custom_font = load_optional_ocr_font(parsed.long_value("font"))?;
             let model_dirs = resolve_ocr_model_dirs(&parsed);
-            let engine = build_ocr_engine(
-                &model_dirs,
-                &ocr_opts.language,
-                &doc.limits(),
-                &ocr_opts.diagnostics,
-                io,
+            let (engine, _engine_kind) = build_ocr_engine(&CliOcrEngineRequest {
+                model_dirs: &model_dirs,
+                language: &ocr_opts.language,
+                engine_kind: ocr_opts.engine,
+                explicit_template,
+                custom_font: custom_font.as_ref(),
+                limits: &ocr_opts.limits,
+            })?;
+            let result = ocr_document(
+                &doc,
+                Some(&selected),
+                engine.as_ref(),
+                &ocr_opts,
+                custom_font.as_ref(),
             )?;
-            let result = ocr_document(&doc, Some(&selected), engine.as_ref(), &ocr_opts, None)?;
-            let bytes =
-                write_ocr_output(&result, ocr_fmt, Vec::new(), &OcrWriteOptions::default())?;
+            let mut write_opts = OcrWriteOptions::default();
+            write_opts.layer_font = custom_font;
+            let bytes = write_ocr_output(&result, ocr_fmt, Vec::new(), &write_opts)?;
             match output_path {
                 Some(p) if is_null_output(p) => {}
                 Some("-") | None => {
@@ -174,7 +211,8 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -X             Disable document CSS styles\n\
            -L             Low-memory mode\n\
            -l <lang>      OCR language(s) when converting to an ocr.* format\n\
-           -d <dir>       Local OCR model directory\n\
+           -d <dir>       Local OCR model directory (aliases: --model-dir, --models)\n\
+           --template-ocr Explicitly run synthetic offline template OCR without .rten models\n\
            --pdfa <lvl>   PDF/A conformance level (1b, 2b, 2u, 3b, 4)\n\
            --pdfua <lvl>  PDF/UA conformance level (1, 2)\n\
            --json         Emit JSON summary",

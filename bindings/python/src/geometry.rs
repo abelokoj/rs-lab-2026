@@ -271,7 +271,7 @@ impl PyRect {
         if let Ok(pt) = other.extract::<PyRef<'_, PyPoint>>() {
             return Ok(self.inner.contains(pt.inner));
         }
-        if let Ok(rect) = other.extract::<PyRef<'_, PyRect>>() {
+        if let Ok(rect) = other.extract::<PyRef<'_, Self>>() {
             return Ok(self.inner.contains_rect(rect.inner));
         }
         Err(PyTypeError::new_err(

@@ -1,4 +1,4 @@
-//! Progressive HTTP/HTTPS byte-range loading (`mupdf-curl` parity) built on `ureq`.
+//! Progressive HTTP/HTTPS byte-range loading built on `ureq`.
 //!
 //! Probes `HEAD` for `Accept-Ranges: bytes` and `Content-Length`, fetches 64 KiB aligned chunks on
 //! demand for linearized PDFs via `rupdf_pdf::syntax::Available`, prioritizes random-jump missing
@@ -125,8 +125,48 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<Vec<u8>, ViewerError>;
 }
 
-/// Production [`HttpTransport`] backed by `ureq = "3.5"` with timeouts and redirect limits
-/// (and `WebPKI` TLS certificate verification when compiled with the opt-in `https` feature).
+/// Validates that `url` uses a supported HTTP/HTTPS scheme and includes a non-empty authority.
+///
+/// When the `https` crate feature is enabled (the default), both `http://` and `https://` URLs
+/// are accepted. When compiled without `https`, only `http://` URLs are permitted.
+///
+/// # Errors
+///
+/// Returns [`ViewerError::Http`] if the URL has a missing or unsupported scheme or no host.
+pub fn validate_url_scheme(url: &str) -> Result<(), ViewerError> {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(ViewerError::Http(format!(
+            "invalid URL `{url}`: missing `http://` or `https://` scheme"
+        )));
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(ViewerError::Http(format!(
+            "invalid URL `{url}`: missing host authority"
+        )));
+    }
+    if scheme.eq_ignore_ascii_case("http") {
+        return Ok(());
+    }
+    if scheme.eq_ignore_ascii_case("https") {
+        #[cfg(feature = "https")]
+        {
+            return Ok(());
+        }
+        #[cfg(not(feature = "https"))]
+        {
+            return Err(ViewerError::Http(String::from(
+                "HTTPS support is disabled (enable the `https` crate feature)",
+            )));
+        }
+    }
+    Err(ViewerError::Http(format!(
+        "unsupported URL scheme `{scheme}` (expected `http` or `https`)"
+    )))
+}
+
+/// Production [`HttpTransport`] backed by `ureq` with timeouts, redirect limits, and pure-Rust
+/// `WebPKI` TLS 1.3 certificate verification (enabled by default via the `https` feature).
 #[derive(Debug, Clone)]
 pub struct UreqTransport {
     agent: ureq::Agent,
@@ -136,14 +176,21 @@ impl UreqTransport {
     /// Constructs a new [`UreqTransport`] honoring `config`.
     #[must_use]
     pub fn new(config: &HttpConfig) -> Self {
-        let ureq_cfg = ureq::Agent::config_builder()
+        let builder = ureq::config::Config::builder()
             .http_status_as_error(false)
             .max_redirects(config.max_redirects)
             .timeout_connect(Some(config.connect_timeout))
             .timeout_per_read(Some(config.read_timeout))
             .timeout_per_call(Some(config.request_timeout))
-            .user_agent(concat!("rupdf-viewer/", env!("CARGO_PKG_VERSION")))
-            .build();
+            .user_agent(concat!("rupdf-viewer/", env!("CARGO_PKG_VERSION")));
+        #[cfg(feature = "https")]
+        let builder = builder.tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(Arc::new(rustls_pure::provider()))
+                .build(),
+        );
+        let ureq_cfg = builder.build();
         Self {
             agent: ureq::Agent::new_with_config(ureq_cfg),
         }
@@ -153,6 +200,7 @@ impl UreqTransport {
 impl HttpTransport for UreqTransport {
     fn head(&self, url: &str, cancel: &CancelToken) -> Result<ProbeInfo, ViewerError> {
         cancel.check()?;
+        validate_url_scheme(url)?;
         let response = self
             .agent
             .head(url)
@@ -194,6 +242,7 @@ impl HttpTransport for UreqTransport {
         cancel: &CancelToken,
     ) -> Result<RangeResponse, ViewerError> {
         cancel.check()?;
+        validate_url_scheme(url)?;
         if range.is_empty() {
             return Ok(RangeResponse {
                 status: 206,
@@ -264,6 +313,7 @@ impl HttpTransport for UreqTransport {
         on_progress: &mut dyn FnMut(usize, Option<usize>),
     ) -> Result<Vec<u8>, ViewerError> {
         cancel.check()?;
+        validate_url_scheme(url)?;
         let mut response = self
             .agent
             .get(url)
@@ -893,5 +943,37 @@ mod tests {
             src2.initialize(&cancelled),
             Err(ViewerError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn ureq_transport_initializes_pure_rust_tls_and_validates_https_urls() {
+        let transport = UreqTransport::new(&HttpConfig::default());
+        assert_eq!(transport.agent.config().max_redirects(), 10);
+        assert!(!transport.agent.config().http_status_as_error());
+
+        assert!(validate_url_scheme("http://example.com/document.pdf").is_ok());
+        assert!(validate_url_scheme("ftp://example.com/document.pdf").is_err());
+        assert!(validate_url_scheme("file:///tmp/document.pdf").is_err());
+        assert!(validate_url_scheme("https:///missing-host").is_err());
+        assert!(validate_url_scheme("missing-scheme.pdf").is_err());
+
+        #[cfg(feature = "https")]
+        {
+            let tls = transport.agent.config().tls_config();
+            assert_eq!(tls.provider(), ureq::tls::TlsProvider::Rustls);
+            assert!(!tls.disable_verification());
+            let crypto = tls
+                .unversioned_rustls_crypto_provider()
+                .as_ref()
+                .expect("pure-Rust TLS crypto provider configured");
+            assert!(!crypto.cipher_suites.is_empty());
+            assert!(validate_url_scheme("https://example.com/document.pdf").is_ok());
+            assert!(validate_url_scheme("HTTPS://EXAMPLE.COM/range.pdf").is_ok());
+        }
+
+        #[cfg(not(feature = "https"))]
+        {
+            assert!(validate_url_scheme("https://example.com/document.pdf").is_err());
+        }
     }
 }

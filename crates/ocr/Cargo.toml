@@ -9,7 +9,9 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+ocrs = { version = "0.14", default-features = false, features = ["rten"] }
 rayon = "1.12"
+rten = { version = "0.28", default-features = false, features = ["rten_format"] }
 rupdf-codec.workspace = true
 rupdf-color.workspace = true
 rupdf-core.workspace = true

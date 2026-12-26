@@ -14,18 +14,18 @@ use rupdf_codec::image::{
     DecodeOptions as ImgDecodeOptions, decode_image as decode_raster, detect as detect_image,
 };
 use rupdf_core::{Limits, Rect};
-use rupdf_font::Font;
 use rupdf_ocr::{
-    BinarizeMethod, CtcDecodeMode, DEFAULT_LATIN_CHARSET, DeskewMode, InvisibleTextPolicy,
-    LanguageSpec, ModelStore, NeuralOcrEngine, OcrEngine, OcrOptions, OcrOutputFormat, OcrScope,
-    OcrWriteOptions, OrientationMode, PageOcrDecision, TemplateOcrEngine, ocr_document,
-    write_ocr_output,
+    BinarizeMethod, CtcDecodeMode, DeskewMode, InvisibleTextPolicy, LanguageSpec, OcrEngineKind,
+    OcrOptions, OcrOutputFormat, OcrScope, OcrWriteOptions, OrientationMode, PageOcrDecision,
+    ocr_document, write_ocr_output,
 };
 use rupdf_pdf::writer::{PdfWriteOptions, PdfWriter};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
-use crate::commands::draw::{OCR_TEMPLATE_FALLBACK_WARNING, resolve_ocr_model_dirs};
+use crate::commands::draw::{
+    CliOcrEngineRequest, build_ocr_engine, load_optional_ocr_font, resolve_ocr_model_dirs,
+};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{RunIo, apply_parsed_resource_dirs, parse_hex_rgb, write_output_bytes};
 use crate::pages::parse_page_ranges;
@@ -74,6 +74,7 @@ const OCR_LONG: &[LongFlag] = &[
     LongFlag::value("model-dir"),
     LongFlag::value("scope"),
     LongFlag::value("engine"),
+    LongFlag::switch("template-ocr"),
     LongFlag::value("font"),
     LongFlag::switch("ignore-invisible"),
     LongFlag::value("min-chars"),
@@ -537,15 +538,16 @@ pub(crate) fn run_ocr(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             io.stdout,
             "Usage: {} ocr [options] <file> [pages...]\n\
              \n\
-             Run selective or full parallel OCR with local models or built-in template engine.\n\
+             Run selective or full parallel OCR with local .rten / Safetensors models.\n\
              \n\
              Options:\n\
                -o <file>             Output file (default: stdout)\n\
                -F <fmt>              ocr.pdf, ocr.txt, ocr.html, ocr.xhtml, ocr.stext, ocr.stext.json, ocr.trace\n\
                -l <langs>            Languages (default: eng; e.g. eng+deu, chi_sim, jpn_vert, ara)\n\
-               -d / --models <dir>   Local OCR model directory (repeatable; never downloads)\n\
+               -d / --model-dir <d>  Local OCR model directory (repeatable; never downloads)\n\
                --scope <mode>        all (default), textless-pages, textless-regions\n\
-               --engine <kind>       auto (default), neural, template\n\
+               --engine <kind>       auto (default), ocrs, neural, template\n\
+               --template-ocr        Explicitly run synthetic offline template OCR without .rten models\n\
                --font <ttf>          Font for template synthesis and/or invisible OCR layer\n\
                --ignore-invisible    Ignore existing 3 Tr text during selective OCR\n\
                --min-chars <N>       Existing char threshold for selective OCR\n\
@@ -660,64 +662,25 @@ pub(crate) fn run_ocr(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         OcrOutputFormat::OcrTxt
     };
 
-    let custom_font: Option<Font> = if let Some(font_path) = parsed.long_value("font") {
-        let font_bytes = fs::read(font_path)
-            .map_err(|err| CliError::runtime(format!("cannot read font {font_path:?}: {err}")))?;
-        Some(Font::from_bytes(font_bytes.into(), 0)?)
-    } else {
-        None
-    };
+    let custom_font = load_optional_ocr_font(parsed.long_value("font"))?;
+    if let Some(eng_name) = parsed.long_value("engine") {
+        ocr_opts.engine =
+            OcrEngineKind::parse(eng_name).map_err(|err| CliError::usage(err.to_string()))?;
+    }
+    let explicit_template = parsed.has_long("template-ocr");
+    if explicit_template {
+        ocr_opts.engine = OcrEngineKind::Template;
+    }
 
     let model_dirs = resolve_ocr_model_dirs(&parsed);
-    let store = if model_dirs.is_empty() {
-        ModelStore::with_default_paths()
-    } else {
-        let mut custom = ModelStore::new();
-        for dir in &model_dirs {
-            custom.add_directory(dir);
-        }
-        custom
-    };
-
-    let engine_choice = parsed
-        .long_value("engine")
-        .unwrap_or("auto")
-        .to_ascii_lowercase();
-    let (engine, engine_kind): (Box<dyn OcrEngine>, &'static str) = match engine_choice.as_str() {
-        "neural" => {
-            store.load_bundle(&ocr_opts.language, &Limits::default())?;
-            (Box::new(NeuralOcrEngine::new(store)), "neural")
-        }
-        "template" => {
-            if custom_font.is_none() {
-                writeln!(io.stderr, "warning: {OCR_TEMPLATE_FALLBACK_WARNING}")?;
-                ocr_opts.diagnostics.warn(OCR_TEMPLATE_FALLBACK_WARNING);
-            }
-            (build_template_engine(custom_font.as_ref())?, "template")
-        }
-        "auto" => match store.load_bundle(&ocr_opts.language, &Limits::default()) {
-            Ok(_) => (Box::new(NeuralOcrEngine::new(store)), "neural"),
-            Err(err) if !model_dirs.is_empty() => {
-                return Err(CliError::runtime(format!(
-                    "no matching OCR model bundle for '{}' found in {:?}: {err}",
-                    ocr_opts.language.canonical_string(),
-                    model_dirs
-                )));
-            }
-            Err(_) => {
-                if custom_font.is_none() {
-                    writeln!(io.stderr, "warning: {OCR_TEMPLATE_FALLBACK_WARNING}")?;
-                    ocr_opts.diagnostics.warn(OCR_TEMPLATE_FALLBACK_WARNING);
-                }
-                (build_template_engine(custom_font.as_ref())?, "template")
-            }
-        },
-        other => {
-            return Err(CliError::usage(format!(
-                "invalid --engine {other:?}; expected auto, neural, or template"
-            )));
-        }
-    };
+    let (engine, engine_kind) = build_ocr_engine(&CliOcrEngineRequest {
+        model_dirs: &model_dirs,
+        language: &ocr_opts.language,
+        engine_kind: ocr_opts.engine,
+        explicit_template,
+        custom_font: custom_font.as_ref(),
+        limits: &Limits::default(),
+    })?;
 
     let mut open_opts = OpenOptions::default();
     if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
@@ -819,15 +782,4 @@ pub(crate) fn run_ocr(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     }
 
     Ok(())
-}
-
-fn build_template_engine(font: Option<&Font>) -> CliResult<Box<dyn OcrEngine>> {
-    if let Some(font) = font {
-        Ok(Box::new(TemplateOcrEngine::from_font(
-            font,
-            DEFAULT_LATIN_CHARSET,
-        )?))
-    } else {
-        Ok(Box::new(TemplateOcrEngine::builtin_latin()))
-    }
 }

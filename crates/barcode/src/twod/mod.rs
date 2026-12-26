@@ -41,6 +41,19 @@ pub(crate) fn decode_matrix_2d(
     matrix: &BitMatrix,
     options: &DecodeOptions,
 ) -> Result<Vec<DecodedBarcode>, BarcodeError> {
+    if !options.formats.is_empty() {
+        for &fmt in &options.formats {
+            match fmt {
+                BarcodeFormat::RmQrCode => return rmqr::detect_and_decode(matrix, options),
+                BarcodeFormat::MicroPdf417 => {
+                    return micro_pdf417::detect_and_decode(matrix, options);
+                }
+                BarcodeFormat::MaxiCode => return maxicode::detect_and_decode(matrix, options),
+                _ => {}
+            }
+        }
+    }
+
     let mut results = Vec::new();
     let push_capped = |out: &mut Vec<DecodedBarcode>, batch: Vec<DecodedBarcode>| {
         for item in batch {
@@ -53,9 +66,6 @@ pub(crate) fn decode_matrix_2d(
 
     if options.allows(BarcodeFormat::QrCode) {
         push_capped(&mut results, qr::detect_and_decode(matrix, options)?);
-    }
-    if options.allows(BarcodeFormat::RmQrCode) && results.len() < options.max_results {
-        push_capped(&mut results, rmqr::detect_and_decode(matrix, options)?);
     }
     if options.allows(BarcodeFormat::MicroQrCode) && results.len() < options.max_results {
         push_capped(&mut results, micro_qr::detect_and_decode(matrix, options)?);
@@ -71,15 +81,6 @@ pub(crate) fn decode_matrix_2d(
     }
     if options.allows(BarcodeFormat::Pdf417) && results.len() < options.max_results {
         push_capped(&mut results, pdf417::detect_and_decode(matrix, options)?);
-    }
-    if options.allows(BarcodeFormat::MicroPdf417) && results.len() < options.max_results {
-        push_capped(
-            &mut results,
-            micro_pdf417::detect_and_decode(matrix, options)?,
-        );
-    }
-    if options.allows(BarcodeFormat::MaxiCode) && results.len() < options.max_results {
-        push_capped(&mut results, maxicode::detect_and_decode(matrix, options)?);
     }
     Ok(results)
 }

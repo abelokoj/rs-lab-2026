@@ -1,4 +1,4 @@
-//! WebAssembly bindings for RuPDF superset modules: pure-Rust `Barcode` (all 20 1D & 2D
+//! WebAssembly bindings for `RuPDF` superset modules: pure-Rust `Barcode` (all 20 1D & 2D
 //! symbologies) and built-in `OcrEngine`.
 
 use rupdf_barcode::{

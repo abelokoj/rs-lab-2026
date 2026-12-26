@@ -196,25 +196,26 @@ pub(crate) fn decode_matrix_1d(
     matrix: &BitMatrix,
     options: &DecodeOptions,
 ) -> Result<Vec<DecodedBarcode>, BarcodeError> {
-    let any_1d = BarcodeFormat::ALL
+    if !options.formats.is_empty() {
+        for &fmt in &options.formats {
+            if matches!(
+                fmt,
+                BarcodeFormat::DataBar
+                    | BarcodeFormat::DataBarLimited
+                    | BarcodeFormat::DataBarExpanded
+            ) {
+                return databar::decode_gated(fmt);
+            }
+        }
+    }
+    let any_1d = BarcodeFormat::SUPPORTED
         .iter()
         .any(|&f| f.is_linear() && options.allows(f));
     if !any_1d || matrix.width < 16 || matrix.height < 1 {
         return Ok(Vec::new());
     }
 
-    // Stacked GS1 DataBar / DataBar Expanded need multi-row coordination.
     let mut results = Vec::new();
-    if options.allows(BarcodeFormat::DataBar)
-        && let Some(sym) = databar::decode_stacked_databar(matrix, options)?
-    {
-        results.push(sym);
-    }
-    if options.allows(BarcodeFormat::DataBarExpanded)
-        && let Some(sym) = databar::decode_stacked_expanded(matrix, options)?
-    {
-        results.push(sym);
-    }
 
     let step: u32 = match options.effort {
         ScanEffort::Fast => (matrix.height / 15).max(1),
@@ -360,21 +361,6 @@ fn decode_scanline(runs: &[Run], width: u32, options: &DecodeOptions) -> Vec<Row
         }
         if options.allows(BarcodeFormat::UpcE)
             && let Some(hit) = ean_upc::decode_upce_row(slice)
-        {
-            out.push(fix_coords(hit));
-        }
-        if options.allows(BarcodeFormat::DataBar)
-            && let Some(hit) = databar::decode_databar_row(slice)
-        {
-            out.push(fix_coords(hit));
-        }
-        if options.allows(BarcodeFormat::DataBarLimited)
-            && let Some(hit) = databar::decode_databar_limited_row(slice)
-        {
-            out.push(fix_coords(hit));
-        }
-        if options.allows(BarcodeFormat::DataBarExpanded)
-            && let Some(hit) = databar::decode_databar_expanded_row(slice)
         {
             out.push(fix_coords(hit));
         }

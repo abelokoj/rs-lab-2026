@@ -16,7 +16,12 @@ pub enum BarcodeFamily {
     Matrix,
 }
 
-/// Supported barcode symbologies (12 linear/stacked 1D and 8 stacked/matrix 2D formats).
+/// Barcode symbology identifiers (14 active ISO/IEC formats and 6 recognized-but-gated formats).
+///
+/// The 14 active formats in [`Self::SUPPORTED`] are supported for both encoding and decoding.
+/// The 6 niche formats (`DataBar`, `DataBarExpanded`, `DataBarLimited`, `MaxiCode`,
+/// `MicroPdf417`, and `RmQrCode`) are gated behind [`crate::BarcodeError::Unsupported`].
+/// `DX Film Edge` (`dxfilmedge`) is intentionally omitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum BarcodeFormat {
@@ -28,11 +33,11 @@ pub enum BarcodeFormat {
     Code93,
     /// Code 128 (ISO/IEC 15417, Sets A/B/C and `GS1-128`).
     Code128,
-    /// GS1 `DataBar` Omnidirectional and Stacked (ISO/IEC 24724).
+    /// GS1 `DataBar` Omnidirectional and Stacked (ISO/IEC 24724; gated, returns `Unsupported`).
     DataBar,
-    /// GS1 `DataBar` Expanded and Expanded Stacked (ISO/IEC 24724).
+    /// GS1 `DataBar` Expanded and Expanded Stacked (ISO/IEC 24724; gated, returns `Unsupported`).
     DataBarExpanded,
-    /// GS1 `DataBar` Limited (ISO/IEC 24724).
+    /// GS1 `DataBar` Limited (ISO/IEC 24724; gated, returns `Unsupported`).
     DataBarLimited,
     /// EAN-8 (ISO/IEC 15420).
     Ean8,
@@ -48,22 +53,22 @@ pub enum BarcodeFormat {
     Aztec,
     /// Data Matrix ECC 200 square and rectangular (ISO/IEC 16022).
     DataMatrix,
-    /// `MaxiCode` hexagonal grid Modes 2–6 (ISO/IEC 16023).
+    /// `MaxiCode` hexagonal grid (ISO/IEC 16023; gated, returns `Unsupported`).
     MaxiCode,
     /// `PDF417` stacked symbology (ISO/IEC 15438).
     Pdf417,
-    /// `MicroPDF417` compact stacked symbology (ISO/IEC 24728).
+    /// `MicroPDF417` compact stacked symbology (ISO/IEC 24728; gated, returns `Unsupported`).
     MicroPdf417,
-    /// QR Code Versions 1–40 (ISO/IEC 18004).
+    /// QR Code Versions 1-40 (ISO/IEC 18004).
     QrCode,
-    /// Micro QR Code M1–M4 (ISO/IEC 18004).
+    /// Micro QR Code M1-M4 (ISO/IEC 18004).
     MicroQrCode,
-    /// Rectangular Micro QR Code `rMQR` (ISO/IEC 23941).
+    /// Rectangular Micro QR Code `rMQR` (ISO/IEC 23941; gated, returns `Unsupported`).
     RmQrCode,
 }
 
 impl BarcodeFormat {
-    /// All 20 supported barcode formats in canonical order.
+    /// All 20 recognized barcode format identifiers in canonical order.
     pub const ALL: [Self; 20] = [
         Self::Codabar,
         Self::Code39,
@@ -86,6 +91,39 @@ impl BarcodeFormat {
         Self::MicroQrCode,
         Self::RmQrCode,
     ];
+
+    /// The 14 active ISO/IEC-compliant barcode formats supported for encoding and decoding.
+    pub const SUPPORTED: [Self; 14] = [
+        Self::Codabar,
+        Self::Code39,
+        Self::Code93,
+        Self::Code128,
+        Self::Ean8,
+        Self::Ean13,
+        Self::Itf,
+        Self::UpcA,
+        Self::UpcE,
+        Self::Aztec,
+        Self::DataMatrix,
+        Self::Pdf417,
+        Self::QrCode,
+        Self::MicroQrCode,
+    ];
+
+    /// Returns `true` if encoding and decoding are actively supported for this symbology,
+    /// or `false` if this format is gated behind [`crate::BarcodeError::Unsupported`].
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        !matches!(
+            self,
+            Self::DataBar
+                | Self::DataBarExpanded
+                | Self::DataBarLimited
+                | Self::MaxiCode
+                | Self::MicroPdf417
+                | Self::RmQrCode
+        )
+    }
 
     /// Parses a barcode format name, accepting all `mutool barcode` names and standard aliases.
     ///
@@ -290,6 +328,15 @@ mod tests {
             BarcodeFormat::from_name("rMQR"),
             Some(BarcodeFormat::RmQrCode)
         );
+        assert_eq!(BarcodeFormat::from_name("dxfilmedge"), None);
         assert_eq!(BarcodeFormat::from_name("unknown-sym"), None);
+        assert_eq!(BarcodeFormat::SUPPORTED.len(), 14);
+        assert_eq!(
+            BarcodeFormat::ALL
+                .into_iter()
+                .filter(|f| f.is_supported())
+                .count(),
+            14
+        );
     }
 }

@@ -1,8 +1,7 @@
 //! Digests and public-key algorithms.
 
-use rsa::rand_core::OsRng;
 use rsa::traits::PublicKeyParts;
-use rsa::{BigUint, Pkcs1v15Sign, Pss, RsaPrivateKey, RsaPublicKey};
+use rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey as RsaPrivateKey, Pss, PublicKey as RsaPublicKey};
 use sha1::Sha1;
 use sha2::digest::Digest;
 use sha2::{Sha256, Sha384, Sha512};
@@ -94,12 +93,23 @@ impl DigestAlgorithm {
         }
     }
 
-    fn pss(self, salt: usize) -> Pss {
+    fn pss_verify(self, key: &RsaPublicKey, salt: usize, digest: &[u8], signature: &[u8]) -> bool {
+        let res = match self {
+            Self::Sha1 => key.verify(Pss::<Sha1>::new_with_salt(salt), digest, signature),
+            Self::Sha256 => key.verify(Pss::<Sha256>::new_with_salt(salt), digest, signature),
+            Self::Sha384 => key.verify(Pss::<Sha384>::new_with_salt(salt), digest, signature),
+            Self::Sha512 => key.verify(Pss::<Sha512>::new_with_salt(salt), digest, signature),
+        };
+        res.is_ok()
+    }
+
+    fn pss_sign(self, key: &RsaPrivateKey, digest: &[u8]) -> rsa::Result<Vec<u8>> {
+        let salt = self.size();
         match self {
-            Self::Sha1 => Pss::new_with_salt::<Sha1>(salt),
-            Self::Sha256 => Pss::new_with_salt::<Sha256>(salt),
-            Self::Sha384 => Pss::new_with_salt::<Sha384>(salt),
-            Self::Sha512 => Pss::new_with_salt::<Sha512>(salt),
+            Self::Sha1 => key.sign(Pss::<Sha1>::new_with_salt(salt), digest),
+            Self::Sha256 => key.sign(Pss::<Sha256>::new_with_salt(salt), digest),
+            Self::Sha384 => key.sign(Pss::<Sha384>::new_with_salt(salt), digest),
+            Self::Sha512 => key.sign(Pss::<Sha512>::new_with_salt(salt), digest),
         }
     }
 
@@ -332,8 +342,7 @@ pub(super) fn check(
         },
         (Some(oid::RSA | oid::RSA_PSS), SignatureAlgorithm::RsaPss(_)) => match rsa_key(key) {
             Some(key) => {
-                let result = key.verify(hash.pss(scheme.salt), digest, signature);
-                SignatureCheck::from_result(result.is_ok())
+                SignatureCheck::from_result(hash.pss_verify(&key, scheme.salt, digest, signature))
             }
             None => SignatureCheck::Unsupported,
         },
@@ -349,11 +358,21 @@ pub(super) fn check(
     }
 }
 
+fn uint_be(bytes: &[u8], min_len: usize) -> Option<BoxedUint> {
+    let bits = u32::try_from(bytes.len().max(min_len).max(1))
+        .ok()?
+        .checked_mul(8)?;
+    BoxedUint::from_be_slice(bytes, bits).ok()
+}
+
 fn rsa_key(key: &[u8]) -> Option<RsaPublicKey> {
     let mut parts = Element::parse(key)?.reader();
-    let modulus = BigUint::from_bytes_be(parts.read(INTEGER)?.magnitude());
-    let exponent = BigUint::from_bytes_be(parts.read(INTEGER)?.magnitude());
-    RsaPublicKey::new_with_max_size(modulus, exponent, MAX_RSA_BITS).ok()
+    let mod_bytes = parts.read(INTEGER)?.magnitude();
+    let exp_bytes = parts.read(INTEGER)?.magnitude();
+    let modulus = uint_be(mod_bytes, mod_bytes.len())?;
+    let exponent = uint_be(exp_bytes, exp_bytes.len())?;
+    RsaPublicKey::new_with_size_limits(modulus, exponent, RsaPublicKey::MIN_SIZE..=MAX_RSA_BITS)
+        .ok()
 }
 
 /// A private key. The libraries behind it erase their copies when dropped.
@@ -378,12 +397,19 @@ impl PrivateKey {
         match kind {
             oid::RSA | oid::RSA_PSS => {
                 // Modulus, public exponent, private exponent, and the two primes.
-                let numbers: Vec<BigUint> = key
+                let raw: Vec<&[u8]> = key
                     .take_while(|part| part.tag == INTEGER)
                     .take(5)
-                    .map(|part| BigUint::from_bytes_be(part.magnitude()))
+                    .map(|part| part.magnitude())
                     .collect();
-                let [n, e, d, p, q] = <[BigUint; 5]>::try_from(numbers).map_err(|_| DAMAGED)?;
+                let [n_raw, e_raw, d_raw, p_raw, q_raw] =
+                    <[&[u8]; 5]>::try_from(raw).map_err(|_| DAMAGED)?;
+                let n_len = n_raw.len();
+                let n = uint_be(n_raw, n_len).ok_or(DAMAGED)?;
+                let e = uint_be(e_raw, e_raw.len()).ok_or(DAMAGED)?;
+                let d = uint_be(d_raw, n_len).ok_or(DAMAGED)?;
+                let p = uint_be(p_raw, n_len).ok_or(DAMAGED)?;
+                let q = uint_be(q_raw, n_len).ok_or(DAMAGED)?;
                 let key =
                     RsaPrivateKey::from_components(n, e, d, vec![p, q]).map_err(|_| DAMAGED)?;
                 if key.size() < 128 || key.size() * 8 > MAX_RSA_BITS {
@@ -445,10 +471,8 @@ impl PrivateKey {
                 let hash = algorithm.digest();
                 // Random blinding hides the key from anyone who measures how long this takes.
                 let signature = match algorithm {
-                    SignatureAlgorithm::RsaPss(_) => {
-                        key.sign_with_rng(&mut OsRng, hash.pss(hash.size()), digest)
-                    }
-                    _ => key.sign_with_rng(&mut OsRng, hash.pkcs1(), digest),
+                    SignatureAlgorithm::RsaPss(_) => hash.pss_sign(key, digest),
+                    _ => key.sign(hash.pkcs1(), digest),
                 };
                 signature.map_err(|error| ProtectError::Signer(error.into()))
             }

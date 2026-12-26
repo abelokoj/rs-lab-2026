@@ -230,7 +230,7 @@ pub(crate) fn replay_list_to_device(
     match &mut *guard {
         WasmDeviceKind::Draw { device, .. } => {
             let raster = device
-                .as_mut()
+                .as_deref_mut()
                 .ok_or_else(|| WasmError::InvalidArgument("DrawDevice already closed".into()))?;
             list.replay(raster, &replay_opts)?;
             Ok(())
@@ -287,6 +287,10 @@ impl OutlineIterator {
     }
 
     /// Moves to the next sibling (`0` on success, `-1` if at end).
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "matches WASM OutlineIterator.next() integer cursor API"
+    )]
     pub fn next(&mut self) -> i32 {
         let count = self
             .current_siblings_mut()
@@ -870,10 +874,12 @@ impl Document {
     ) -> WasmResult<Self> {
         let mut opts = OpenOptions::default();
         let ranges: Vec<Range<usize>> = available_ranges
-            .chunks_exact(2)
-            .filter_map(|pair| {
-                let s = pair[0] as usize;
-                let e = pair[1] as usize;
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter_map(|&[s, e]| {
+                let s = s as usize;
+                let e = e as usize;
                 (s < e).then_some(s..e)
             })
             .collect();
@@ -971,9 +977,11 @@ impl Document {
             .expect("document lock poisoned")
             .document
             .clone();
-        let mut opts = SearchOptions::default();
-        opts.ignore_case = ignore_case;
-        opts.whole_words = whole_words;
+        let opts = SearchOptions {
+            ignore_case,
+            whole_words,
+            ..SearchOptions::default()
+        };
         let hits = snapshot.search_all([needle], &opts)?;
         let dtos: Vec<HitDto> = hits
             .into_iter()

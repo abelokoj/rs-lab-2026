@@ -105,10 +105,9 @@ export async function handleWorkerMessage(
               const width = pix.getWidth();
               const height = pix.getHeight();
               const rgbaBytes = pix.asRgbaBytes();
-              const buffer = rgbaBytes.buffer.slice(
-                rgbaBytes.byteOffset,
-                rgbaBytes.byteOffset + rgbaBytes.byteLength,
-              );
+              const copy = new Uint8Array(rgbaBytes.byteLength);
+              copy.set(rgbaBytes);
+              const buffer: ArrayBuffer = copy.buffer;
               post(
                 { id: req.id, ok: true, type: "renderPage", pageIndex: req.pageIndex, width, height, rgba: buffer },
                 [buffer],

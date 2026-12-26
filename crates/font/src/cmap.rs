@@ -4,8 +4,11 @@
 //! it stands for. [`CMap::parse`] reads the embedded and predefined kind and `ToUnicode` maps
 //! alike. [`write_to_unicode`] makes the `ToUnicode` map of a font being embedded.
 
+mod bundled;
 pub(crate) mod lexer;
 mod ranges;
+
+pub use bundled::BundledCMaps;
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -1034,5 +1037,90 @@ mod tests {
         // Codes that do not fit into one byte are left out.
         let short = String::from_utf8(write_to_unicode(&map, 1)).unwrap();
         assert!(short.contains("<00> <FF>") && !short.contains("D83D"));
+    }
+
+    #[test]
+    fn bundled_cjk_cmaps_resolve_and_map_codes_to_cids() {
+        let cases: &[(&str, &[u8], WritingMode, &str)] = &[
+            (
+                "90ms-RKSJ-H",
+                &[0x82, 0xA0],
+                WritingMode::Horizontal,
+                "Japan1",
+            ),
+            (
+                "90ms-RKSJ-V",
+                &[0x82, 0xA0],
+                WritingMode::Vertical,
+                "Japan1",
+            ),
+            (
+                "UniJIS-UTF16-H",
+                &[0x30, 0x42],
+                WritingMode::Horizontal,
+                "Japan1",
+            ),
+            (
+                "UniJIS-UTF8-H",
+                "\u{3042}".as_bytes(),
+                WritingMode::Horizontal,
+                "Japan1",
+            ),
+            ("GBK-EUC-H", &[0xB0, 0xA1], WritingMode::Horizontal, "GB1"),
+            (
+                "UniGB-UTF16-H",
+                &[0x4E, 0x2D],
+                WritingMode::Horizontal,
+                "GB1",
+            ),
+            ("ETen-B5-H", &[0xA4, 0x40], WritingMode::Horizontal, "CNS1"),
+            (
+                "UniCNS-UTF16-H",
+                &[0x4E, 0x2D],
+                WritingMode::Horizontal,
+                "CNS1",
+            ),
+            (
+                "KSCms-UHC-H",
+                &[0xB0, 0xA1],
+                WritingMode::Horizontal,
+                "Korea1",
+            ),
+            (
+                "UniKS-UTF16-H",
+                &[0xAC, 0x00],
+                WritingMode::Horizontal,
+                "Korea1",
+            ),
+        ];
+        for &(name, sample, mode, ordering) in cases {
+            let cmap =
+                CMap::predefined(name, &BundledCMaps).unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert!(cmap.warnings().is_empty(), "{name}: {:?}", cmap.warnings());
+            assert_eq!(cmap.writing_mode(), mode, "{name}");
+            let info = cmap.system_info().expect(name);
+            assert_eq!(info.ordering, ordering, "{name}");
+            let (code, len) = cmap.next_code(sample);
+            assert_eq!(len, sample.len(), "{name}");
+            let cid = cmap.cid_with_len(code, len).expect(name);
+            assert!(cid > 0, "{name} mapped {sample:02X?} to CID 0");
+        }
+
+        for (ucs2_name, uni_name, sample_char) in [
+            ("Adobe-Japan1-UCS2", "UniJIS-UTF16-H", '\u{3042}'),
+            ("Adobe-GB1-UCS2", "UniGB-UTF16-H", '\u{4E2D}'),
+            ("Adobe-CNS1-UCS2", "UniCNS-UTF16-H", '\u{4E2D}'),
+            ("Adobe-Korea1-UCS2", "UniKS-UTF16-H", '\u{AC00}'),
+        ] {
+            let enc = CMap::predefined(uni_name, &BundledCMaps).expect(uni_name);
+            let cid = enc.cid_with_len(u32::from(sample_char), 2).expect(uni_name);
+            let to_uni = CMap::predefined(ucs2_name, &BundledCMaps).expect(ucs2_name);
+            assert!(to_uni.warnings().is_empty(), "{ucs2_name}");
+            assert_eq!(
+                to_uni.unicode(cid).as_deref(),
+                Some(sample_char.encode_utf8(&mut [0; 4]) as &str),
+                "{ucs2_name} CID {cid}"
+            );
+        }
     }
 }

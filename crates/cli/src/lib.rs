@@ -1096,11 +1096,17 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
     }
 
     #[test]
-    fn ocr_fallback_warns_and_honors_model_dir_env_helper() {
-        let tmp = TempDir::new("ocr_warn");
+    fn ocr_fails_fast_without_models_and_succeeds_with_explicit_template_or_bundle() {
+        use std::collections::BTreeMap;
+
+        use rupdf_ocr::{SafetensorsEntry, TensorDType, serialize_safetensors, sha256_hex};
+
+        let tmp = TempDir::new("ocr_fail_fast");
         let markup = tmp.file("page.txt");
         let pdf = tmp.file("scan.pdf");
         let out_txt = tmp.file("ocr.txt");
+        let draw_txt = tmp.file("draw_ocr.txt");
+        let conv_txt = tmp.file("conv_ocr.txt");
 
         fs::write(
             &markup,
@@ -1111,23 +1117,137 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         let (code, _, err) = exec(&["create", "-o", &pdf, &markup]);
         assert_eq!(code, EXIT_OK, "create stderr: {err}");
 
-        // `rupdf ocr` without --model-dir warns on stderr and records the warning in JSON diagnostics.
-        let (code, json_out, err) = exec(&["ocr", "--json", "-o", &out_txt, &pdf]);
-        assert_eq!(code, EXIT_OK, "ocr stderr: {err}");
+        // 1. Fail-fast when no --model-dir / RUPDF_OCR_MODEL_DIR and no explicit template flag.
+        let (code, _, err) = exec(&["ocr", "-o", &out_txt, &pdf]);
+        assert_eq!(code, EXIT_RUNTIME, "ocr must fail fast: {err}");
         assert!(
-            err.contains("no neural OCR model directory was provided"),
-            "expected fallback warning on stderr, got: {err:?}"
-        );
-        let j: Value = serde_json::from_str(&json_out).expect("ocr json");
-        let warnings = j["warnings"].as_array().expect("warnings array");
-        assert!(
-            warnings.iter().any(|w| w
-                .as_str()
-                .is_some_and(|s| s.contains("no neural OCR model directory was provided"))),
-            "expected fallback warning in diagnostics JSON: {warnings:?}"
+            err.contains("OCR model directory required")
+                && err.contains("--model-dir")
+                && err.contains("text-detection.rten")
+                && err.contains("text-recognition.rten"),
+            "expected clear --model-dir error, got: {err:?}"
         );
 
-        // `RUPDF_OCR_MODEL_DIR` resolution when `--model-dir` is omitted.
+        let (code, _, err) = exec(&["draw", "-F", "ocr.txt", "-o", &draw_txt, &pdf]);
+        assert_eq!(code, EXIT_RUNTIME, "draw -F ocr.txt must fail fast: {err}");
+        assert!(
+            err.contains("--model-dir") && err.contains("text-detection.rten"),
+            "draw stderr: {err:?}"
+        );
+
+        let (code, _, err) = exec(&["convert", "-F", "ocr.txt", "-o", &conv_txt, &pdf]);
+        assert_eq!(
+            code, EXIT_RUNTIME,
+            "convert -F ocr.txt must fail fast: {err}"
+        );
+        assert!(err.contains("--model-dir"), "convert stderr: {err:?}");
+
+        // 2. Empty --model-dir fails fast listing expected .rten model files.
+        let empty_models = tmp.path.join("empty_models");
+        fs::create_dir_all(&empty_models).expect("create empty_models");
+        let empty_models_s = empty_models.to_string_lossy().into_owned();
+        let (code, _, err) = exec(&["ocr", "--model-dir", &empty_models_s, "-o", &out_txt, &pdf]);
+        assert_eq!(code, EXIT_RUNTIME, "empty --model-dir must fail: {err}");
+        assert!(
+            err.contains("text-detection.rten") && err.contains("text-recognition.rten"),
+            "expected .rten filenames in error, got: {err:?}"
+        );
+
+        // 3. Explicit --template-ocr and -O engine=template succeed for synthetic offline tests.
+        let (code, json_out, err) =
+            exec(&["ocr", "--template-ocr", "--json", "-o", &out_txt, &pdf]);
+        assert_eq!(code, EXIT_OK, "ocr --template-ocr stderr: {err}");
+        let j: Value = serde_json::from_str(&json_out).expect("ocr json");
+        assert_eq!(j["engine_kind"], "template");
+
+        let (code, json_out, err) = exec(&[
+            "ocr",
+            "-O",
+            "engine=template",
+            "--json",
+            "-o",
+            &out_txt,
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "ocr -O engine=template stderr: {err}");
+        let j: Value = serde_json::from_str(&json_out).expect("ocr -O json");
+        assert_eq!(j["engine_kind"], "template");
+
+        let (code, _, err) = exec(&[
+            "draw",
+            "-F",
+            "ocr.txt",
+            "-O",
+            "engine=template",
+            "-o",
+            &draw_txt,
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "draw -O engine=template stderr: {err}");
+
+        let (code, _, err) = exec(&[
+            "convert",
+            "-F",
+            "ocr.txt",
+            "--template-ocr",
+            "-o",
+            &conv_txt,
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "convert --template-ocr stderr: {err}");
+
+        // 4. --model-dir containing manifest.json (Safetensors bundle) loads NeuralOcrEngine.
+        let bundle_dir = tmp.path.join("safetensors_bundle");
+        fs::create_dir_all(&bundle_dir).expect("bundle_dir");
+        let weights = serialize_safetensors(
+            &[SafetensorsEntry {
+                name: "fc.w",
+                dtype: TensorDType::F32,
+                shape: &[2, 4],
+                bytes: &[0_u8; 32],
+            }],
+            &BTreeMap::new(),
+        )
+        .expect("safetensors");
+        let digest = sha256_hex(&weights);
+        let manifest = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "cli-test-bundle",
+                "license": "Apache-2.0",
+                "languages": ["eng"],
+                "recognizer": {{
+                    "weights_file": "rec.safetensors",
+                    "sha256": "{digest}",
+                    "input_height": 4,
+                    "input_width": 4,
+                    "input_channels": 1,
+                    "alphabet": ["", "A"],
+                    "blank_index": 0,
+                    "layers": [
+                        {{"type": "flatten_to_sequence"}},
+                        {{"type": "linear", "weight": "fc.w"}}
+                    ]
+                }}
+            }}"#
+        );
+        fs::write(bundle_dir.join("manifest.json"), manifest).expect("write manifest");
+        fs::write(bundle_dir.join("rec.safetensors"), weights).expect("write weights");
+        let bundle_dir_s = bundle_dir.to_string_lossy().into_owned();
+        let (code, json_out, err) = exec(&[
+            "ocr",
+            "--model-dir",
+            &bundle_dir_s,
+            "--json",
+            "-o",
+            &out_txt,
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "ocr --model-dir bundle stderr: {err}");
+        let j: Value = serde_json::from_str(&json_out).expect("bundle json");
+        assert_eq!(j["engine_kind"], "neural");
+
+        // 5. `RUPDF_OCR_MODEL_DIR` resolution helper when `--model-dir` is omitted.
         let spec = args::FlagSpec {
             short: "d:",
             long: &[

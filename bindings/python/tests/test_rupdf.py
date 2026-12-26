@@ -87,7 +87,11 @@ def test_context_manager_slicing_and_pathlike(tmp_path: FsPath) -> None:
 
 def test_pixmap_bytes_memoryview_and_encoding(tmp_path: FsPath) -> None:
     with rupdf.open_bytes(SVG_SAMPLE, hint="sample.svg") as doc:
-        pm = doc[0].render(dpi=72.0)
+        pm_72 = doc[0].render(dpi=72.0)
+        assert pm_72.width == 150
+        assert pm_72.height == 75
+
+        pm = doc[0].render(dpi=96.0)
         assert pm.width == 200
         assert pm.height == 100
         assert pm.n == 3
@@ -194,7 +198,7 @@ def test_pdf_editing_graft_annotations_widgets_undo_redo_and_validation() -> Non
     with rupdf.open_bytes(raw_pdf, hint="edited.pdf") as doc:
         report = rupdf.validate_pdf(doc)
         assert isinstance(report, rupdf.ValidationReport)
-        assert report.is_valid
+        assert report.is_valid, report.violations
         cmp = rupdf.compare_documents(doc, doc, mode="text")
         assert isinstance(cmp, rupdf.ComparisonReport)
         assert cmp.is_equal

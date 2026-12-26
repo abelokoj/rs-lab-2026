@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::Font;
 use crate::shape::script_of;
 use crate::system::SystemFonts;
+use crate::{BundledAssets, Font};
 
 /// Remembered fallback choices; more than the distinct characters of most documents.
 const MAX_CHOICES: usize = 1 << 14;
@@ -91,6 +91,18 @@ impl FontLibrary {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a library preconfigured with the 14 bundled URW standard PDF fonts.
+    #[must_use]
+    pub fn bundled() -> Self {
+        Self::new().with_bundled_fonts()
+    }
+
+    /// Uses [`BundledAssets`] for the 14 standard PDF fonts.
+    #[must_use]
+    pub fn with_bundled_fonts(self) -> Self {
+        self.with_assets(BundledAssets)
     }
 
     /// Uses `assets` for the standard and fallback fonts.
@@ -679,5 +691,56 @@ mod tests {
         let found = library.find("mine", &FallbackQuery::default());
         assert_eq!(found.expect("added font").id(), mine.id());
         assert!(library.find("Other", &FallbackQuery::default()).is_none());
+    }
+
+    #[test]
+    fn bundled_standard14_fonts_load_without_system_fonts_and_have_outlines() {
+        let library = FontLibrary::bundled();
+        let latin = [
+            "Courier",
+            "Courier-Bold",
+            "Courier-Oblique",
+            "Courier-BoldOblique",
+            "Helvetica",
+            "Helvetica-Bold",
+            "Helvetica-Oblique",
+            "Helvetica-BoldOblique",
+            "Times-Roman",
+            "Times-Bold",
+            "Times-Italic",
+            "Times-BoldItalic",
+        ];
+        for name in latin {
+            let font = library.standard14(name).expect(name);
+            let again = library.standard14(name).expect(name);
+            assert_eq!(font.id(), again.id(), "{name} should cache one face");
+            let glyph = font.glyph_for_char('A').expect("Latin A");
+            let outline = font.outline(glyph).expect("outline for A");
+            assert!(!outline.is_empty(), "{name} A outline must not be empty");
+        }
+
+        let symbol = library.standard14("Symbol").expect("Symbol");
+        for ch in ['\u{03B1}', '\u{03C0}', '\u{2211}'] {
+            let glyph = symbol
+                .glyph_for_char(ch)
+                .unwrap_or_else(|| panic!("Symbol missing {ch:?}"));
+            let outline = symbol.outline(glyph).expect("Symbol outline");
+            assert!(
+                !outline.is_empty(),
+                "Symbol {ch:?} outline must not be empty"
+            );
+        }
+
+        let dingbats = library.standard14("ZapfDingbats").expect("ZapfDingbats");
+        for ch in ['\u{2713}', '\u{2714}', '4'] {
+            let glyph = dingbats
+                .glyph_for_char(ch)
+                .unwrap_or_else(|| panic!("ZapfDingbats missing {ch:?}"));
+            let outline = dingbats.outline(glyph).expect("ZapfDingbats outline");
+            assert!(
+                !outline.is_empty(),
+                "ZapfDingbats {ch:?} outline must not be empty"
+            );
+        }
     }
 }

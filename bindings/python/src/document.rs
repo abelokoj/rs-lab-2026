@@ -751,10 +751,12 @@ impl PyDocument {
         user_css: Option<String>,
     ) -> PyResult<Self> {
         let doc = self.require_open()?.clone();
-        let mut lay = Layout::default();
-        lay.width = width;
-        lay.height = height;
-        lay.font_size = font_size;
+        let mut lay = Layout {
+            width,
+            height,
+            font_size,
+            ..Layout::default()
+        };
         if let Some(css) = user_css {
             lay.user_css = css;
         }
@@ -778,10 +780,12 @@ impl PyDocument {
         continuous: bool,
     ) -> PyResult<Self> {
         let doc = self.require_open()?.clone();
-        let mut lay = Layout::default();
-        lay.width = width;
-        lay.height = height;
-        lay.font_size = font_size;
+        let lay = Layout {
+            width,
+            height,
+            font_size,
+            ..Layout::default()
+        };
         let mut opts = ReflowOptions::default();
         opts.mode = if continuous {
             ReflowMode::Continuous

@@ -19,10 +19,11 @@ use rupdf_core::{CancelToken, ColorRgba8, Limits, Matrix, Rect};
 use rupdf_display::{
     DisplayList, Event, PageOptions, PageParts, PagedDocument, ReplayOptions, Usage,
 };
+use rupdf_font::Font;
 use rupdf_ocr::{
-    DeskewMode, LanguageSpec, ModelStore, NeuralOcrEngine, OcrDocumentResult, OcrEngine,
-    OcrOptions, OcrResult, OcrScope, OcrWriteOptions, TemplateOcrEngine, ocr_display_list,
-    write_ocr_output,
+    DEFAULT_LATIN_CHARSET, DeskewMode, LanguageSpec, ModelStore, NeuralOcrEngine,
+    OcrDocumentResult, OcrEngine, OcrEngineKind, OcrError, OcrOptions, OcrResult, OcrScope,
+    OcrWriteOptions, OcrsEngine, TemplateOcrEngine, ocr_display_list, write_ocr_output,
 };
 use rupdf_output::{OutputFormat, PageExtras, PagePattern, Sink, WriterOptions, create_writer};
 use rupdf_pdf::content::{LayerState, LayerVisibility};
@@ -45,9 +46,8 @@ use crate::pages::parse_page_ranges;
 /// Environment variable supplying an external neural OCR model directory when `--model-dir` is omitted.
 pub(crate) const OCR_ENV_MODEL_DIR: &str = "RUPDF_OCR_MODEL_DIR";
 
-/// Warning emitted whenever OCR falls back to the built-in basic ASCII template recognizer.
-pub(crate) const OCR_TEMPLATE_FALLBACK_WARNING: &str = "no neural OCR model directory was provided (pass --model-dir or set RUPDF_OCR_MODEL_DIR); \
-     using built-in basic ASCII template OCR fallback";
+/// Fail-fast error emitted when OCR runs without `--model-dir` / `RUPDF_OCR_MODEL_DIR` or explicit template mode.
+pub(crate) const OCR_MODEL_DIR_REQUIRED_ERROR: &str = "OCR model directory required: pass --model-dir <dir> (or set RUPDF_OCR_MODEL_DIR) containing text-detection.rten and text-recognition.rten";
 
 const DRAW_SHORT: &str = "qp:o:F:R:r:w:h:fB:c:e:G:Is:A:DiW:H:S:T:t:d:U:XLvPl:y:Yz:Z:M:NO:am:Kb:k:";
 
@@ -55,6 +55,9 @@ const DRAW_LONG: &[LongFlag] = &[
     LongFlag::value("models"),
     LongFlag::value("model-dir"),
     LongFlag::value("scope"),
+    LongFlag::value("engine"),
+    LongFlag::switch("template-ocr"),
+    LongFlag::value("font"),
     LongFlag::value("tint"),
     LongFlag::switch("alpha"),
     LongFlag::value("font-dir"),
@@ -202,12 +205,23 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     match target {
         TargetFormat::Ocr(ocr_fmt) => {
-            let ocr_lang = parsed
-                .value('t')
-                .or_else(|| parsed.value('l'))
-                .unwrap_or("eng");
-            let mut ocr_opts = OcrOptions::for_language(ocr_lang)?;
-            ocr_opts.dpi = dpi_x;
+            let mut ocr_opts = if !extra_writer_opts.is_empty() {
+                let (opts, warnings) = OcrOptions::parse(&extra_writer_opts)?;
+                if !quiet {
+                    for w in warnings {
+                        writeln!(io.stderr, "warning: {w}")?;
+                    }
+                }
+                opts
+            } else {
+                OcrOptions::default()
+            };
+            if let Some(ocr_lang) = parsed.value('t').or_else(|| parsed.value('l')) {
+                ocr_opts.language = LanguageSpec::parse(ocr_lang)?;
+            }
+            if parsed.value('r').is_some() || extra_writer_opts.is_empty() {
+                ocr_opts.dpi = dpi_x;
+            }
             ocr_opts.limits = doc.limits();
             if let Some(skew) = parsed.value('k') {
                 ocr_opts.deskew = match skew.to_ascii_lowercase().as_str() {
@@ -218,14 +232,24 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             if let Some(scope_name) = parsed.long_value("scope") {
                 ocr_opts.selective.scope = OcrScope::parse(scope_name)?;
             }
+            if let Some(eng_name) = parsed.long_value("engine") {
+                ocr_opts.engine = OcrEngineKind::parse(eng_name)
+                    .map_err(|err| CliError::usage(err.to_string()))?;
+            }
+            let explicit_template = parsed.has_long("template-ocr");
+            if explicit_template {
+                ocr_opts.engine = OcrEngineKind::Template;
+            }
+            let custom_font = load_optional_ocr_font(parsed.long_value("font"))?;
             let model_dirs = resolve_ocr_model_dirs(&parsed);
-            let engine = build_ocr_engine(
-                &model_dirs,
-                &ocr_opts.language,
-                &ocr_opts.limits,
-                &ocr_opts.diagnostics,
-                io,
-            )?;
+            let (engine, _engine_kind) = build_ocr_engine(&CliOcrEngineRequest {
+                model_dirs: &model_dirs,
+                language: &ocr_opts.language,
+                engine_kind: ocr_opts.engine,
+                explicit_template,
+                custom_font: custom_font.as_ref(),
+                limits: &ocr_opts.limits,
+            })?;
 
             let ocr_pages = run_with_threads(threads, || {
                 selected_pages
@@ -238,8 +262,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             page_box_name,
                             text_filter,
                         )?;
-                        ocr_display_list(page_idx, list, engine.as_ref(), &ocr_opts, None)
-                            .map_err(CliError::from)
+                        ocr_display_list(
+                            page_idx,
+                            list,
+                            engine.as_ref(),
+                            &ocr_opts,
+                            custom_font.as_ref(),
+                        )
+                        .map_err(CliError::from)
                     })
                     .collect::<CliResult<Vec<_>>>()
             })?;
@@ -260,7 +290,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 pages: ocr_pages,
                 warnings,
             };
-            let write_opts = OcrWriteOptions::default();
+            let mut write_opts = OcrWriteOptions::default();
+            write_opts.layer_font = custom_font;
             let buf = write_ocr_output(&doc_result, ocr_fmt, Vec::new(), &write_opts)?;
             write_final_bytes(io, output_path, &buf, json_mode)?;
         }
@@ -1357,38 +1388,122 @@ pub(crate) fn resolve_ocr_model_dirs_with_env(
     dirs
 }
 
-/// Builds an OCR engine from configured local model directories, default local store, or falls
-/// back to the built-in zero-download [`TemplateOcrEngine`] with an explicit warning.
+/// Loads an optional TrueType/OpenType font file for OCR template synthesis or invisible text output.
+pub(crate) fn load_optional_ocr_font(font_path: Option<&str>) -> CliResult<Option<Font>> {
+    let Some(path) = font_path else {
+        return Ok(None);
+    };
+    let font_bytes = fs::read(path)
+        .map_err(|err| CliError::runtime(format!("cannot read font {path:?}: {err}")))?;
+    Ok(Some(Font::from_bytes(font_bytes.into(), 0)?))
+}
+
+/// Parameters controlling CLI OCR engine selection and loading.
+pub(crate) struct CliOcrEngineRequest<'a> {
+    pub model_dirs: &'a [PathBuf],
+    pub language: &'a LanguageSpec,
+    pub engine_kind: OcrEngineKind,
+    pub explicit_template: bool,
+    pub custom_font: Option<&'a Font>,
+    pub limits: &'a Limits,
+}
+
+fn build_template_ocr_engine(font: Option<&Font>) -> CliResult<Box<dyn OcrEngine>> {
+    if let Some(font) = font {
+        Ok(Box::new(TemplateOcrEngine::from_font(
+            font,
+            DEFAULT_LATIN_CHARSET,
+        )?))
+    } else {
+        Ok(Box::new(TemplateOcrEngine::builtin_latin()))
+    }
+}
+
+/// Builds an OCR engine from configured local `.rten` or `Safetensors` model directories, or fails
+/// fast unless the caller explicitly requested [`TemplateOcrEngine`].
 pub(crate) fn build_ocr_engine(
+    req: &CliOcrEngineRequest<'_>,
+) -> CliResult<(Box<dyn OcrEngine>, &'static str)> {
+    if req.engine_kind == OcrEngineKind::Template || req.explicit_template {
+        return Ok((build_template_ocr_engine(req.custom_font)?, "template"));
+    }
+
+    if req.model_dirs.is_empty() {
+        if req.engine_kind == OcrEngineKind::Auto && req.custom_font.is_some() {
+            return Ok((build_template_ocr_engine(req.custom_font)?, "template"));
+        }
+        return Err(CliError::runtime(OCR_MODEL_DIR_REQUIRED_ERROR));
+    }
+
+    match req.engine_kind {
+        OcrEngineKind::Template => unreachable!("handled above"),
+        OcrEngineKind::Ocrs => load_ocrs_from_dirs(req.model_dirs, req.language),
+        OcrEngineKind::Neural => load_neural_from_dirs(req.model_dirs, req.language, req.limits),
+        OcrEngineKind::Auto => {
+            let mut partial_rten_err: Option<OcrError> = None;
+            for dir in req.model_dirs {
+                if OcrsEngine::has_model_files(dir, req.language) {
+                    match OcrsEngine::from_dir(dir, req.language) {
+                        Ok(engine) => return Ok((Box::new(engine), "ocrs")),
+                        Err(err @ OcrError::ModelNotFound { .. }) => {
+                            if partial_rten_err.is_none() {
+                                partial_rten_err = Some(err);
+                            }
+                        }
+                        Err(err) => return Err(CliError::from(err)),
+                    }
+                }
+            }
+
+            let mut store = ModelStore::new();
+            for dir in req.model_dirs {
+                store.add_directory(dir);
+            }
+            match store.load_bundle(req.language, req.limits) {
+                Ok(_) => Ok((Box::new(NeuralOcrEngine::new(store)), "neural")),
+                Err(OcrError::ModelNotInstalled { .. }) => {
+                    if let Some(err) = partial_rten_err {
+                        return Err(CliError::runtime(err.to_string()));
+                    }
+                    load_ocrs_from_dirs(req.model_dirs, req.language)
+                }
+                Err(err) => Err(CliError::from(err)),
+            }
+        }
+    }
+}
+
+fn load_ocrs_from_dirs(
+    model_dirs: &[PathBuf],
+    language: &LanguageSpec,
+) -> CliResult<(Box<dyn OcrEngine>, &'static str)> {
+    let mut last_missing: Option<OcrError> = None;
+    for dir in model_dirs {
+        match OcrsEngine::from_dir(dir, language) {
+            Ok(engine) => return Ok((Box::new(engine), "ocrs")),
+            Err(err @ OcrError::ModelNotFound { .. }) => {
+                last_missing = Some(err);
+            }
+            Err(err) => return Err(CliError::from(err)),
+        }
+    }
+    match last_missing {
+        Some(err) => Err(CliError::runtime(err.to_string())),
+        None => Err(CliError::runtime(OCR_MODEL_DIR_REQUIRED_ERROR)),
+    }
+}
+
+fn load_neural_from_dirs(
     model_dirs: &[PathBuf],
     language: &LanguageSpec,
     limits: &Limits,
-    diagnostics: &rupdf_core::Diagnostics,
-    io: &mut RunIo<'_>,
-) -> CliResult<Box<dyn OcrEngine>> {
-    if !model_dirs.is_empty() {
-        let mut store = ModelStore::new();
-        for dir in model_dirs {
-            store.add_directory(dir);
-        }
-        return match store.load_bundle(language, limits) {
-            Ok(_) => Ok(Box::new(NeuralOcrEngine::new(store))),
-            Err(err) => Err(CliError::runtime(format!(
-                "no matching OCR model bundle for '{}' found in {:?}: {err}",
-                language.canonical_string(),
-                model_dirs
-            ))),
-        };
+) -> CliResult<(Box<dyn OcrEngine>, &'static str)> {
+    let mut store = ModelStore::new();
+    for dir in model_dirs {
+        store.add_directory(dir);
     }
-
-    let store = ModelStore::with_default_paths();
-    if store.load_bundle(language, limits).is_ok() {
-        return Ok(Box::new(NeuralOcrEngine::new(store)));
-    }
-
-    writeln!(io.stderr, "warning: {OCR_TEMPLATE_FALLBACK_WARNING}")?;
-    diagnostics.warn(OCR_TEMPLATE_FALLBACK_WARNING);
-    Ok(Box::new(TemplateOcrEngine::builtin_latin()))
+    store.load_bundle(language, limits)?;
+    Ok((Box::new(NeuralOcrEngine::new(store)), "neural"))
 }
 
 pub(crate) fn run_with_threads<R: Send>(
@@ -1473,7 +1588,8 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -U <css>       User CSS file for reflowable documents\n\
            -X             Disable document CSS styles\n\
            -t <lang>      OCR language(s), e.g. eng or eng+deu (alias: -l)\n\
-           -d <dir>       Local OCR model directory (alias: --models)\n\
+           -d <dir>       Local OCR model directory (aliases: --model-dir, --models)\n\
+           --template-ocr Explicitly run synthetic offline template OCR without .rten models\n\
            -k <mode>      OCR deskew mode (auto, 0=off)\n\
            -D -P -a -i -q -v  Display/parallel/error/verbosity compatibility switches\n\
            --json         Emit machine-readable JSON summary to stdout",

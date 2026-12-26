@@ -257,6 +257,22 @@ static NAME_TO_TEXT: LazyLock<HashMap<&'static str, String>> =
 static DINGBAT_TO_TEXT: LazyLock<HashMap<&'static str, String>> =
     LazyLock::new(|| parse_list(ZAPF_DINGBATS_LIST).collect());
 
+static CHAR_TO_DINGBAT: LazyLock<HashMap<char, &'static str>> = LazyLock::new(|| {
+    let mut names = HashMap::new();
+    for (name, text) in parse_list(ZAPF_DINGBATS_LIST) {
+        let mut chars = text.chars();
+        if let (Some(character), None) = (chars.next(), chars.next()) {
+            names.entry(character).or_insert(name);
+        }
+    }
+    names
+});
+
+/// Returns the `ZapfDingbats` glyph name of `character`, such as `a19` for `\u{2713}`.
+pub(crate) fn zapf_dingbats_char_to_name(character: char) -> Option<&'static str> {
+    CHAR_TO_DINGBAT.get(&character).copied()
+}
+
 /// Several names can share a character. Names used by the encodings win, since fonts use those.
 static CHAR_TO_NAME: LazyLock<HashMap<char, &'static str>> = LazyLock::new(|| {
     let encoded = [

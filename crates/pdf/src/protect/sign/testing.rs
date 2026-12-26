@@ -56,7 +56,7 @@ fn issue(
     validity: (i64, i64),
     extensions: Vec<Vec<u8>>,
 ) -> Issued {
-    let point = key(secret).verifying_key().to_encoded_point(false);
+    let point = key(secret).verifying_key().to_sec1_point(false);
     let key_info = asn1::sequence([
         asn1::algorithm(oid::EC_PUBLIC_KEY, &asn1::oid(oid::P256)),
         encode(asn1::BIT_STRING, &[&[0], point.as_bytes()].concat()),

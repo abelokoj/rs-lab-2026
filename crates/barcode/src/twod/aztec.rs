@@ -659,7 +659,8 @@ fn decode_mode_message(compact: bool, bits: &[u8]) -> Option<(u8, usize)> {
     }
 }
 
-/// Coordinates of the spiral layer bit stream (clockwise: top, right, bottom, left, 2 bits wide per layer).
+/// Coordinates of the spiral layer bit stream per ISO/IEC 24778 (counter-clockwise:
+/// left top-to-bottom, bottom left-to-right, right bottom-to-top, top right-to-left, 2 bits wide per layer).
 fn spiral_bit_coords(compact: bool, layers: u8) -> Vec<(u32, u32)> {
     let map = alignment_map(compact, layers);
     let base = map.len();
@@ -670,18 +671,18 @@ fn spiral_bit_coords(compact: bool, layers: u8) -> Vec<(u32, u32)> {
         let row_size = (layers as usize - i) * 4 + if compact { 9 } else { 12 };
         let low = i * 2;
         let high = base - 1 - low;
-        // 4 sides: top (0), right (1), bottom (2), left (3), each 2 modules thick.
+        // 4 sides: left (0), bottom (1), right (2), top (3), each 2 modules thick.
         let mut side = vec![[(0_u32, 0_u32); 2]; row_size * 4];
         for j in 0..row_size {
             for k in 0..2 {
-                // Top: left to right
-                side[j][k] = (map[low + j], map[low + k]);
-                // Right: top to bottom
-                side[row_size + j][k] = (map[high - k], map[low + j]);
-                // Bottom: right to left
-                side[row_size * 2 + j][k] = (map[high - j], map[high - k]);
-                // Left: bottom to top
-                side[row_size * 3 + j][k] = (map[low + k], map[high - j]);
+                // Left: top to bottom
+                side[j][k] = (map[low + k], map[low + j]);
+                // Bottom: left to right
+                side[row_size + j][k] = (map[low + j], map[high - k]);
+                // Right: bottom to top
+                side[row_size * 2 + j][k] = (map[high - k], map[high - j]);
+                // Top: right to left
+                side[row_size * 3 + j][k] = (map[high - j], map[low + k]);
             }
         }
         // Emit in ISO/IEC 24778 order: pairs (outer, inner) along each side.
@@ -784,7 +785,7 @@ fn mode_message_coords(center: i32, compact: bool) -> Vec<(u32, u32)> {
     coords
 }
 
-/// Encodes `payload` into an Aztec Code symbol (Compact 1–4 or Full-Range 1–32).
+/// Encodes `payload` into an Aztec Code symbol (Compact 1-4 or Full-Range 1-32).
 pub(crate) fn encode(
     payload: &[u8],
     options: &EncodeOptions,

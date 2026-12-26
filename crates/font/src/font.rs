@@ -15,7 +15,7 @@ use read_fonts::types::{GlyphId as RawGlyphId, NameId};
 use rupdf_core::{Path, Point, Rect};
 use skrifa::ScalerFont;
 
-use crate::encoding::{glyph_name_to_unicode, unicode_to_glyph_name};
+use crate::encoding::{glyph_name_to_unicode, unicode_to_glyph_name, zapf_dingbats_char_to_name};
 use crate::sfnt::{self, Sfnt, SharedSlice};
 use crate::synthetic::SyntheticStyle;
 use crate::type1::Type1Font;
@@ -465,13 +465,20 @@ impl Font {
 
     /// Returns the glyph of a character.
     ///
-    /// Fonts without a Unicode table are searched by symbol code, then by glyph name.
+    /// Fonts without a Unicode table, or symbol fonts whose Unicode table covers only one-byte
+    /// codes, are also searched by symbol code and by glyph name.
     #[must_use]
     pub fn glyph_for_char(&self, character: char) -> Option<GlyphId> {
         let by_name = || {
             let standard = unicode_to_glyph_name(character);
             standard
                 .and_then(|name| self.glyph_for_name(name))
+                .or_else(|| {
+                    self.is_zapf_dingbats()
+                        .then(|| zapf_dingbats_char_to_name(character))
+                        .flatten()
+                        .and_then(|name| self.glyph_for_name(name))
+                })
                 .or_else(|| self.glyph_for_name(&format!("uni{:04X}", u32::from(character))))
         };
         let Face::Model(face) = &self.inner.face else {
@@ -481,14 +488,21 @@ impl Font {
         if let Some(glyph) = charmap.map_unicode(character) {
             return Some(GlyphId(glyph.to_u32()));
         }
-        if self.has_cmap(CmapTable::WindowsSymbol) {
-            return self.cmap_glyph(CmapTable::WindowsSymbol, u32::from(character));
+        if self.has_cmap(CmapTable::WindowsSymbol)
+            && let Some(glyph) = self.cmap_glyph(CmapTable::WindowsSymbol, u32::from(character))
+        {
+            return Some(glyph);
         }
-        if charmap.has_unicode() {
-            None
-        } else {
+        if !charmap.has_unicode() || !character.is_ascii() {
             by_name()
+        } else {
+            None
         }
+    }
+
+    fn is_zapf_dingbats(&self) -> bool {
+        let key = crate::library::normalized(self.name());
+        key == "d050000l" || key.contains("zapfdingbats")
     }
 
     /// Returns the character a glyph stands for, from the font's own character map and names.

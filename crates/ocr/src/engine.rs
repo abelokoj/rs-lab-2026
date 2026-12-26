@@ -1,6 +1,8 @@
 //! Pluggable [`OcrEngine`] trait, [`NeuralOcrEngine`], and built-in [`TemplateOcrEngine`].
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use rupdf_codec::image::ImageData;
@@ -44,20 +46,81 @@ pub enum DeskewMode {
     Off,
 }
 
-/// Whether 90°/180°/270° page rotation detection runs before recognition.
+/// Whether 90/180/270 degree page rotation detection runs before recognition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OrientationMode {
-    /// Automatically detect 0°/90°/180°/270° page orientation and map coordinates back.
+    /// Automatically detect 0/90/180/270 degree page orientation and map coordinates back.
     #[default]
     Auto,
-    /// Assume the image is already upright (`0°`).
+    /// Assume the image is already upright (`0` degrees).
     Keep,
+}
+
+/// Selection policy for which OCR engine backend to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OcrEngineKind {
+    /// Automatically select an installed real neural model (`ocrs` `.rten` files or `Safetensors`
+    /// manifest bundle). Never silently falls back to [`TemplateOcrEngine`].
+    #[default]
+    Auto,
+    /// Pure-Rust `ocrs` + `rten` engine loading `.rten` detection and recognition models.
+    Ocrs,
+    /// Pure-Rust `Safetensors` manifest neural engine ([`NeuralOcrEngine`]).
+    Neural,
+    /// Built-in font/bitmap template matcher ([`TemplateOcrEngine`]) for synthetic offline tests.
+    Template,
+}
+
+impl OcrEngineKind {
+    /// Returns the canonical option token for this engine kind.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ocrs => "ocrs",
+            Self::Neural => "neural",
+            Self::Template => "template",
+        }
+    }
+
+    /// Parses an engine kind token (`"auto"`, `"ocrs"`, `"neural"`, or `"template"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OcrError::InvalidOptions`] for unrecognized engine names.
+    pub fn parse(value: &str) -> Result<Self, OcrError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "ocrs" | "rten" => Ok(Self::Ocrs),
+            "neural" | "safetensors" => Ok(Self::Neural),
+            "template" | "builtin" => Ok(Self::Template),
+            other => Err(OcrError::InvalidOptions(format!(
+                "unknown OCR engine {other:?}; expected auto, ocrs, neural, or template"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for OcrEngineKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for OcrEngineKind {
+    type Err = OcrError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
 }
 
 /// Configuration for running OCR on a pixmap, page, or document.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct OcrOptions {
+    /// Requested OCR engine backend (`auto` by default; never silently falls back to template).
+    pub engine: OcrEngineKind,
     /// Target language(s) in priority order (default `"eng"`).
     pub language: LanguageSpec,
     /// Rasterization resolution in DPI when rendering vector pages for OCR (default `300.0`).
@@ -85,6 +148,7 @@ pub struct OcrOptions {
 impl Default for OcrOptions {
     fn default() -> Self {
         Self {
+            engine: OcrEngineKind::Auto,
             language: LanguageSpec::default(),
             dpi: 300.0,
             binarize: BinarizeMethod::Auto,
@@ -115,10 +179,11 @@ impl OcrOptions {
 
     /// Parses a `MuPDF`-compatible OCR option string (comma-separated, query string, or JSON).
     ///
-    /// Supported keys: `language` (or `ocr-language`), `dpi` (or `resolution`), `deskew`,
-    /// `orientation`, `binarize` (`auto`, `otsu`, `sauvola`, `niblack`), `ctc-beam`,
-    /// `min-confidence`, `scope` (`all`, `textless-pages`, `textless-regions`),
-    /// `ignore-invisible`, and `min-existing-chars`.
+    /// Supported keys: `engine` (or `ocr-engine`: `auto`, `ocrs`, `neural`, `template`),
+    /// `language` (or `ocr-language`), `dpi` (or `resolution`), `deskew`, `orientation`,
+    /// `binarize` (`auto`, `otsu`, `sauvola`, `niblack`), `ctc-beam`, `min-confidence`,
+    /// `scope` (`all`, `textless-pages`, `textless-regions`), `ignore-invisible`, and
+    /// `min-existing-chars`.
     ///
     /// # Errors
     ///
@@ -127,6 +192,12 @@ impl OcrOptions {
         let mut opts = Options::parse(text)?;
         let mut out = Self::default();
 
+        if let Some(engine) = opts
+            .take_string("engine")
+            .or_else(|| opts.take_string("ocr-engine"))
+        {
+            out.engine = OcrEngineKind::parse(&engine)?;
+        }
         if let Some(lang) = opts
             .take_string("language")
             .or_else(|| opts.take_string("ocr-language"))
@@ -1340,7 +1411,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-fn pixel_rect_to_points(rect: Rect, origin: (i32, i32), dpi: (f32, f32)) -> Rect {
+pub(crate) fn pixel_rect_to_points(rect: Rect, origin: (i32, i32), dpi: (f32, f32)) -> Rect {
     let sx = 72.0 / dpi.0.max(1.0);
     let sy = 72.0 / dpi.1.max(1.0);
     let ox = origin.0 as f32;
@@ -1351,6 +1422,43 @@ fn pixel_rect_to_points(rect: Rect, origin: (i32, i32), dpi: (f32, f32)) -> Rect
         (ox + rect.x1) * sx,
         (oy + rect.y1) * sy,
     )
+}
+
+/// Maps a bounding rectangle from a deskewed image (rotated counter-clockwise by `skew_degrees`
+/// around `(orig_width / 2, orig_height / 2)`) back into the original un-deskewed pixel grid.
+pub(crate) fn map_deskewed_rect_to_original(
+    rect: Rect,
+    skew_degrees: f32,
+    orig_width: f32,
+    orig_height: f32,
+) -> Rect {
+    if !rect.is_valid() || !skew_degrees.is_finite() || skew_degrees.abs() < 0.08 {
+        return rect;
+    }
+    let (sin, cos) = f64::from(skew_degrees).to_radians().sin_cos();
+    let cx = f64::from(orig_width) * 0.5;
+    let cy = f64::from(orig_height) * 0.5;
+    let corners = [
+        (rect.x0, rect.y0),
+        (rect.x1, rect.y0),
+        (rect.x1, rect.y1),
+        (rect.x0, rect.y1),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (px, py) in corners {
+        let dx = f64::from(px) - cx;
+        let dy = f64::from(py) - cy;
+        let ox = ((cx + dx * cos - dy * sin) as f32).clamp(0.0, orig_width);
+        let oy = ((cy + dx * sin + dy * cos) as f32).clamp(0.0, orig_height);
+        min_x = min_x.min(ox);
+        min_y = min_y.min(oy);
+        max_x = max_x.max(ox);
+        max_y = max_y.max(oy);
+    }
+    Rect::new(min_x, min_y, max_x, max_y)
 }
 
 /// Built-in 7x9 geometric sans-serif bitmaps (row bit 6 = left, bit 0 = right) for zero-font
@@ -1460,11 +1568,12 @@ mod tests {
     #[test]
     fn options_parse_mupdf_style_strings() {
         let (opts, warns) = OcrOptions::parse(
-            "language=eng+deu,dpi=200,deskew=no,orientation=no,binarize=sauvola,ctc-beam=4,\
+            "engine=ocrs,language=eng+deu,dpi=200,deskew=no,orientation=no,binarize=sauvola,ctc-beam=4,\
              min-confidence=0.25,scope=textless-regions,ignore-invisible=yes,min-existing-chars=8",
         )
         .expect("parses options");
         assert!(warns.is_empty());
+        assert_eq!(opts.engine, OcrEngineKind::Ocrs);
         assert_eq!(opts.language.canonical_string(), "eng+deu");
         assert_eq!(opts.dpi, 200.0);
         assert_eq!(opts.deskew, DeskewMode::Off);
@@ -1476,6 +1585,13 @@ mod tests {
             InvisibleTextPolicy::IgnoreInvisible
         );
         assert_eq!(opts.selective.min_existing_chars, 8);
+
+        let (tpl_opts, tpl_warns) =
+            OcrOptions::parse("engine=template").expect("parses engine=template");
+        assert!(tpl_warns.is_empty());
+        assert_eq!(tpl_opts.engine, OcrEngineKind::Template);
+
+        assert!(OcrOptions::parse("engine=nonexistent").is_err());
     }
 
     #[test]

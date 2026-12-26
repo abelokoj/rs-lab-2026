@@ -1,4 +1,4 @@
-//! Pure-Rust barcode encoding and decoding for `RuPDF` covering all 20 1D and 2D symbologies.
+//! Pure-Rust barcode encoding and decoding for `RuPDF` across 14 ISO/IEC 1D and 2D symbologies.
 //!
 //! Supports encoding to resolution-independent vector [`DisplayList`]s, [`Pixmap`]s,
 //! [`ImageData`], and SVG documents, as well as multi-barcode detection and decoding from
@@ -6,10 +6,12 @@
 //!
 //! # Supported Symbologies
 //!
-//! - **1D linear (12):** `Codabar`, `Code39`, `Code93`, `Code128`, `DataBar`, `DataBarExpanded`,
-//!   `DataBarLimited`, `Ean8`, `Ean13`, `Itf`, `UpcA`, `UpcE`.
-//! - **2D matrix & stacked (8):** `Aztec`, `DataMatrix`, `MaxiCode`, `Pdf417`, `MicroPdf417`,
-//!   `QrCode`, `MicroQrCode`, `RmQrCode`.
+//! - **1D linear (9):** `Codabar`, `Code39`, `Code93`, `Code128`, `Ean8`, `Ean13`, `Itf`,
+//!   `UpcA`, `UpcE`.
+//! - **2D matrix & stacked (5):** `Aztec`, `DataMatrix`, `Pdf417`, `QrCode`, `MicroQrCode`.
+//! - **Gated formats (6):** `DataBar`, `DataBarExpanded`, `DataBarLimited`, `MaxiCode`,
+//!   `MicroPdf417`, and `RmQrCode` are recognized by [`BarcodeFormat`] but gated behind
+//!   [`BarcodeError::Unsupported`]. `DX Film Edge` (`dxfilmedge`) is intentionally omitted.
 //!
 //! # Examples
 //!
@@ -75,18 +77,22 @@ pub fn encode(
 
 /// Encodes arbitrary payload bytes into a [`BarcodeSymbol`] for `format`.
 ///
-/// Linear symbologies require valid UTF-8/ASCII payloads; 2D matrix and stacked symbologies
-/// (`QrCode`, `MicroQrCode`, `RmQrCode`, `DataMatrix`, `Aztec`, `Pdf417`, `MicroPdf417`,
-/// `MaxiCode`) accept arbitrary binary byte slices.
+/// Linear symbologies require valid UTF-8/ASCII payloads; active 2D matrix and stacked
+/// symbologies (`QrCode`, `MicroQrCode`, `DataMatrix`, `Aztec`, `Pdf417`) accept arbitrary
+/// binary byte slices.
 ///
 /// # Errors
 ///
-/// Returns [`BarcodeError::InvalidInput`] or [`BarcodeError::CapacityExceeded`] if encoding fails.
+/// Returns [`BarcodeError::Unsupported`] if `format` is gated, [`BarcodeError::InvalidInput`]
+/// or [`BarcodeError::CapacityExceeded`] if encoding fails.
 pub fn encode_bytes(
     format: BarcodeFormat,
     payload: &[u8],
     options: &EncodeOptions,
 ) -> Result<BarcodeSymbol, BarcodeError> {
+    if !format.is_supported() {
+        return Err(BarcodeError::unsupported(format));
+    }
     if format.is_linear() {
         oned::encode_linear(format, payload, options)
     } else {
@@ -109,6 +115,7 @@ pub fn decode_pixmap(
     options: &DecodeOptions,
 ) -> Result<Vec<DecodedBarcode>, BarcodeError> {
     options.cancel.check()?;
+    validate_decode_formats(options)?;
     let gray = GrayImage::from_pixmap(pixmap, &options.limits)?;
     decode_gray(&gray, options)
 }
@@ -119,13 +126,15 @@ pub fn decode_pixmap(
 ///
 /// # Errors
 ///
-/// Returns [`BarcodeError::Cancelled`], [`BarcodeError::LimitExceeded`], or
+/// Returns [`BarcodeError::Unsupported`] if an unsupported format is explicitly requested,
+/// [`BarcodeError::Cancelled`], [`BarcodeError::LimitExceeded`], or
 /// [`BarcodeError::DecodeFailed`] on unsupported sample formats.
 pub fn decode_image(
     image: &ImageData,
     options: &DecodeOptions,
 ) -> Result<Vec<DecodedBarcode>, BarcodeError> {
     options.cancel.check()?;
+    validate_decode_formats(options)?;
     let gray = GrayImage::from_image_data(image, &options.limits)?;
     decode_gray(&gray, options)
 }
@@ -135,13 +144,15 @@ pub fn decode_image(
 ///
 /// # Errors
 ///
-/// Returns [`BarcodeError::Render`] if rendering fails, [`BarcodeError::Cancelled`] if cancelled,
+/// Returns [`BarcodeError::Unsupported`] if an unsupported format is explicitly requested,
+/// [`BarcodeError::Render`] if rendering fails, [`BarcodeError::Cancelled`] if cancelled,
 /// or [`BarcodeError::LimitExceeded`] if limits are exceeded.
 pub fn decode_page(
     list: &DisplayList,
     options: &DecodeOptions,
 ) -> Result<Vec<DecodedBarcode>, BarcodeError> {
     options.cancel.check()?;
+    validate_decode_formats(options)?;
     let dpi = if options.render_dpi.is_finite() && options.render_dpi >= 36.0 {
         options.render_dpi.min(1200.0)
     } else {
@@ -188,12 +199,20 @@ pub fn decode_display_list(
     decode_page(list, options)
 }
 
+fn validate_decode_formats(options: &DecodeOptions) -> Result<(), BarcodeError> {
+    if let Some(&unsupported) = options.formats.iter().find(|f| !f.is_supported()) {
+        return Err(BarcodeError::unsupported(unsupported));
+    }
+    Ok(())
+}
+
 /// Core multi-pass grayscale decoder: binarizer selection, rotations, sub-region scanning,
 /// and result deduplication.
 fn decode_gray(
     gray: &GrayImage,
     options: &DecodeOptions,
 ) -> Result<Vec<DecodedBarcode>, BarcodeError> {
+    validate_decode_formats(options)?;
     if options.max_results == 0 {
         return Ok(Vec::new());
     }

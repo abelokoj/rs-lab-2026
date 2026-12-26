@@ -1,0 +1,18 @@
+# External public test corpus lock manifest for `cargo xtask fetch-corpus`.
+# Files listed here are downloaded on demand into `parity/files/` (ignored by git)
+# and verified against their pinned SHA-256 digests before use.
+#
+# Columns (tab-separated):
+# id	suite	license	sha256	url	rel_path
+
+pdfjs-basicapi	pdf.js	Apache-2.0	925853d98d67d5dae7473c635f932958e1695ce1029d23b2ecd2531cb65f1f14	https://raw.githubusercontent.com/mozilla/pdf.js/901028623eabe97a7bd611627200d4a3659de4aa/test/pdfs/basicapi.pdf	pdfjs/basicapi.pdf
+pdfjs-embedded-font	pdf.js	Apache-2.0	4b7588e070cd37c7cfa2ce0a493ba9ec6d57fb36a2ca3c6ab50c74a7818a2f9a	https://raw.githubusercontent.com/mozilla/pdf.js/901028623eabe97a7bd611627200d4a3659de4aa/test/pdfs/Embedded_font.pdf	pdfjs/Embedded_font.pdf
+pdfjs-shading-pattern	pdf.js	Apache-2.0	13ac785e8445fbf01d5a8200e0e899daa204cdbe723b02f38f8af61ac48707bb	https://raw.githubusercontent.com/mozilla/pdf.js/901028623eabe97a7bd611627200d4a3659de4aa/test/pdfs/ShowText-ShadingPattern.pdf	pdfjs/ShowText-ShadingPattern.pdf
+pdfjs-alphatrans	pdf.js	Apache-2.0	234c0ab8e9458f4d17133b08d2b66170eeb92be2a80e1508aa5117a2bf568f63	https://raw.githubusercontent.com/mozilla/pdf.js/901028623eabe97a7bd611627200d4a3659de4aa/test/pdfs/alphatrans.pdf	pdfjs/alphatrans.pdf
+pdfjs-annotation-line	pdf.js	Apache-2.0	cea9ed8cf5726fa643da0c083bc8db8df790ab5e7ee9a2b62224aab73d9fa742	https://raw.githubusercontent.com/mozilla/pdf.js/901028623eabe97a7bd611627200d4a3659de4aa/test/pdfs/annotation-line.pdf	pdfjs/annotation-line.pdf
+pdfjs-acroform-calc	pdf.js	Apache-2.0	9081aad78cb6bb1871eb5c51addbe75ce73e4617a3e1fa15aa3da21232b6b755	https://raw.githubusercontent.com/mozilla/pdf.js/901028623eabe97a7bd611627200d4a3659de4aa/test/pdfs/acroform_calculation_order.pdf	pdfjs/acroform_calculation_order.pdf
+verapdf-pdfa1a-unicode-cmap	veraPDF-corpus	CC-BY-4.0	42df79430e88e6ce0e8fbe8f5c81111502d3b28dcb4b3959e76ba6ee3ab4fdc1	https://raw.githubusercontent.com/veraPDF/veraPDF-corpus/bb75f4f0073d9350dfd058c0162a367e6fadf25e/PDF_A-1a/6.3%20Fonts/6.3.8%20Unicode%20character%20maps/veraPDF%20test%20suite%206-3-8-t01-pass-a.pdf	verapdf/pdfa1a-6-3-8-t01-pass-a.pdf
+verapdf-pdfa1a-tagged-markinfo	veraPDF-corpus	CC-BY-4.0	b5d194c0e6d91119f0f99354f3d1078877406b695cecf75fb0b5cb51b18c14fd	https://raw.githubusercontent.com/veraPDF/veraPDF-corpus/bb75f4f0073d9350dfd058c0162a367e6fadf25e/PDF_A-1a/6.8%20Logical%20structure/6.8.2%20Tagged%20PDF/6.8.2.2%20Mark%20information%20dictionary/veraPDF%20test%20suite%206-8-2-2-t01-pass-a.pdf	verapdf/pdfa1a-6-8-2-2-t01-pass-a.pdf
+verapdf-pdfa2b-transparency	veraPDF-corpus	CC-BY-4.0	673b222fd20310f325adf5fe17f594a8d9645d7c407553985169cbc9ddd7738e	https://raw.githubusercontent.com/veraPDF/veraPDF-corpus/bb75f4f0073d9350dfd058c0162a367e6fadf25e/PDF_A-2b/6.2%20Graphics/6.2.10%20Transparency/veraPDF%20test%20suite%206-2-10-t01-pass-a.pdf	verapdf/pdfa2b-6-2-10-t01-pass-a.pdf
+openjpeg-basn6a08	openjpeg-data	BSD-2-Clause	9506ffa6406010622ddd4ab169cb7e9d9a57d5acf4a1499f5af1301202893b9f	https://raw.githubusercontent.com/uclouvain/openjpeg-data/39524bd3a601d90ed8e0177559400d23945f96a9/input/nonregression/basn6a08.jp2	openjpeg/basn6a08.jp2
+openjpeg-basn4a08	openjpeg-data	BSD-2-Clause	a1588c802ae4792a61aa0b37e609ec3d8b7efae9c6e52df28c4031a4180aac47	https://raw.githubusercontent.com/uclouvain/openjpeg-data/39524bd3a601d90ed8e0177559400d23945f96a9/input/nonregression/basn4a08.jp2	openjpeg/basn4a08.jp2

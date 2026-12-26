@@ -22,6 +22,13 @@ pub enum OcrError {
         /// Directories and sources that were searched locally.
         search_paths: Vec<PathBuf>,
     },
+    /// Required `.rten` OCR model files were not found in the specified directory.
+    ModelNotFound {
+        /// Directory that was searched for `.rten` model files.
+        directory: PathBuf,
+        /// Expected model filenames that were missing.
+        expected_files: Vec<String>,
+    },
     /// A model file's SHA-256 digest did not match the manifest.
     ChecksumMismatch {
         /// Logical path or file name of the verified asset.
@@ -85,6 +92,15 @@ impl fmt::Display for OcrError {
                     )
                 }
             }
+            Self::ModelNotFound {
+                directory,
+                expected_files,
+            } => write!(
+                f,
+                "OCR model files not found in {}: expected {}",
+                directory.display(),
+                expected_files.join(", ")
+            ),
             Self::ChecksumMismatch {
                 path,
                 expected,
@@ -122,6 +138,7 @@ impl Error for OcrError {
             Self::Output(err) => Some(err),
             Self::WritePdf(err) => Some(err),
             Self::ModelNotInstalled { .. }
+            | Self::ModelNotFound { .. }
             | Self::ChecksumMismatch { .. }
             | Self::InvalidModelFormat(_)
             | Self::InvalidLanguage(_)

@@ -15,5 +15,8 @@ rupdf-core.workspace = true
 rupdf-display.workspace = true
 rupdf-render.workspace = true
 
+[dev-dependencies]
+rxing = { version = "0.9", default-features = false, features = ["encoders", "decoders", "encoding_rs", "pdf417", "maxicode", "oned", "qrcode", "datamatrix", "aztec"] }
+
 [lints]
 workspace = true

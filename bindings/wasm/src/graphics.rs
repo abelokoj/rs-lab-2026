@@ -1,4 +1,4 @@
-//! WebAssembly bindings for RuPDF graphics primitives and devices: `ColorParams`, `ColorSpace`,
+//! WebAssembly bindings for `RuPDF` graphics primitives and devices: `ColorParams`, `ColorSpace`,
 //! `Pixmap`, `Font`, `Image`, `Shade`, `Path`, `StrokeState`, `Text`, `Device`, `DrawDevice`,
 //! `DisplayListDevice`, and `BBoxDevice`.
 
@@ -71,7 +71,7 @@ pub(crate) type WriterFlushFn = Box<dyn FnOnce(CoreDisplayList) -> Result<(), Ou
 /// `BBoxDevice`, and `DocumentWriter` page devices.
 pub(crate) enum WasmDeviceKind {
     Draw {
-        device: Option<RasterDevice>,
+        device: Option<Box<RasterDevice>>,
         target_pixmap: Arc<Mutex<CorePixmap>>,
     },
     DisplayList {
@@ -89,7 +89,7 @@ impl WasmDeviceKind {
     pub(crate) fn send_event(&mut self, event: &Event) -> WasmResult<()> {
         match self {
             Self::Draw { device, .. } => {
-                let dev = device.as_mut().ok_or_else(|| {
+                let dev = device.as_deref_mut().ok_or_else(|| {
                     WasmError::InvalidArgument("DrawDevice already closed".into())
                 })?;
                 dev.event(event)?;
@@ -117,7 +117,7 @@ impl WasmDeviceKind {
             } => {
                 if let Some(mut raster) = device.take() {
                     raster.finish()?;
-                    let pixmap = raster.into_pixmap();
+                    let pixmap = (*raster).into_pixmap();
                     *target_pixmap.lock().expect("pixmap lock poisoned") = pixmap;
                 }
             }
@@ -153,8 +153,8 @@ pub struct ColorParams {
 
 #[wasm_bindgen]
 impl ColorParams {
-    /// Creates `ColorParams` from rendering intent (`0`=Perceptual, `1`=RelativeColorimetric,
-    /// `2`=Saturation, `3`=AbsoluteColorimetric), black-point compensation, and overprint mode.
+    /// Creates `ColorParams` from rendering intent (`0`=Perceptual, `1`=`RelativeColorimetric`,
+    /// `2`=Saturation, `3`=`AbsoluteColorimetric`), black-point compensation, and overprint mode.
     #[wasm_bindgen(constructor)]
     #[must_use]
     pub fn new(rendering_intent: i32, black_point: bool, overprint: i32) -> Self {
@@ -202,7 +202,7 @@ impl ColorParams {
         matches!(self.inner.black_point, BlackPoint::On)
     }
 
-    /// Returns the overprint mode (`0`=Off, `1`=On, `2`=OnPreserveZero).
+    /// Returns the overprint mode (`0`=Off, `1`=On, `2`=`OnPreserveZero`).
     #[must_use]
     pub fn overprint(&self) -> i32 {
         match self.inner.overprint {
@@ -722,7 +722,7 @@ impl Font {
     ///
     /// Returns [`WasmError::InvalidArgument`] if no matching font is found.
     pub fn from_name_inner(name: &str) -> WasmResult<Self> {
-        let lib = FontLibrary::new().with_system_fonts();
+        let lib = FontLibrary::bundled().with_system_fonts();
         let font = lib
             .standard14(name)
             .ok_or_else(|| WasmError::InvalidArgument(format!("font not found: {name}")))?;
@@ -865,6 +865,10 @@ impl Shade {
     /// Creates an axial two-stop linear gradient between `(x0, y0)` and `(x1, y1)`.
     #[wasm_bindgen(js_name = createAxial)]
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches WASM Shade.createAxial JS signature"
+    )]
     pub fn create_axial(
         color_space: &ColorSpace,
         x0: f32,
@@ -1053,9 +1057,13 @@ pub struct StrokeState {
 #[wasm_bindgen]
 impl StrokeState {
     /// Creates a `StrokeState` (`cap`: `0`=Butt, `1`=Round, `2`=Square, `3`=Triangle;
-    /// `join`: `0`=Miter, `1`=Round, `2`=Bevel, `3`=MiterClip).
+    /// `join`: `0`=Miter, `1`=Round, `2`=Bevel, `3`=`MiterClip`).
     #[wasm_bindgen(constructor)]
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches WASM StrokeState JS constructor signature"
+    )]
     pub fn new(
         start_cap: i32,
         dash_cap: i32,
@@ -1449,7 +1457,7 @@ impl DrawDevice {
         let raster = RasterDevice::new(snapshot, RenderOptions::default())?;
         Ok(Self {
             inner: Arc::new(Mutex::new(WasmDeviceKind::Draw {
-                device: Some(raster),
+                device: Some(Box::new(raster)),
                 target_pixmap: target,
             })),
         })

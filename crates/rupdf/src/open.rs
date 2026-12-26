@@ -3,13 +3,13 @@
 use std::fmt;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rupdf_core::archive::{Archive, FolderArchive};
 use rupdf_core::{CancelToken, Diagnostics, DocumentFormat, Limits};
 use rupdf_display::{Layout, PagedDocument};
 use rupdf_font::FontLibrary;
-use rupdf_font::cmap::{CMapSource, NoCMaps};
+use rupdf_font::cmap::{BundledCMaps, CMapSource};
 use rupdf_pdf::PdfDocument;
 use rupdf_pdf::interactive::InteractiveAppearances;
 use rupdf_pdf::resource::LoaderOptions;
@@ -52,9 +52,9 @@ pub struct OpenOptions {
     /// Initial page size, font size, and CSS configuration for reflowable formats.
     pub layout: Layout,
     /// Font library used for fallback and substitution; `None` shares the lazily initialized
-    /// system font library.
+    /// bundled and system font library.
     pub fonts: Option<Arc<FontLibrary>>,
-    /// Predefined `CMap` provider for PDF CJK encodings; `None` uses [`NoCMaps`].
+    /// Predefined `CMap` provider for PDF CJK encodings; `None` uses [`BundledCMaps`].
     pub cmaps: Option<Arc<dyn CMapSource + Send + Sync>>,
     /// External resource archive for formats without a container of their own (such as standalone
     /// HTML or SVG files referencing sibling assets).
@@ -123,14 +123,8 @@ impl OpenOptions {
     /// Resolves the [`LoaderOptions`] used for PDF resources and interactive appearances.
     pub(crate) fn pdf_loader_options(&self) -> LoaderOptions {
         let mut options = LoaderOptions::default();
-        if let Some(fonts) = &self.fonts {
-            options.fonts = Arc::clone(fonts);
-        }
-        if let Some(cmaps) = &self.cmaps {
-            options.cmaps = Arc::clone(cmaps);
-        } else {
-            options.cmaps = Arc::new(NoCMaps);
-        }
+        options.fonts = self.fonts.clone().unwrap_or_else(default_fonts);
+        options.cmaps = self.cmaps.clone().unwrap_or_else(default_cmaps);
         options
     }
 
@@ -143,10 +137,7 @@ impl OpenOptions {
 
     /// Resolves the [`ReflowOpenOptions`] with the `rupdf-render`-backed SVG filter rasterizer.
     pub(crate) fn reflow_options(&self, svg_glyphs: &Arc<dyn SvgGlyphs>) -> ReflowOpenOptions {
-        let fonts = match &self.fonts {
-            Some(fonts) => Arc::clone(fonts),
-            None => LoaderOptions::default().fonts,
-        };
+        let fonts = self.fonts.clone().unwrap_or_else(default_fonts);
         let rasterizer = self.rasterizer.clone().unwrap_or_else(|| {
             Arc::new(SvgFilterRasterizer::new(
                 self.limits,
@@ -189,6 +180,20 @@ impl fmt::Debug for OpenOptions {
             .field("has_rasterizer", &self.rasterizer.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// Shared default [`FontLibrary`] combining bundled standard fonts with system fallback fonts.
+fn default_fonts() -> Arc<FontLibrary> {
+    static FONTS: LazyLock<Arc<FontLibrary>> =
+        LazyLock::new(|| Arc::new(FontLibrary::bundled().with_system_fonts()));
+    Arc::clone(&FONTS)
+}
+
+/// Shared default predefined [`CMapSource`].
+fn default_cmaps() -> Arc<dyn CMapSource + Send + Sync> {
+    static CMAPS: LazyLock<Arc<dyn CMapSource + Send + Sync>> =
+        LazyLock::new(|| Arc::new(BundledCMaps));
+    Arc::clone(&CMAPS)
 }
 
 /// Builds a [`PdfDocument`] with [`InteractiveAppearances`] wired automatically.

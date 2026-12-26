@@ -1,7 +1,23 @@
-# RuPDF compiles no C or C++. An exception needs a written reason here.
+# RuPDF compiles no C or C++ on supported desktop and WebAssembly targets.
+[graph]
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "aarch64-unknown-linux-gnu" },
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "x86_64-apple-darwin" },
+    { triple = "aarch64-apple-darwin" },
+    { triple = "wasm32-unknown-unknown" },
+]
+
 [bans]
 multiple-versions = "warn"
-deny = [{ crate = "cc" }, { crate = "cmake" }, { crate = "bindgen" }]
+# Core engine crates compile zero C/C++. The sole permitted `cc` build-script wrapper is
+# `wayland-backend` on Linux desktop Wayland windowing (`winit`/`rfd` in `rupdf-viewer`).
+deny = [
+    { crate = "cc", wrappers = ["wayland-backend"] },
+    { crate = "cmake" },
+    { crate = "bindgen" },
+]
 
 [licenses]
 allow = [
@@ -10,9 +26,12 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
+    "CDLA-Permissive-2.0",
     "IJG",
+    "ISC",
     "MIT",
     "MPL-2.0",
+    "OFL-1.1",
     "Unicode-3.0",
     "Zlib",
 ]

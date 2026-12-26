@@ -17,10 +17,11 @@ use rupdf_display::{
 use rupdf_font::cmap::NoCMaps;
 use rupdf_font::{Font, FontLibrary, WritingMode};
 use rupdf_ocr::{
-    ChecksumPolicy, CtcDecodeMode, DeskewMode, MemoryModelSource, ModelStore, NeuralOcrEngine,
-    OcrDevice, OcrEngine, OcrError, OcrOptions, OcrOutputFormat, OcrScope, OcrWriteOptions,
-    OrientationMode, PageOcrDecision, SafetensorsEntry, Script, TemplateOcrEngine, TensorDType,
-    ocr_document, serialize_safetensors, sha256_hex, write_ocr_output,
+    ChecksumPolicy, CtcDecodeMode, DeskewMode, LanguageSpec, MemoryModelSource, ModelStore,
+    NeuralOcrEngine, OcrDevice, OcrEngine, OcrEngineKind, OcrError, OcrOptions, OcrOutputFormat,
+    OcrScope, OcrWriteOptions, OcrsEngine, OrientationMode, PageOcrDecision, SafetensorsEntry,
+    Script, TemplateOcrEngine, TensorDType, ocr_document, serialize_safetensors, sha256_hex,
+    write_ocr_output,
 };
 use rupdf_pdf::PdfDocument;
 use rupdf_pdf::resource::LoaderOptions;
@@ -742,4 +743,32 @@ fn neural_engine_runs_dbnet_detector_plus_bilstm_ctc_and_handles_missing_and_can
         .recognize_pixmap(&pixmap, &opts)
         .expect_err("must cancel");
     assert!(matches!(cancel_err, OcrError::Cancelled));
+}
+
+#[test]
+fn ocrs_engine_public_api_and_engine_option_parsing() {
+    const fn assert_shared<T: Send + Sync + 'static>() {}
+    assert_shared::<OcrsEngine>();
+
+    let (opts, warnings) = OcrOptions::parse("engine=template,language=eng").expect("parse");
+    assert!(warnings.is_empty());
+    assert_eq!(opts.engine, OcrEngineKind::Template);
+
+    let missing_dir = std::env::temp_dir().join(format!(
+        "rupdf_ocr_nonexistent_models_{}",
+        std::process::id()
+    ));
+    let lang = LanguageSpec::english();
+    let err = OcrsEngine::from_dir(&missing_dir, &lang).expect_err("missing dir must fail");
+    match err {
+        OcrError::ModelNotFound {
+            ref directory,
+            ref expected_files,
+        } => {
+            assert_eq!(directory, &missing_dir);
+            assert!(expected_files.iter().any(|f| f == "text-detection.rten"));
+            assert!(expected_files.iter().any(|f| f == "text-recognition.rten"));
+        }
+        other => panic!("expected ModelNotFound, got {other:?}"),
+    }
 }

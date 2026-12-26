@@ -44,6 +44,8 @@ impl Error for ParseFormatError {}
 pub enum BarcodeError {
     /// The requested barcode format name was not recognized.
     UnknownFormat(String),
+    /// The requested barcode symbology is recognized by name but not supported.
+    Unsupported(BarcodeFormat),
     /// The input payload contains characters or structure disallowed by the symbology.
     InvalidInput {
         /// The symbology that rejected the payload.
@@ -75,6 +77,11 @@ pub enum BarcodeError {
 }
 
 impl BarcodeError {
+    /// Constructs an [`Self::Unsupported`] error.
+    pub(crate) const fn unsupported(format: BarcodeFormat) -> Self {
+        Self::Unsupported(format)
+    }
+
     /// Constructs an [`Self::InvalidInput`] error.
     pub(crate) fn invalid_input(format: BarcodeFormat, detail: impl Into<String>) -> Self {
         Self::InvalidInput {
@@ -96,6 +103,14 @@ impl fmt::Display for BarcodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownFormat(name) => write!(f, "unknown barcode format {name:?}"),
+            Self::Unsupported(format) => {
+                write!(
+                    f,
+                    "{} ({}) barcode format is not supported",
+                    format.canonical_name(),
+                    format.mutool_name()
+                )
+            }
             Self::InvalidInput { format, detail } => {
                 write!(f, "invalid {} payload: {detail}", format.canonical_name())
             }
@@ -120,6 +135,7 @@ impl Error for BarcodeError {
             Self::Render(err) => Some(err),
             Self::Codec(err) => Some(err),
             Self::UnknownFormat(_)
+            | Self::Unsupported(_)
             | Self::InvalidInput { .. }
             | Self::CapacityExceeded { .. }
             | Self::InvalidOptions(_)

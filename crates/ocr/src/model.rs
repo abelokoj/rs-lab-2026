@@ -1321,6 +1321,11 @@ impl ModelStore {
                     continue;
                 };
                 let manifest = ModelManifest::from_json_bytes(&manifest_bytes)?;
+                if manifest_path == "manifest.json"
+                    && !manifest_supports_language(&manifest, language)
+                {
+                    continue;
+                }
                 let detector_weights = match &manifest.detector {
                     Some(det) => Some(load_part_weights(
                         source.as_ref(),
@@ -1367,12 +1372,39 @@ fn manifest_candidates(language: &LanguageSpec) -> Vec<(String, String)> {
             keys.push(family);
         }
     }
-    let mut out = Vec::with_capacity(keys.len() * 2);
+    let mut out = Vec::with_capacity(keys.len() * 2 + 1);
     for key in keys {
         out.push((format!("{key}.manifest.json"), String::new()));
         out.push((format!("{key}/manifest.json"), format!("{key}/")));
     }
+    out.push(("manifest.json".to_owned(), String::new()));
     out
+}
+
+fn manifest_supports_language(manifest: &ModelManifest, language: &LanguageSpec) -> bool {
+    if manifest.languages.is_empty() {
+        return true;
+    }
+    for req_lang in language.languages() {
+        let canonical = req_lang.canonical();
+        let bcp47 = req_lang.bcp47();
+        let family = req_lang.script().model_family();
+        let matched = manifest.languages.iter().any(|entry| {
+            entry.eq_ignore_ascii_case(canonical)
+                || entry.eq_ignore_ascii_case(bcp47)
+                || entry.eq_ignore_ascii_case(family)
+                || LanguageSpec::parse(entry).is_ok_and(|parsed| {
+                    parsed
+                        .languages()
+                        .iter()
+                        .any(|p| p.canonical() == canonical || p.script() == req_lang.script())
+                })
+        });
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 fn load_part_weights(

@@ -601,7 +601,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_fontNew<'local>(
             let font = if let Ok(bytes) = fs::read(&name) {
                 Font::from_bytes(Arc::from(bytes), idx)?
             } else {
-                let lib = FontLibrary::new().with_system_fonts();
+                let lib = FontLibrary::bundled().with_system_fonts();
                 lib.standard14(&name).ok_or_else(|| {
                     JniBindingError::InvalidArgument(format!("font not found: {name}"))
                 })?

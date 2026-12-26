@@ -55,7 +55,7 @@ pub unsafe extern "C" fn rupdf_story_new(
         ffi_try_ptr(out_err, || {
             let html = cstr_to_str(html, "html")?;
             let mut opts = ReflowOpenOptions::default();
-            opts.fonts = Arc::new(FontLibrary::new().with_system_fonts());
+            opts.fonts = Arc::new(FontLibrary::bundled().with_system_fonts());
             if font_size.is_finite() && font_size > 0.0 {
                 opts.layout.font_size = font_size;
             }

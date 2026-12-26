@@ -11,7 +11,6 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use rupdf::{Document, OpenOptions};
 use rupdf_core::Rect;
 use rupdf_font::FontLibrary;
-use rupdf_font::cmap::NoCMaps;
 use rupdf_pdf::interactive::{
     Annotation, AnnotationEdit, AnnotationKind, Appearances, Field, FieldKind, FieldValue, Form,
     FormEdit, WritePolicy, annotations as list_annotations, delete_annotation,
@@ -31,8 +30,7 @@ use crate::geometry::PyRect;
 
 fn default_appearances() -> Appearances {
     let mut opts = LoaderOptions::default();
-    opts.fonts = Arc::new(FontLibrary::new().with_system_fonts());
-    opts.cmaps = Arc::new(NoCMaps);
+    opts.fonts = Arc::new(FontLibrary::bundled().with_system_fonts());
     Appearances::new(opts)
 }
 
@@ -129,7 +127,7 @@ impl PyPdfObject {
     }
 
     #[staticmethod]
-    fn array(items: Vec<PyPdfObject>) -> Self {
+    fn array(items: Vec<Self>) -> Self {
         let objs: Vec<Object> = items.into_iter().map(|i| i.inner).collect();
         Self { inner: objs.into() }
     }
@@ -685,6 +683,7 @@ impl PyPdfDocument {
                 Object::from(f64::from(height)),
             ],
         );
+        dict.set("Resources", Dict::new());
         edit.insert_page(pos, dict).map_err(map_syntax_err)?;
         self.history.commit(edit).map_err(map_syntax_err)?;
         Ok(())

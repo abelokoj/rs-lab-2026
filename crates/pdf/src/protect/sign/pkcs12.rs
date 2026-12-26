@@ -1,8 +1,8 @@
 //! Key files in PKCS #12 form (RFC 7292), with the encryption of PKCS #5 (RFC 8018).
 
 use cbc::cipher::block_padding::Pkcs7;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit};
-use hmac::{Hmac, Mac};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
+use hmac::{Hmac, KeyInit, Mac};
 use rupdf_codec::crypto::{Padding, aes_cbc_decrypt};
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
@@ -168,8 +168,8 @@ fn rounds(count: Option<Element<'_>>) -> Result<u32, ProtectError> {
 
 /// Returns whether the authentication code fits, taking an unknown kind of code as fitting.
 fn check_mac(mac: &Element<'_>, data: &[u8], password: &[u8]) -> Result<bool, ProtectError> {
-    fn verify<M: Mac + hmac::digest::KeyInit>(key: &[u8], data: &[u8], wanted: &[u8]) -> bool {
-        <M as Mac>::new_from_slice(key)
+    fn verify<M: Mac + KeyInit>(key: &[u8], data: &[u8], wanted: &[u8]) -> bool {
+        <M as KeyInit>::new_from_slice(key)
             .is_ok_and(|mac| mac.chain_update(data).verify_slice(wanted).is_ok())
     }
     let mut parts = mac.reader();
@@ -276,14 +276,14 @@ fn decrypt(
 /// Decrypts with a cipher of 8-byte blocks. Wrong padding means a wrong password.
 fn cbc_decrypt<C>(key: &[u8], vector: &[u8], data: &[u8]) -> Result<Vec<u8>, ProtectError>
 where
-    cbc::Decryptor<C>: KeyIvInit + BlockDecryptMut,
-    C: BlockDecryptMut + cbc::cipher::BlockCipher,
+    C: cbc::cipher::BlockCipherDecrypt,
+    cbc::Decryptor<C>: KeyIvInit + BlockModeDecrypt,
 {
     let cipher =
         <cbc::Decryptor<C> as KeyIvInit>::new_from_slices(key, vector).map_err(|_| DAMAGED)?;
     let mut buffer = data.to_vec();
     let length = cipher
-        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
+        .decrypt_padded::<Pkcs7>(&mut buffer)
         .map_err(|_| ProtectError::WrongPassword)?
         .len();
     buffer.truncate(length);

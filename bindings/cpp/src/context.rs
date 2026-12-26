@@ -124,7 +124,7 @@ pub extern "C" fn rupdf_context_new() -> *mut RupdfContext {
     ffi_catch(ptr::null_mut(), || {
         Box::into_raw(Box::new(RupdfContext {
             limits: Mutex::new(Limits::default()),
-            fonts: Arc::new(FontLibrary::new().with_system_fonts()),
+            fonts: Arc::new(FontLibrary::bundled().with_system_fonts()),
             diagnostics: Diagnostics::new(),
             layout: Mutex::new(Layout::default()),
         }))

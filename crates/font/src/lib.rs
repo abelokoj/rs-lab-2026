@@ -3,6 +3,7 @@
 //! [`Font`] reads a font file and gives access to its glyphs, [`shape()`] turns text into positioned
 //! glyphs, and [`FontLibrary`] finds fonts for text that brings none.
 
+mod bundled;
 mod charmap;
 pub mod cmap;
 mod color;
@@ -24,6 +25,7 @@ pub mod type1;
 mod types;
 mod variation;
 
+pub use bundled::BundledAssets;
 pub use charmap::CmapTable;
 pub use color::{
     BitmapPixels, ColorGlyph, CompositeMode, GlyphBitmap, GlyphColor, GradientExtend, GradientStop,
@@ -45,6 +47,8 @@ pub use variation::{NamedInstance, VariationAxis};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<BundledAssets>();
+    assert_send_sync::<cmap::BundledCMaps>();
     assert_send_sync::<Font>();
     assert_send_sync::<FontError>();
     assert_send_sync::<FontLibrary>();

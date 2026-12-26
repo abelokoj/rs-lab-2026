@@ -10,7 +10,7 @@ use rupdf_color::{ColorSpace, DefaultColorSpaces};
 use rupdf_core::{Cache, Diagnostics, Limits, Matrix};
 use rupdf_display::{Image, Shading};
 use rupdf_font::FontLibrary;
-use rupdf_font::cmap::{CMap, CMapSource, NoCMaps};
+use rupdf_font::cmap::{BundledCMaps, CMap, CMapSource};
 
 use super::ResourceError;
 use super::color::{self, PaintSpace};
@@ -35,8 +35,8 @@ const MAX_FILTER_DEPTH: usize = 4;
 /// Items of filter arrays searched for references; one more than the filters a stream may have.
 const MAX_FILTER_ITEMS: usize = 17;
 
-/// What a [`Loader`] needs besides the file. The default uses the fonts installed on this
-/// computer, and no predefined `CMaps` other than `Identity-H` and `Identity-V`.
+/// What a [`Loader`] needs besides the file. The default uses the bundled standard PDF fonts and
+/// predefined `CMap` files.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct LoaderOptions {
@@ -48,12 +48,13 @@ pub struct LoaderOptions {
 
 impl Default for LoaderOptions {
     fn default() -> Self {
-        // Listing the installed fonts is slow, so all documents share one list.
-        static SYSTEM: LazyLock<Arc<FontLibrary>> =
-            LazyLock::new(|| Arc::new(FontLibrary::new().with_system_fonts()));
+        static BUNDLED: LazyLock<Arc<FontLibrary>> =
+            LazyLock::new(|| Arc::new(FontLibrary::bundled()));
+        static CMAPS: LazyLock<Arc<dyn CMapSource + Send + Sync>> =
+            LazyLock::new(|| Arc::new(BundledCMaps));
         Self {
-            fonts: Arc::clone(&SYSTEM),
-            cmaps: Arc::new(NoCMaps),
+            fonts: Arc::clone(&BUNDLED),
+            cmaps: Arc::clone(&CMAPS),
         }
     }
 }
@@ -594,6 +595,8 @@ pub(super) fn number(object: &Object) -> Option<f32> {
 pub(super) mod testing {
     //! Objects for the tests of this module.
 
+    use rupdf_font::cmap::NoCMaps;
+
     use super::*;
     use crate::syntax::{Edit, ObjRef, Parser};
 
@@ -722,5 +725,15 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn default_options_resolve_bundled_standard_fonts_and_predefined_cmaps() {
+        let loader = Loader::new(File::empty(), LoaderOptions::default());
+        assert!(loader.fonts().standard14("Helvetica").is_some());
+        assert!(loader.fonts().standard14("ZapfDingbats").is_some());
+        let cmap = CMap::predefined("90ms-RKSJ-H", loader.cmaps()).expect("bundled 90ms-RKSJ-H");
+        assert!(cmap.warnings().is_empty());
+        assert!(cmap.cid(0x82A0).is_some_and(|cid| cid > 0));
     }
 }

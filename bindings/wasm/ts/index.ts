@@ -265,7 +265,8 @@ export class Pixmap extends DisposableHandle<RawPixmap> {
   /** Converts RGBA bytes directly into a browser/worker `ImageData` for `ctx.putImageData()`. */
   public toImageData(): ImageData {
     const rgba = this.asRgbaBytes();
-    const clamped = new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    const clamped: Uint8ClampedArray<ArrayBuffer> = new Uint8ClampedArray(rgba.length);
+    clamped.set(rgba);
     return new ImageData(clamped, this.getWidth(), this.getHeight());
   }
 
@@ -833,7 +834,7 @@ export class Page extends DisposableHandle<RawPage> {
         this.requireRaw().toPixmap(Matrix.from(matrix).toFloat32Array(), cs._raw(), alpha, showExtras),
       );
     } catch (err) {
-      rethrowMappedError(err);
+      return rethrowMappedError(err);
     } finally {
       if (!colorSpace) cs.destroy();
     }
@@ -843,7 +844,7 @@ export class Page extends DisposableHandle<RawPage> {
     try {
       return DisplayList._fromRaw(this.requireRaw().toDisplayList(showExtras));
     } catch (err) {
-      rethrowMappedError(err);
+      return rethrowMappedError(err);
     }
   }
 
@@ -851,7 +852,7 @@ export class Page extends DisposableHandle<RawPage> {
     try {
       return StructuredText._fromRaw(this.requireRaw().toStructuredText(options));
     } catch (err) {
-      rethrowMappedError(err);
+      return rethrowMappedError(err);
     }
   }
 
@@ -859,7 +860,7 @@ export class Page extends DisposableHandle<RawPage> {
     try {
       this.requireRaw().run(device._raw(), Matrix.from(matrix).toFloat32Array(), showExtras);
     } catch (err) {
-      rethrowMappedError(err);
+      return rethrowMappedError(err);
     }
   }
 
@@ -901,7 +902,7 @@ export class Document extends DisposableHandle<RawDocument> {
     try {
       return new Document(getWasmModule().Document.openDocument(bytes, magic));
     } catch (err) {
-      rethrowMappedError(err);
+      return rethrowMappedError(err);
     }
   }
 
@@ -915,7 +916,7 @@ export class Document extends DisposableHandle<RawDocument> {
       const arr = availableRanges instanceof Uint32Array ? availableRanges : new Uint32Array(availableRanges);
       return new Document(getWasmModule().Document.openProgressive(bytes, totalLen, arr, magic));
     } catch (err) {
-      rethrowMappedError(err);
+      return rethrowMappedError(err);
     }
   }
 
@@ -926,7 +927,7 @@ export class Document extends DisposableHandle<RawDocument> {
     try {
       return this.requireRaw().countPages();
     } catch (err) {
-      rethrowMappedError(err);
+      return rethrowMappedError(err);
     }
   }
 
@@ -934,7 +935,7 @@ export class Document extends DisposableHandle<RawDocument> {
     try {
       return Page._fromRaw(this.requireRaw().loadPage(index));
     } catch (err) {
-      rethrowMappedError(err);
+      return rethrowMappedError(err);
     }
   }
 
@@ -1011,7 +1012,7 @@ export class ProgressiveDocument extends DisposableHandle<RawProgressiveDocument
     try {
       return Document._fromRaw(this.requireRaw().tryOpen());
     } catch (err) {
-      rethrowMappedError(err);
+      return rethrowMappedError(err);
     }
   }
 

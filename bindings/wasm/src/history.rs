@@ -213,7 +213,7 @@ pub fn parse_metadata_key(key: &str) -> Option<MetadataKey> {
     }
 }
 
-/// Parses comma-separated `mupdf.js` / RuPDF PDF save option strings into [`WriteOptions`].
+/// Parses comma-separated `mupdf.js` / `RuPDF` PDF save option strings into [`WriteOptions`].
 #[must_use]
 pub fn parse_pdf_write_options(raw: &str) -> WriteOptions {
     let mut opts = WriteOptions::default();

@@ -740,7 +740,7 @@ fn tight_8bit_samples(img: &ImageData, components: usize, has_alpha: bool) -> Ve
         16 => {
             for y in 0..img.height {
                 if let Some(row) = img.row(y) {
-                    for pair in row.chunks_exact(2).take(width * spp) {
+                    for pair in row.as_chunks::<2>().0.iter().take(width * spp) {
                         // ImageData 16-bit samples are big-endian; take high byte.
                         out.push(pair[0]);
                     }

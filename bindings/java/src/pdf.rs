@@ -148,6 +148,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfInsertPage<'local>(
                     PdfObject::from(f64::from(height)),
                 ],
             );
+            page_dict.set("Resources", Dict::new());
             if rotate != 0 {
                 page_dict.set("Rotate", PdfObject::Int(i64::from(rotate)));
             }
@@ -1539,7 +1540,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_storyNew<'local>(
             let markup = read_string(env, &html, "html")?;
             let css = read_opt_string(env, &user_css)?;
             let mut opts = ReflowOpenOptions::default();
-            opts.fonts = Arc::new(FontLibrary::new().with_system_fonts());
+            opts.fonts = Arc::new(FontLibrary::bundled().with_system_fonts());
             if em.is_finite() && em > 0.0 {
                 opts.layout.font_size = em;
             }

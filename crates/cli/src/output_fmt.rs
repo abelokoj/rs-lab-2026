@@ -5,13 +5,13 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile};
 use rupdf_core::{ColorRgba8, Limits};
 use rupdf_display::Layout;
-use rupdf_font::cmap::CMapSource;
+use rupdf_font::cmap::{BundledCMaps, CMapSource};
 use rupdf_font::{Font, FontLibrary};
 use rupdf_ocr::OcrOutputFormat;
 use rupdf_output::OutputFormat;
@@ -296,7 +296,7 @@ impl CMapSource for DirCMapSource {
                 return Some(Cow::Owned(bytes));
             }
         }
-        None
+        BundledCMaps.cmap(name)
     }
 }
 
@@ -346,9 +346,9 @@ pub(crate) fn resolve_search_dirs_with_env(
     Ok(dirs)
 }
 
-/// Loads all readable font faces from `dirs` into a [`FontLibrary`] backed by system fonts.
+/// Loads all readable font faces from `dirs` into a [`FontLibrary`] backed by bundled and system fonts.
 pub(crate) fn build_font_library(dirs: &[PathBuf]) -> CliResult<Arc<FontLibrary>> {
-    let library = FontLibrary::new().with_system_fonts();
+    let library = FontLibrary::bundled().with_system_fonts();
     for dir in dirs {
         load_fonts_in_dir(&library, dir)?;
     }
@@ -415,10 +415,14 @@ pub(crate) fn apply_parsed_resource_dirs(
 
 /// Builds [`LoaderOptions`] configured with `--font-dir`, `--cmap-dir`, and environment variables.
 pub(crate) fn build_loader_options(parsed: &ParsedArgs) -> CliResult<LoaderOptions> {
+    static DEFAULT_FONTS: LazyLock<Arc<FontLibrary>> =
+        LazyLock::new(|| Arc::new(FontLibrary::bundled().with_system_fonts()));
     let mut opts = LoaderOptions::default();
     let resolved_fonts = resolve_search_dirs(parsed.long_values("font-dir"), ENV_FONT_DIR, "font")?;
     if !resolved_fonts.is_empty() {
         opts.fonts = build_font_library(&resolved_fonts)?;
+    } else {
+        opts.fonts = Arc::clone(&DEFAULT_FONTS);
     }
     let resolved_cmaps = resolve_search_dirs(parsed.long_values("cmap-dir"), ENV_CMAP_DIR, "CMap")?;
     if !resolved_cmaps.is_empty() {

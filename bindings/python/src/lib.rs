@@ -168,10 +168,12 @@ fn py_reflow_document(
     continuous: bool,
 ) -> PyResult<PyDocument> {
     let d = doc.require_open()?.clone();
-    let mut lay = Layout::default();
-    lay.width = width;
-    lay.height = height;
-    lay.font_size = font_size;
+    let lay = Layout {
+        width,
+        height,
+        font_size,
+        ..Layout::default()
+    };
     let mut opts = ReflowOptions::default();
     opts.mode = if continuous {
         ReflowMode::Continuous

@@ -6,6 +6,7 @@ mod reader;
 mod write;
 
 pub use profile::{IccProfile, IccSpace};
+pub(crate) use write::default_cmyk_profile;
 pub use write::{
     IccVersion, ProfileModel, ProfileSpec, ToneCurve, adapted_rgb_matrix, write_profile,
 };

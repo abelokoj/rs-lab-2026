@@ -7,7 +7,6 @@ use std::sync::Arc;
 use rupdf::{Document, OpenOptions};
 use rupdf_core::Rect;
 use rupdf_font::FontLibrary;
-use rupdf_font::cmap::NoCMaps;
 use rupdf_pdf::interactive::{
     Annotation, AnnotationEdit, AnnotationKind, Appearances, Field, FieldKind, FieldValue, Form,
     FormEdit, WritePolicy, annotations as list_annotations, delete_annotation,
@@ -56,8 +55,7 @@ pub struct RupdfSignatureReport {
 
 fn default_appearances() -> Appearances {
     let mut opts = LoaderOptions::default();
-    opts.fonts = Arc::new(FontLibrary::new().with_system_fonts());
-    opts.cmaps = Arc::new(NoCMaps);
+    opts.fonts = Arc::new(FontLibrary::bundled().with_system_fonts());
     Appearances::new(opts)
 }
 
@@ -206,6 +204,7 @@ pub unsafe extern "C" fn rupdf_pdf_insert_blank_page(
                     Object::from(f64::from(height)),
                 ],
             );
+            dict.set("Resources", Dict::new());
             edit.insert_page(at, dict)?;
             p.history.commit(edit)?;
             Ok(())

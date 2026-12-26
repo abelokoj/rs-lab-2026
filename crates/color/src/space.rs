@@ -11,7 +11,8 @@ use crate::cmyk;
 use crate::curve::Curve;
 use crate::error::ColorError;
 use crate::icc::{
-    IccProfile, IccSpace, IccVersion, ProfileModel, ProfileSpec, ToneCurve, write_profile,
+    IccProfile, IccSpace, IccVersion, ProfileModel, ProfileSpec, ToneCurve, default_cmyk_profile,
+    write_profile,
 };
 use crate::math::{
     D50, Mat3, Xyz, adaptation, clean, copy, diagonal, first_three, invert, lab_to_relative, mul,
@@ -575,13 +576,14 @@ impl ColorSpace {
 
     /// An ICC profile for this space, to embed in an output file.
     ///
-    /// An ICC space returns its own profile. Gray, RGB, `CalGray`, `CalRGB` and `Lab`
-    /// spaces get a new one; the profile of a `Lab` space is always relative to D50.
-    /// Other spaces have none.
+    /// An ICC space returns its own profile. Gray, RGB, CMYK, `CalGray`, `CalRGB` and
+    /// `Lab` spaces get a new one; the profile of a `Lab` space is always relative to
+    /// D50. Other spaces have none.
     #[must_use]
     pub fn to_icc(&self, version: IccVersion) -> Option<Vec<u8>> {
         let (description, model) = match (&self.0.data, self.0.kind) {
             (Data::Icc(profile), _) => return Some(profile.data().to_vec()),
+            (Data::Cmyk, _) => return Some(default_cmyk_profile(version).to_vec()),
             (Data::Gray(_, None), _) => (
                 "Gray with sRGB tone curve",
                 ProfileModel::Gray {
@@ -1047,8 +1049,32 @@ mod tests {
                 assert!((a - b).abs() < 2e-3, "{a} and {b}");
             }
         }
+        for version in [IccVersion::V2, IccVersion::V4] {
+            let cmyk = ColorSpace::device_cmyk();
+            let profile = cmyk.to_icc(version).expect("CMYK has a default profile");
+            let parsed = IccProfile::parse(&profile).expect("valid CMYK profile");
+            assert_eq!(parsed.space(), IccSpace::Cmyk);
+            assert!(parsed.warnings().is_empty());
+            let copy = ColorSpace::from_icc(&profile, 4).expect("4-component CMYK profile");
+            for inks in [
+                [0.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ] {
+                let a = xyz_to_lab(cmyk.to_xyz(&inks, RenderingIntent::RelativeColorimetric));
+                let b = xyz_to_lab(copy.to_xyz(&inks, RenderingIntent::RelativeColorimetric));
+                let de =
+                    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                assert!(
+                    de < 0.2,
+                    "v={version:?} inks={inks:?} {a:?} vs {b:?} (dE={de})"
+                );
+            }
+        }
         assert!(
-            ColorSpace::device_cmyk()
+            ColorSpace::device_bgr()
                 .to_icc(IccVersion::default())
                 .is_none()
         );

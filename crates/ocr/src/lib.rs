@@ -20,8 +20,9 @@
 //!   components, `RLSA`, recursive `XY-cut`, and `0°`/`90°`/`180°`/`270°` orientation detection.
 //! - **Selective OCR ([`selective`]):** Skips already-searchable pages or targets only textless
 //!   image regions on hybrid pages.
-//! - **Pluggable engines ([`engine`]):** [`OcrEngine`] trait with [`NeuralOcrEngine`] and a
-//!   built-in zero-download [`TemplateOcrEngine`] (synthesizable from any [`rupdf_font::Font`]).
+//! - **Pluggable engines ([`engine`], [`ocrs_engine`]):** [`OcrEngine`] trait with
+//!   [`OcrsEngine`] (`ocrs` + `rten` `.rten` models), [`NeuralOcrEngine`], and an explicit-only
+//!   [`TemplateOcrEngine`] (synthesizable from any [`rupdf_font::Font`]).
 //! - **Display device & 7 output formats ([`device`], [`pipeline`]):** [`OcrDevice`], parallel
 //!   multi-page [`ocr_document`], and `ocr.txt`, `ocr.html`, `ocr.xhtml`, `ocr.stext`,
 //!   `ocr.stext.json`, `ocr.trace`, and `ocr.pdf`.
@@ -35,14 +36,15 @@ pub mod lang;
 pub mod layout;
 pub mod model;
 pub mod nn;
+pub mod ocrs_engine;
 pub mod pipeline;
 pub mod preprocess;
 pub mod selective;
 
 pub use device::{OcrDevice, emit_ocr_result};
 pub use engine::{
-    DEFAULT_LATIN_CHARSET, DeskewMode, NeuralOcrEngine, OcrBlock, OcrChar, OcrEngine, OcrLine,
-    OcrOptions, OcrResult, OcrWord, OrientationMode, TemplateOcrEngine,
+    DEFAULT_LATIN_CHARSET, DeskewMode, NeuralOcrEngine, OcrBlock, OcrChar, OcrEngine,
+    OcrEngineKind, OcrLine, OcrOptions, OcrResult, OcrWord, OrientationMode, TemplateOcrEngine,
 };
 pub use error::OcrError;
 pub use lang::{LanguageCode, LanguageSpec, Script, WritingDirection, char_script, detect_script};
@@ -64,6 +66,7 @@ pub use nn::{
     ctc_beam_search_decode, ctc_greedy_decode, flatten_to_sequence, layer_norm, linear,
     log_softmax_last_dim, max_pool_2d, multi_head_attention, run_manifest_graph, softmax_last_dim,
 };
+pub use ocrs_engine::{DEFAULT_DETECTION_MODEL_FILE, DEFAULT_RECOGNITION_MODEL_FILE, OcrsEngine};
 pub use pipeline::{
     OcrDocumentPage, OcrDocumentResult, OcrOutputFormat, OcrWriteOptions, ocr_display_list,
     ocr_document, ocr_document_to_writer, write_ocr_output,
@@ -122,6 +125,7 @@ const _: () = {
     assert_shared::<SelectiveAnalysis>();
     assert_shared::<DeskewMode>();
     assert_shared::<OrientationMode>();
+    assert_shared::<OcrEngineKind>();
     assert_shared::<OcrOptions>();
     assert_shared::<OcrChar>();
     assert_shared::<OcrWord>();
@@ -129,6 +133,7 @@ const _: () = {
     assert_shared::<OcrBlock>();
     assert_shared::<OcrResult>();
     assert_shared::<NeuralOcrEngine>();
+    assert_shared::<OcrsEngine>();
     assert_shared::<TemplateOcrEngine>();
     assert_shared::<OcrDevice<rupdf_display::DisplayListBuilder>>();
     assert_shared::<OcrOutputFormat>();

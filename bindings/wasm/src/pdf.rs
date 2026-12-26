@@ -503,6 +503,7 @@ impl PDFDocument {
                 CorePdfObject::from(f64::from(height)),
             ],
         );
+        dict.set("Resources", Dict::new());
         if rotate != 0 {
             dict.set("Rotate", CorePdfObject::Int(i64::from(rotate)));
         }
@@ -1302,7 +1303,7 @@ impl PDFAnnotation {
     }
 }
 
-/// Interactive AcroForm field widget.
+/// Interactive `AcroForm` field widget.
 #[wasm_bindgen]
 #[derive(Clone)]
 pub struct PDFWidget {
@@ -1403,7 +1404,7 @@ impl Story {
     #[must_use]
     pub fn new(html: &str, user_css: Option<String>, em: f32) -> Self {
         let mut opts = ReflowOpenOptions::default();
-        opts.fonts = Arc::new(FontLibrary::new().with_system_fonts());
+        opts.fonts = Arc::new(FontLibrary::bundled().with_system_fonts());
         if em.is_finite() && em > 0.0 {
             opts.layout.font_size = em;
         }
@@ -1559,9 +1560,141 @@ mod tests {
         let saved = pdf.save_to_bytes_inner("compress").expect("save");
         assert!(saved.starts_with(b"%PDF-"));
 
+        let validation = pdf.validate_json_inner(None, None).expect("validate");
+        assert!(
+            validation.contains("\"conformant\":true"),
+            "unexpected validation report: {validation}"
+        );
+
         assert!(pdf.undo_inner().expect("undo"));
         assert!(pdf.can_redo());
         assert!(pdf.redo_inner().expect("redo"));
+    }
+
+    #[test]
+    fn svg_dpi_and_pdf_edit_validation_match_python_suite() {
+        use rupdf::{RenderConfig, validate_pdf_detailed};
+        use rupdf_pdf::syntax::History;
+        use rupdf_pdf::syntax::write::{StreamMode, WriteMode, WriteOptions};
+
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+  <rect x="0" y="0" width="200" height="100" fill="#ffffff"/>
+  <rect x="20" y="20" width="160" height="60" fill="#2563eb"/>
+</svg>"##;
+        let svg_doc = CoreDocument::from_bytes(
+            Arc::from(&svg[..]),
+            Some("sample.svg"),
+            &OpenOptions::default(),
+        )
+        .expect("open svg");
+        let svg_page = svg_doc.page(0).expect("page 0");
+        let pm_72 = svg_page
+            .render(&RenderConfig::for_dpi(72.0))
+            .expect("render 72");
+        assert_eq!((pm_72.width(), pm_72.height()), (150, 75));
+        let pm_96 = svg_page
+            .render(&RenderConfig::for_dpi(96.0))
+            .expect("render 96");
+        assert_eq!((pm_96.width(), pm_96.height()), (200, 100));
+
+        // Reproduce the exact Python editing + annotation + widget + undo/redo + compress + validate flow.
+        let mut history = History::new(PdfFile::empty());
+        {
+            let mut edit = history.begin("insert blank page");
+            let mut dict = Dict::new();
+            dict.set(
+                "MediaBox",
+                vec![
+                    CorePdfObject::Int(0),
+                    CorePdfObject::Int(0),
+                    CorePdfObject::from(595.0_f64),
+                    CorePdfObject::from(842.0_f64),
+                ],
+            );
+            dict.set("Resources", Dict::new());
+            edit.insert_page(0, dict).expect("insert blank page");
+            history.commit(edit).expect("commit page");
+        }
+        let mut opts = LoaderOptions::default();
+        opts.fonts = Arc::new(FontLibrary::bundled().with_system_fonts());
+        let annot_id = {
+            let mut edit = history.begin("create Text annotation");
+            let mut looks = Appearances::new(opts.clone());
+            let mut builder = AnnotationEdit::create(
+                &mut edit,
+                0,
+                AnnotationKind::Text,
+                Rect::new(50.0, 700.0, 90.0, 740.0),
+            )
+            .expect("create annot");
+            builder.set_contents("Initial comment");
+            builder.set_author("QA");
+            let id = builder.finish(&mut looks).expect("finish annot");
+            looks.finish(&mut edit).expect("finish looks");
+            history.commit(edit).expect("commit annot");
+            id
+        };
+        {
+            let mut edit = history.begin("edit annotation contents");
+            let mut looks = Appearances::new(opts.clone());
+            let mut change = AnnotationEdit::new(&mut edit, annot_id).expect("edit annot");
+            change.set_contents("Updated comment");
+            change.finish(&mut looks).expect("finish annot edit");
+            looks.finish(&mut edit).expect("finish looks");
+            history.commit(edit).expect("commit annot edit");
+        }
+        let field_id = {
+            let mut edit = history.begin("create field customer.email");
+            let mut looks = Appearances::new(opts.clone());
+            let id = FormEdit::new(&mut edit)
+                .create_field(
+                    0,
+                    "customer.email",
+                    FieldKind::Text,
+                    Rect::new(50.0, 620.0, 250.0, 650.0),
+                    &mut looks,
+                )
+                .expect("create widget");
+            looks.finish(&mut edit).expect("finish widget looks");
+            history.commit(edit).expect("commit widget");
+            id
+        };
+        {
+            let mut edit = history.begin("set field value");
+            let mut looks = Appearances::new(opts);
+            FormEdit::new(&mut edit)
+                .set_value(
+                    field_id,
+                    &FieldValue::Text("user@example.com".to_owned()),
+                    WritePolicy::EnforceReadOnly,
+                    &mut looks,
+                )
+                .expect("set widget value");
+            looks.finish(&mut edit).expect("finish value looks");
+            history.commit(edit).expect("commit value");
+        }
+        assert!(history.undo().is_some());
+        assert!(history.redo().is_some());
+
+        let write_opts = WriteOptions {
+            mode: WriteMode::Rewrite,
+            streams: StreamMode::Compress,
+            ..WriteOptions::default()
+        };
+        let raw_pdf = write_pdf_file(history.current(), &write_opts).expect("write pdf");
+        let reopened = CoreDocument::from_bytes(
+            Arc::from(raw_pdf),
+            Some("edited.pdf"),
+            &OpenOptions::default(),
+        )
+        .expect("reopen pdf");
+        let report =
+            validate_pdf_detailed(&reopened, Conformance::default()).expect("validate pdf");
+        assert!(
+            report.is_valid(),
+            "expected valid PDF, got violations: {:?}",
+            report.conformance.violations
+        );
     }
 
     #[test]
