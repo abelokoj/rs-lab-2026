@@ -295,8 +295,8 @@ fn weighted_damerau_levenshtein(a: &[char], b: &[char], ocr: OcrConfusionWeights
     for i in 0..=m {
         dp[i * cols] = i as f32;
     }
-    for j in 0..=n {
-        dp[j] = j as f32;
+    for (j, slot) in dp.iter_mut().enumerate().take(n + 1) {
+        *slot = j as f32;
     }
 
     for i in 1..=m {

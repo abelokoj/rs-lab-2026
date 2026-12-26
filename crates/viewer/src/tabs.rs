@@ -4108,7 +4108,7 @@ impl ViewerApp {
     /// Runs a PDF annotation/widget action through JS (if enabled) or disabled engine.
     pub fn trigger_annot_action(
         &mut self,
-        id: rupdf_pdf::syntax::ObjRef,
+        id: ObjRef,
         kind: AnnotActionKind,
     ) -> Vec<PlatformCommand> {
         let cancel = self.cancel.clone();
@@ -5459,7 +5459,7 @@ mod tests {
             d.set("A", action_ref);
         })
         .expect("attach JS action to button");
-        let kid_ids: Vec<rupdf_pdf::syntax::ObjRef> = Form::new(edit.file())
+        let kid_ids: Vec<ObjRef> = Form::new(edit.file())
             .find_by_id(btn_id)
             .map(|f| f.widgets().iter().filter_map(|w| w.id()).collect())
             .unwrap_or_default();

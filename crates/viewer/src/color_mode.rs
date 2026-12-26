@@ -683,8 +683,8 @@ mod tests {
                 samples[idx + 2] = 20;
             }
         }
-        let pixmap = Pixmap::from_samples(area, fmt, 20 * 3, Samples::Eight(samples), 1024 * 1024)
-            .expect("build pixmap");
+        let pixmap =
+            Pixmap::from_samples(area, fmt, 20 * 3, Samples::Eight(samples)).expect("build pixmap");
 
         let tight = detect_content_crop_box(&pixmap, 245);
         assert_eq!(tight, IntRect::new(4, 6, 12, 15));

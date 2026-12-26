@@ -248,6 +248,7 @@ impl LayoutClassifier {
                     });
                 }
                 BlockContent::Vector(_) => {}
+                _ => {}
             }
         }
     }

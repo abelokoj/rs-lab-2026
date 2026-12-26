@@ -781,8 +781,7 @@ SyncTeX Version:1
                 rgb[idx + 2] = 10;
             }
         }
-        let pm = Pixmap::from_samples(area, fmt, 30 * 3, Samples::Eight(rgb), 1024 * 1024)
-            .expect("pixmap");
+        let pm = Pixmap::from_samples(area, fmt, 30 * 3, Samples::Eight(rgb)).expect("pixmap");
         assert_eq!(
             detect_content_crop_box(&pm, 245),
             IntRect::new(5, 8, 25, 22)

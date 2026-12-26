@@ -678,12 +678,14 @@ fn parse_template(input: &str) -> Result<Vec<Node>, TemplateError> {
     Ok(nodes)
 }
 
+type ParsedBlock = (Vec<Node>, Option<(String, usize)>);
+
 fn parse_block(
     tokens: &[Token],
     cursor: &mut usize,
     expected_close: Option<&str>,
     depth: usize,
-) -> Result<(Vec<Node>, Option<(String, usize)>), TemplateError> {
+) -> Result<ParsedBlock, TemplateError> {
     if depth > MAX_TEMPLATE_DEPTH {
         return Err(TemplateError::LimitExceeded("template nesting depth"));
     }

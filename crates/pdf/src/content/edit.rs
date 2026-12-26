@@ -843,8 +843,8 @@ impl PageEditor {
         let built = build_pdf_image(new_image_bytes, self.file.limits().max_bitmap)?;
         if let Some(name_str) = self.objects[idx].resource_name.clone() {
             let name = Name::new(name_str);
-            if self.added_xobjects.contains_key(&name) {
-                self.added_xobjects.insert(name, built);
+            if let Some(existing) = self.added_xobjects.get_mut(&name) {
+                *existing = built;
             } else {
                 self.replaced_xobjects.insert(name, built);
             }
@@ -1976,8 +1976,8 @@ fn build_pdf_image(bytes: &[u8], limit: usize) -> Result<BuiltImage, ContentErro
                     for ch in 0..out_channels.min(src_colors) {
                         color.push(px[ch * 2]);
                     }
-                    for _ in src_colors..out_channels {
-                        color.push(0);
+                    if out_channels > src_colors {
+                        color.resize(color.len() + (out_channels - src_colors), 0);
                     }
                     if let Some(a) = &mut alpha {
                         a.push(px[src_colors * 2]);
@@ -1986,11 +1986,9 @@ fn build_pdf_image(bytes: &[u8], limit: usize) -> Result<BuiltImage, ContentErro
             }
             _ => {
                 for px in row.chunks_exact(src_samples) {
-                    for ch in 0..out_channels.min(src_colors) {
-                        color.push(px[ch]);
-                    }
-                    for _ in src_colors..out_channels {
-                        color.push(0);
+                    color.extend_from_slice(&px[..out_channels.min(src_colors)]);
+                    if out_channels > src_colors {
+                        color.resize(color.len() + (out_channels - src_colors), 0);
                     }
                     if let Some(a) = &mut alpha {
                         a.push(px[src_colors]);

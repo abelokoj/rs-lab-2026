@@ -786,8 +786,7 @@ fn spread_metric(values: &[f32]) -> f32 {
         return 0.0;
     }
     let mean = values.iter().sum::<f32>() / values.len() as f32;
-    let avg_dev = values.iter().map(|&v| (v - mean).abs()).sum::<f32>() / values.len() as f32;
-    avg_dev
+    values.iter().map(|&v| (v - mean).abs()).sum::<f32>() / values.len() as f32
 }
 
 // =========================================================================

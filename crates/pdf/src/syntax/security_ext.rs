@@ -191,7 +191,7 @@ pub fn embed_pdf_mac(
             .as_dict()
             .cloned()
             .ok_or(SyntaxError::WrongObject("MAC target is not a dictionary"))?;
-        dict.set("MAC", PdfString::new_hex(&[0u8; 32]));
+        dict.set("MAC", PdfString::new_hex([0u8; 32]));
 
         append_incremental_dict_update(&mut out, target_ref, &dict, &loaded)?;
     }
@@ -667,7 +667,7 @@ pub fn encrypt_for_certificates(
     if !trailer.contains_key("ID") {
         let mut id_bytes = [0u8; 16];
         random_bytes(&mut id_bytes).map_err(|err| SyntaxError::Encryption(err.to_string()))?;
-        let id_str = Object::String(PdfString::new_hex(&id_bytes));
+        let id_str = Object::String(PdfString::new_hex(id_bytes));
         trailer.set("ID", vec![id_str.clone(), id_str]);
     }
 

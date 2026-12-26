@@ -307,13 +307,9 @@ fn should_join_line(current: &str, next_token: &str) -> bool {
     // Mid-path wrap without a hyphen: join when already inside a path and the next token carries
     // URL structure (slashes, query/fragment markers, percent-encoding, or web extensions).
     let is_sentence_punct = matches!(last_ch, ',' | ';' | '!' | '?' | ')' | ']' | '}');
-    if !is_sentence_punct
+    !is_sentence_punct
         && after_scheme(current).contains('/')
         && looks_like_url_continuation(next_token)
-    {
-        return true;
-    }
-    false
 }
 
 fn after_scheme(url: &str) -> &str {

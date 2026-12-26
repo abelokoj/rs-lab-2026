@@ -1300,8 +1300,10 @@ BT /F1 12 Tf 72 620 Td (- Bullet item two) Tj ET
 10 10 80 40 re f";
         let file = make_untagged_pdf(content);
 
-        let mut opts = AutoTagOptions::default();
-        opts.language = Some("en-US".to_owned());
+        let opts = AutoTagOptions {
+            language: Some("en-US".to_owned()),
+            ..Default::default()
+        };
         let (tagged, report) = auto_tag_pdf(&file, &opts).expect("auto-tags");
 
         assert_eq!(report.pages_tagged, 1);

@@ -138,7 +138,7 @@ pub fn create_layer(file: &File, spec: &LayerSpec) -> Result<(File, ObjRef), Pro
         [] => {}
         [single] => ocg.set("Intent", Object::name(single)),
         many => {
-            let items: Vec<Object> = many.iter().map(|s| Object::name(s)).collect();
+            let items: Vec<Object> = many.iter().map(Object::name).collect();
             ocg.set("Intent", items);
         }
     }
