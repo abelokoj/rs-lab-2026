@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +49,34 @@ jobs:
         run: cargo check --workspace --all-targets --keep-going
       - name: Run workspace tests
         run: cargo test --workspace --no-fail-fast
+
+  arm64-and-features:
+    name: ARM64 & Feature Matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ARM64 cross-linker and Linux desktop libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev
+      - name: Cross-check Linux ARM64 (C-31)
+        run: |
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            cargo check --workspace --exclude rupdf-viewer --target aarch64-unknown-linux-gnu
+      - name: Check single-feature-off matrix (C-32)
+        run: |
+          cargo check -p rupdf-core --no-default-features --all-targets
+          cargo check -p rupdf-reflow --no-default-features --all-targets
+          cargo check -p rupdf-reflow --features sevenz --all-targets
+          cargo check -p rupdf --no-default-features --all-targets
+          cargo check -p rupdf-viewer --no-default-features --all-targets
 
   clippy:
     name: Clippy
@@ -188,19 +216,25 @@ jobs:
         run: |
           cargo check --target wasm32-unknown-unknown
           cargo test --no-fail-fast
-      - name: Type-check TypeScript wrapper
+      - name: Type-check, build, and test TypeScript wrapper
         working-directory: bindings/wasm
         run: |
           npm install
-          npx tsc --noEmit
+          npm run typecheck
+          npm run build:ts
+          npm test
 
   parity:
-    name: Differential Parity (mutool & qpdf)
+    name: Differential Parity & Final Gates
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
       - name: Install mutool, qpdf, and poppler-utils
         run: |
           sudo apt-get update
@@ -218,21 +252,54 @@ jobs:
           cargo xtask fetch-corpus --verify
       - name: Build release rupdf-cli and rupdf-parity binaries
         run: cargo build --release -p rupdf-cli -p rupdf-parity
+      - name: Verify Phase 15 API coverage ledger
+        run: target/release/rupdf-parity ledger check --phase 15
+      - name: Run parser fuzz-smoke gate
+        run: target/release/rupdf-parity fuzz-smoke --iterations 2500
+      - name: Score known-text extraction fidelity
+        run: target/release/rupdf-parity score-known-text --out-dir target/parity
+      - name: Run 1,000-document multi-format soak gate (C-29)
+        run: target/release/rupdf-parity soak --count 1000 --out-dir target/parity
       - name: Generate encrypted, multi-page, and damaged corpus fixtures
         run: target/release/rupdf-parity corpus make
       - name: Run live differential parity and qpdf structural validation
         run: target/release/rupdf-parity ci-report --dpi 150 --out-dir target/parity
+      - name: Run CI performance benchmarks (C-30)
+        run: target/release/rupdf-parity ci-bench --out-dir target/parity
+      - name: Validate PDF/A-2b output with veraPDF (WRT-05)
+        run: |
+          set -euo pipefail
+          mkdir -p target/parity /tmp/verapdf-unpack
+          curl -fsSL https://software.verapdf.org/rel/verapdf-installer.zip -o /tmp/verapdf-installer.zip
+          unzip -qo /tmp/verapdf-installer.zip -d /tmp/verapdf-unpack
+          AUTO_XML=$(find /tmp/verapdf-unpack -name 'auto-install.xml' | head -n 1)
+          INSTALLER_JAR=$(find /tmp/verapdf-unpack -name 'verapdf-izpack-installer-*.jar' | head -n 1)
+          test -n "$AUTO_XML" && test -n "$INSTALLER_JAR"
+          sed -i 's|<installpath>.*</installpath>|<installpath>/tmp/verapdf</installpath>|' "$AUTO_XML"
+          java -jar "$INSTALLER_JAR" "$AUTO_XML"
+          cat << 'EOF' > target/parity/sample_src.txt
+          %%MediaBox 0 0 612 792
+          0.15 0.35 0.65 rg
+          72 600 468 120 re f
+          0.1 0.1 0.1 RG
+          2 w
+          72 560 m 540 560 l S
+          EOF
+          target/release/rupdf create -o target/parity/sample_src.pdf target/parity/sample_src.txt
+          target/release/rupdf pdfa --level pdfa-2b --title "RuPDF CI PDF/A-2b Sample" --lang en-US \
+            -o target/parity/sample_pdfa2b.pdf target/parity/sample_src.pdf
+          /tmp/verapdf/verapdf --flavour 2b --format text target/parity/sample_pdfa2b.pdf
       - name: Publish differential parity summary
         if: always()
         run: |
           if [ -f target/parity/ci-summary.md ]; then
             cat target/parity/ci-summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Upload differential parity report artifacts
+      - name: Upload differential parity and final gate artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: differential-parity-report
           path: |
-            target/parity/ci-report.tsv
+            target/parity/*.tsv
             target/parity/ci-summary.md

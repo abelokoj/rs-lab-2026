@@ -4,11 +4,14 @@
 
 mod bench;
 mod cases;
+mod ci_bench;
 mod ci_report;
 mod compare;
 mod coverage;
+mod fuzz_smoke;
 mod golden;
 mod known_text;
+mod known_text_eval;
 mod ledger;
 mod make;
 mod objects;
@@ -19,6 +22,7 @@ mod probe_draw;
 mod program;
 mod review;
 mod run;
+mod soak;
 mod tsv;
 
 use std::env;
@@ -39,6 +43,10 @@ const USAGE: &str = "usage:
   rupdf-parity corpus make                      create the generated corpus files
   rupdf-parity ci-report [--dpi N] [--out-dir DIR]
                                                 run live differential parity and qpdf validation
+  rupdf-parity ci-bench [--out-dir DIR]         benchmark RuPDF against reference programs in CI
+  rupdf-parity fuzz-smoke [--iterations N]      run deterministic bounded multi-parser fuzz smoke
+  rupdf-parity score-known-text [--out-dir DIR] evaluate Gate 6 accuracy across 200 known-text docs
+  rupdf-parity soak [--count N] [--out-dir DIR] run stratified multi-format stability soak suite
   rupdf-parity generate-known-text [--out DIR]  emit the 200 known-text Typst sources + ground truth
   rupdf-parity probe <file>                     answer the questions in a probe file
   rupdf-parity probe draw [--format FMT] [--dpi N] <file> <output>
@@ -75,6 +83,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         ["corpus", "make"] => make::make(&find_root()?),
         ["ci-report", rest @ ..] => ci_report::run(&find_root()?, rest),
+        ["ci-bench", rest @ ..] => ci_bench::run(&find_root()?, rest),
+        ["fuzz-smoke", rest @ ..] => fuzz_smoke::run(&find_root()?, rest),
+        ["score-known-text", rest @ ..] => known_text_eval::score_command(&find_root()?, rest),
+        ["soak", rest @ ..] => soak::run(&find_root()?, rest),
         ["generate-known-text", rest @ ..] => known_text::generate_command(&find_root()?, rest),
         ["probe", rest @ ..] => probe::probe(rest),
         _ => Err(USAGE.to_owned()),

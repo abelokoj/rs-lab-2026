@@ -26,6 +26,7 @@ exclude = [
     "bindings/python",
     "bindings/java",
     "bindings/wasm",
+    "fuzz",
 ]
 
 [workspace.package]

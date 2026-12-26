@@ -1,0 +1,115 @@
+[workspace]
+
+[package]
+name = "rupdf-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.93"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rupdf-barcode = { path = "../crates/barcode" }
+rupdf-codec = { path = "../crates/codec" }
+rupdf-color = { path = "../crates/color" }
+rupdf-core = { path = "../crates/core" }
+rupdf-display = { path = "../crates/display" }
+rupdf-font = { path = "../crates/font" }
+rupdf-js = { path = "../crates/js" }
+rupdf-pdf = { path = "../crates/pdf" }
+rupdf-reflow = { path = "../crates/reflow" }
+rupdf-render = { path = "../crates/render" }
+
+[[bin]]
+name = "pdf_syntax"
+path = "fuzz_targets/pdf_syntax.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf_content"
+path = "fuzz_targets/pdf_content.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf_filters"
+path = "fuzz_targets/pdf_filters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "images"
+path = "fuzz_targets/images.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fonts_cmaps"
+path = "fuzz_targets/fonts_cmaps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "icc_color"
+path = "fuzz_targets/icc_color.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xml_html_css"
+path = "fuzz_targets/xml_html_css.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "svg_xps"
+path = "fuzz_targets/svg_xps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ebooks_office"
+path = "fuzz_targets/ebooks_office.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "djvu_ofd_chm_legacy"
+path = "fuzz_targets/djvu_ofd_chm_legacy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "archives"
+path = "fuzz_targets/archives.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "js_guard"
+path = "fuzz_targets/js_guard.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "barcodes"
+path = "fuzz_targets/barcodes.rs"
+test = false
+doc = false
+bench = false
