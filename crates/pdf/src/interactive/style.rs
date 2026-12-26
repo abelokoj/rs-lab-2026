@@ -241,7 +241,7 @@ pub enum TextAlign {
 
 impl TextAlign {
     /// Reads the `/Q` entry of annotations and fields.
-    pub(super) fn from_quadding(object: &Object) -> Self {
+    pub(crate) fn from_quadding(object: &Object) -> Self {
         match object.as_int() {
             Some(1) => Self::Center,
             Some(2) => Self::Right,

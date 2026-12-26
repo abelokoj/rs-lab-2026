@@ -11,7 +11,7 @@ use rupdf_display::{
     Device, DeviceError, DisplayList, Event, Image, MetatextKind, Paint, ReplayOptions, Text,
     TextFont, TextGlyph, TextSpan,
 };
-use rupdf_font::{FontLibrary, GlyphMatcher, WritingMode};
+use rupdf_font::{Font, FontLibrary, GlyphMatcher, WritingMode};
 
 use crate::frame::{Frame, overlap, touches};
 use crate::letters::{is_mark, is_private, is_rtl, split_ligature};

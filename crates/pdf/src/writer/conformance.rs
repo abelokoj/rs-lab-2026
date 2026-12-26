@@ -1579,9 +1579,9 @@ fn walk_page_and_nested_streams(
     };
     for stream in &streams {
         let bytes = file.stream_bytes(stream).data;
-        scan_content_bytes(file, &bytes, page_res.as_deref(), gray, rgb, cmyk);
+        scan_content_bytes(file, &bytes, page_res.as_ref(), gray, rgb, cmyk);
     }
-    if let Some(res) = page_res.as_deref() {
+    if let Some(res) = page_res.as_ref() {
         walk_resources_recursively(file, res, visited, gray, rgb, cmyk, transparency, 0);
     }
 
@@ -1613,7 +1613,7 @@ fn walk_page_and_nested_streams(
                 walk_appearance_entry(
                     file,
                     entry,
-                    page_res.as_deref(),
+                    page_res.as_ref(),
                     visited,
                     gray,
                     rgb,
@@ -1709,10 +1709,10 @@ fn walk_form_or_pattern_stream(
         }
     }
     let own_res = file.get(&stream.dict, "Resources").as_dict().cloned();
-    let active_res = own_res.as_deref().or(fallback_res);
+    let active_res = own_res.as_ref().or(fallback_res);
     let bytes = file.stream_bytes(stream).data;
     scan_content_bytes(file, &bytes, active_res, gray, rgb, cmyk);
-    if let Some(res) = own_res.as_deref() {
+    if let Some(res) = own_res.as_ref() {
         walk_resources_recursively(file, res, visited, gray, rgb, cmyk, transparency, depth + 1);
     }
 }

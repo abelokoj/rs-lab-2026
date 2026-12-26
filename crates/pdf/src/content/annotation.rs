@@ -124,6 +124,11 @@ pub(super) fn normal_appearance(file: &File, annotation: &Dict) -> Option<Arc<St
     }
 }
 
+/// Returns the matrix that places an appearance into its annotation rectangle.
+pub(super) fn fit(file: &File, appearance: &Stream, rect: Rect) -> Option<Matrix> {
+    fit_with_flags(file, appearance, rect, false, 1.0)
+}
+
 /// Returns the matrix that places an appearance into its annotation rectangle. When `no_zoom` is
 /// set, keeps the appearance at its natural 1:1 point dimensions (independent of `rect` stretching
 /// and `user_unit` scaling) anchored to the upper-left corner `(rect.x0, rect.y1)`.

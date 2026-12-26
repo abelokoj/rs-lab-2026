@@ -2134,7 +2134,7 @@ fn translate_enhanced_path(path_str: &str, env: &FormulaEnv<'_>) -> Vec<SubPath>
     let mut allow_fill = true;
     let mut allow_stroke = true;
     let mut cur_pt = (0.0_f64, 0.0_f64);
-    let mut quad_dir_x = true;
+    let mut quad_dir_x: bool;
     let mut idx = 0;
     let mut cmd = 'M';
 

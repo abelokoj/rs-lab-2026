@@ -1,7 +1,7 @@
 //! Formats whose pages are already laid out: XPS, SVG, comics, and image files.
 
 pub mod comics;
-mod geometry;
+pub(crate) mod geometry;
 pub(crate) mod gradient;
 pub mod images;
 pub(crate) mod picture;

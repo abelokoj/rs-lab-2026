@@ -504,7 +504,7 @@ pub fn sign_document(
         let val_source = options.validation.ok_or(ProtectError::InvalidInput(
             "a ValidationSource is required for B-LT and B-LTA signatures",
         ))?;
-        let existing_dss = super::dss::read_dss(&signed);
+        let existing_dss = read_dss(&signed);
         let existing_has_ltv = !existing_dss.certificates.is_empty()
             || !existing_dss.crls.is_empty()
             || !existing_dss.ocsps.is_empty();

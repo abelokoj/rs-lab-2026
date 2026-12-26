@@ -8,7 +8,7 @@ use rupdf_core::{Diagnostics, Limits};
 use rupdf_display::Layout;
 use rupdf_font::FontLibrary;
 
-use crate::books::office::NotesPlacement;
+use crate::books::NotesPlacement;
 use crate::books::text::LineMode;
 use crate::fixed::svg::Rasterizer;
 

@@ -6,7 +6,7 @@ use rupdf_core::xml::{Document as XmlDocument, escape_text};
 use super::ProtectError;
 use super::attachments::{AfRelationship, AssociatedTarget, add_associated_file, associated_files};
 use super::metadata::{apply_metadata, extract_preserved_xmp_descriptions, read_metadata};
-use crate::syntax::{Edit, File, FileSpec, PdfDate};
+use crate::syntax::{Dict, Edit, File, FileSpec, Object, PdfDate, PdfString};
 
 /// Known electronic invoice attachment filenames in priority order.
 const KNOWN_FILENAMES: [&str; 6] = [
@@ -487,19 +487,16 @@ fn ensure_pdfa3_output_intent_and_id(edit: &mut Edit, seed_label: &str) {
         icc_dict.set("Filter", Object::name("FlateDecode"));
         let icc_ref = edit.add(crate::syntax::Stream::new(
             icc_dict,
-            encode_flate(&spec.icc_profile, 6),
+            encode_flate(&spec.profile, 6),
         ));
         let mut oi = Dict::new();
         oi.set("Type", Object::name("OutputIntent"));
-        oi.set("S", Object::name("GTS_PDFA1"));
+        oi.set("S", Object::name(spec.subtype.as_str()));
         oi.set(
             "OutputConditionIdentifier",
-            PdfString::from_text(&spec.output_condition_identifier),
+            PdfString::from_text(&spec.identifier),
         );
-        if let Some(cond) = &spec.output_condition {
-            oi.set("OutputCondition", PdfString::from_text(cond));
-        }
-        if let Some(reg) = &spec.registry_name {
+        if let Some(reg) = &spec.registry {
             oi.set("RegistryName", PdfString::from_text(reg));
         }
         if let Some(info) = &spec.info {

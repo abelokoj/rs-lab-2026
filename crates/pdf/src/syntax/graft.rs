@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::edit::Edit;
 use super::error::SyntaxError;
 use super::file::File;
-use super::object::{Dict, Name, ObjRef, Object, Stream};
+use super::object::{Dict, ObjRef, Object, Stream};
 use super::serialize::MAX_WRITE_DEPTH;
 use super::string::PdfString;
 use super::trees::{LabelRange, LabelStyle, read_name_tree, write_name_tree};
@@ -1205,36 +1205,38 @@ impl Graft {
         let src_labels = self.source.page_labels();
 
         let total_pages = before_count + pages.len();
-        let mut specs: Vec<(Option<LabelStyle>, String, i64)> = Vec::with_capacity(total_pages);
+        let to_num = |n: usize| 1_u32.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+        let mut specs: Vec<(Option<LabelStyle>, String, u32)> = Vec::with_capacity(total_pages);
 
         for p in 0..at {
             specs.push(if target_had_page_labels {
                 label_spec_at(before_labels, p)
             } else {
-                (Some(LabelStyle::Decimal), String::new(), 1 + p as i64)
+                (Some(LabelStyle::Decimal), String::new(), to_num(p))
             });
         }
         for (i, &src_p) in pages.iter().enumerate() {
             specs.push(if src_had_page_labels {
                 label_spec_at(&src_labels, src_p)
             } else {
-                (Some(LabelStyle::Decimal), String::new(), 1 + i as i64)
+                (Some(LabelStyle::Decimal), String::new(), to_num(i))
             });
         }
         for p in at..before_count {
             specs.push(if target_had_page_labels {
                 label_spec_at(before_labels, p)
             } else {
-                (Some(LabelStyle::Decimal), String::new(), 1 + p as i64)
+                (Some(LabelStyle::Decimal), String::new(), to_num(p))
             });
         }
 
         let mut merged_ranges: Vec<LabelRange> = Vec::new();
         for (idx, (style, prefix, num)) in specs.into_iter().enumerate() {
             let continues = merged_ranges.last().is_some_and(|last: &LabelRange| {
+                let delta = u32::try_from(idx - last.first_page).unwrap_or(u32::MAX);
                 last.style == style
                     && last.prefix == prefix
-                    && (style.is_none() || num == last.start + (idx - last.first_page) as i64)
+                    && (style.is_none() || num == last.start.saturating_add(delta))
             });
             if !continues {
                 merged_ranges.push(LabelRange {
@@ -1427,14 +1429,18 @@ fn merge_unique_ref_arrays(existing: &[Object], incoming: &[Object]) -> Vec<Obje
     out
 }
 
-fn label_spec_at(ranges: &[LabelRange], page: usize) -> (Option<LabelStyle>, String, i64) {
+fn label_spec_at(ranges: &[LabelRange], page: usize) -> (Option<LabelStyle>, String, u32) {
     let found = ranges.iter().rfind(|r| r.first_page <= page);
     match found {
         Some(r) => {
-            let offset = (page - r.first_page) as i64;
+            let offset = u32::try_from(page - r.first_page).unwrap_or(u32::MAX);
             (r.style, r.prefix.clone(), r.start.saturating_add(offset))
         }
-        None => (Some(LabelStyle::Decimal), String::new(), 1 + page as i64),
+        None => (
+            Some(LabelStyle::Decimal),
+            String::new(),
+            1_u32.saturating_add(u32::try_from(page).unwrap_or(u32::MAX)),
+        ),
     }
 }
 
