@@ -1496,8 +1496,8 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         let page_ref = edit.file().page(0).expect("page 0").id().expect("page id");
 
         // Add outline entry pointing to page 1.
-        let outline_item_id = edit.reserve();
-        let outlines_root_id = edit.reserve();
+        let outline_item_id = edit.allocate();
+        let outlines_root_id = edit.allocate();
         let mut item_dict = Dict::new();
         item_dict.set("Title", PdfString::from_text("Chapter One"));
         item_dict.set("Parent", outlines_root_id);

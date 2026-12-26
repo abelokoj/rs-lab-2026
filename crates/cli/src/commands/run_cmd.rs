@@ -1,7 +1,6 @@
 //! `rupdf run`: `MuPDF`-compatible `JavaScript` scripting runtime (`mutool run`).
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rupdf_core::Limits;

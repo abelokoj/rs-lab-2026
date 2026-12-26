@@ -769,11 +769,11 @@ fn run_sign(
         let pem_certs = Certificate::all_from_pem(&cert_bytes);
         if pem_certs.is_empty() {
             let c = Certificate::from_bytes(&cert_bytes)?;
-            offline_cert_ders.push(c.as_bytes().to_vec());
+            offline_cert_ders.push(c.der().to_vec());
             extra_certs.push(c);
         } else {
             for c in pem_certs {
-                offline_cert_ders.push(c.as_bytes().to_vec());
+                offline_cert_ders.push(c.der().to_vec());
                 extra_certs.push(c);
             }
         }
@@ -850,7 +850,7 @@ fn run_sign(
             let tsa = tsa_box.as_deref().ok_or_else(|| {
                 CliError::usage("PAdES B-LTA requires --tsa <url> or --tsa-file <response.tsr>")
             })?;
-            signed = add_document_timestamp(&signed, tsa, None)?;
+            signed = add_document_timestamp(&signed, tsa, 16_384, doc_password.as_deref())?;
         }
     }
 
@@ -899,7 +899,7 @@ fn append_offline_dss_material(
         }
         let mut arr: Vec<Object> = dss_dict
             .get(key)
-            .and_then(|o| edit.file().resolve(o).as_array().cloned())
+            .and_then(|o| edit.file().resolve(o).as_array().map(<[Object]>::to_vec))
             .unwrap_or_default();
         let existing_bytes: Vec<Vec<u8>> = arr
             .iter()

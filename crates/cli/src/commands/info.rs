@@ -407,11 +407,11 @@ impl RecursiveResourceCollector<'_> {
                 let Some(fdict) = resolved.as_dict() else {
                     continue;
                 };
-                let font_name = self
-                    .file
-                    .get(fdict, "BaseFont")
+                let base_font = self.file.get(fdict, "BaseFont");
+                let fallback_name = self.file.get(fdict, "Name");
+                let font_name = base_font
                     .as_name()
-                    .or_else(|| self.file.get(fdict, "Name").as_name())
+                    .or_else(|| fallback_name.as_name())
                     .map_or_else(
                         || res_name.to_text().into_owned(),
                         |n| n.to_text().into_owned(),

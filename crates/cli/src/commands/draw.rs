@@ -368,7 +368,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 render_opts.resolution = (dpi_x, dpi_y);
                 render_opts.limits = doc.limits();
 
-                let renderer = Renderer::new(render_opts);
+                let renderer = Renderer::new(render_opts.clone());
 
                 // Stream bands directly into band encoders when -B is requested without MD5.
                 if let Some(bh) = band_height

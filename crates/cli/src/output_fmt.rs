@@ -459,8 +459,8 @@ pub(crate) fn parse_office_options(flags: &OpenOptionFlags<'_>) -> CliResult<Off
     let mut office = OfficeOptions::default();
     if let Some(notes_raw) = flags.notes {
         office.notes = match notes_raw.trim().to_ascii_lowercase().as_str() {
-            "after" | "end" => NotesPlacement::After,
-            "slide" | "below" | "inline" => NotesPlacement::BelowSlide,
+            "after" | "end" => NotesPlacement::AfterPresentation,
+            "slide" | "below" | "inline" => NotesPlacement::AfterEachSlide,
             "omit" | "none" | "off" | "no" => NotesPlacement::Omit,
             other => {
                 return Err(CliError::usage(format!(
@@ -473,7 +473,7 @@ pub(crate) fn parse_office_options(flags: &OpenOptionFlags<'_>) -> CliResult<Off
         office.tracked_changes = match tc_raw.trim().to_ascii_lowercase().as_str() {
             "accept" | "accepted" | "final" => TrackedChanges::Accept,
             "reject" | "rejected" | "original" => TrackedChanges::Reject,
-            "markup" | "all" | "show" => TrackedChanges::Markup,
+            "markup" | "all" | "show" => TrackedChanges::ShowMarkup,
             other => {
                 return Err(CliError::usage(format!(
                     "invalid --tracked-changes {other:?}; expected accept, reject, or markup"

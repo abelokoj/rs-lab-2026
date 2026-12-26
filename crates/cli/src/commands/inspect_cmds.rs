@@ -204,6 +204,7 @@ pub(crate) fn run_trace(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         memory_limit: None,
         font_dirs: parsed.long_values("font-dir"),
         cmap_dirs: parsed.long_values("cmap-dir"),
+        ..OpenOptionFlags::default()
     })?;
 
     let doc = Document::open_with(input, &open_opts)?;

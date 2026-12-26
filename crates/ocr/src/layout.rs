@@ -993,10 +993,6 @@ fn median_width(comps: &[ConnectedComponent]) -> u32 {
 /// Groups connected components within one block into top-to-bottom baseline-aligned lines,
 /// merges vertically stacked sub-components (dots on `i`/`j`, `:`/`;`/`!`/`?`, accents), and
 /// splits each line into words with dynamic gap estimation.
-pub(crate) fn group_components_into_lines(comps: &[ConnectedComponent]) -> Vec<LayoutLine> {
-    group_components_into_lines_with_direction(comps, WritingDirection::LeftToRight)
-}
-
 pub(crate) fn group_components_into_lines_with_direction(
     comps: &[ConnectedComponent],
     direction: WritingDirection,
@@ -1004,7 +1000,7 @@ pub(crate) fn group_components_into_lines_with_direction(
     let mut lines = group_components_into_horizontal_lines(comps);
     if direction == WritingDirection::RightToLeft {
         for line in &mut lines {
-            line.words.sort_by(|a, b| b.bounds.x1.cmp(&a.bounds.x1));
+            line.words.sort_by_key(|w| std::cmp::Reverse(w.bounds.x1));
         }
     }
     lines

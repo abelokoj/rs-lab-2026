@@ -361,7 +361,7 @@ impl ImageSource for GammaBandSource {
         let band_renderer = Renderer::new(opts);
         let pixmap = band_renderer
             .render(&self.list)
-            .map_err(|e| ImageSourceError::Decode(e.to_string().into()))?;
+            .map_err(|_| ImageSourceError::Invalid("band rasterization failed"))?;
         let area = pixmap.area();
         let w = pixmap.width();
         let h = pixmap.height();
@@ -595,7 +595,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             if want_hash || want_mem || json_mode {
                 Sink::stream(CountingHashWriter::new(io::sink(), Arc::clone(&metrics)))
             } else {
-                Sink::discard()
+                Sink::stream(io::sink())
             }
         }
         Some("-") => {

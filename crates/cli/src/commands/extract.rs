@@ -307,7 +307,7 @@ fn scan_stream_for_inline_images(
                 else {
                     continue;
                 };
-                let Some(target) = xobjects.get(xobj_name.as_bytes()) else {
+                let Some(target) = xobjects.get_bytes(xobj_name.as_bytes()) else {
                     continue;
                 };
                 if let Some(form_id) = target.as_reference()
@@ -375,7 +375,7 @@ fn resolve_icc_from_cs_object(
             let cs_map = resources
                 .get("ColorSpace")
                 .and_then(|o| file.resolve(o).as_dict())?;
-            let mapped = cs_map.get(name.as_bytes())?;
+            let mapped = cs_map.get_bytes(name.as_bytes())?;
             resolve_icc_from_cs_object(file, mapped, resources, depth + 1)
         }
         Object::Array(items) => {
