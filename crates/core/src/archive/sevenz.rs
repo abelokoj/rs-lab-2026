@@ -17,8 +17,8 @@ const MAX_SKIPPED: u64 = 4 << 30;
 
 /// A 7z archive.
 ///
-/// Reads files that are stored or compressed with LZMA, LZMA2, or Deflate, with or without the
-/// filters for programs. Encryption, bzip2, and PPMd are not supported.
+/// Reads files that are stored or compressed with `LZMA`, `LZMA2`, or `Deflate`, with or without
+/// the filters for programs. Encryption, `bzip2`, and `PPMd` are not supported.
 ///
 /// Files that were packed together in a block can be unpacked only in order, so reading one of
 /// them also unpacks the files before it.
@@ -175,7 +175,7 @@ fn refusal(error: &Error, name: Option<&str>) -> Option<ArchiveError> {
 mod tests {
     use super::*;
 
-    /// Made by 7-Zip from the empty file `empty.txt`, then `a.txt` and `dir/b.txt` in one LZMA2
+    /// Made by `7-Zip` from the empty file `empty.txt`, then `a.txt` and `dir/b.txt` in one `LZMA2`
     /// block. The list of files is compressed too.
     const SAMPLE: [u8; 214] = [
         0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04, 0x0F, 0x55, 0xFE, 0xE1, 0x95, 0x00, 0x00,

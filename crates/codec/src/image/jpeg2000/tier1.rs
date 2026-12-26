@@ -755,12 +755,13 @@ impl BlockState {
 
     fn cleanup_pass<D: PassDecoder>(&mut self, dec: &mut D, plane: u8) {
         let stride = self.stride;
-        for y in (0..self.height).step_by(STRIPE) {
-            let rows = STRIPE.min(self.height - y);
+        let causal = self.style.causal;
+        let height = self.height;
+        for y in (0..height).step_by(STRIPE) {
+            let rows = STRIPE.min(height - y);
             for x in 0..self.width {
                 let top = (y + 1) * stride + 1 + x;
-                let allow_for =
-                    |row: usize| !self.style.causal || (row + 1 < rows || y + rows >= self.height);
+                let allow_for = |row: usize| !causal || (row + 1 < rows || y + rows >= height);
                 let mut start = 0;
                 let quiet = rows == STRIPE
                     && (0..STRIPE).all(|row| {

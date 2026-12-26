@@ -4,9 +4,7 @@ mod block;
 mod packet;
 mod wavelet;
 
-#[cfg(test)]
 pub(crate) use block::Block;
-#[cfg(test)]
 pub(crate) use packet::Packet;
 #[cfg(test)]
 pub(crate) use wavelet::Kind as SubBandKind;
@@ -14,8 +12,6 @@ pub(crate) use wavelet::Kind as SubBandKind;
 use super::{AlphaUse, MISSING_ROWS, Shape, check};
 use crate::CodecError;
 use crate::image::{ImageData, SampleModel};
-use block::Block;
-use packet::Packet;
 use wavelet::{Band, bands, irreversible, reversible};
 
 /// Side of a tile. It is a multiple of the code-block side times 2^[`MAX_LEVELS`], so tiles can

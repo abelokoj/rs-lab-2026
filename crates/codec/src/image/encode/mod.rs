@@ -9,7 +9,7 @@
 //! written to TIFF only, so turn the image first if it matters.
 
 mod jpeg;
-mod jpeg2000;
+pub(crate) mod jpeg2000;
 mod png;
 mod pnm;
 mod psd;

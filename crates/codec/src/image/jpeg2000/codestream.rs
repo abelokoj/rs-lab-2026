@@ -2065,7 +2065,7 @@ fn parse_qcd(body: &[u8]) -> Result<QuantParams, CodecError> {
         _ => return Err(CORRUPT),
     };
     let rest = &body[1..];
-    let steps = if style == QuantStyle::None {
+    let steps: Vec<(u16, u16)> = if style == QuantStyle::None {
         rest.iter().map(|&b| (u16::from(b >> 3), 0_u16)).collect()
     } else {
         rest.as_chunks::<2>()
