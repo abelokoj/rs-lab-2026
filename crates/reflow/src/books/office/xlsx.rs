@@ -732,14 +732,13 @@ fn xl_color(node: Node<'_>, theme: &Theme, indexed_colors: &[[u8; 3]]) -> Option
             "accent6", "hlink", "folHlink",
         ];
         SLOTS.get(idx).and_then(|slot| theme.color(slot))?
-    } else if let Some(idx) = attr_local(node, "indexed").and_then(|v| v.parse::<usize>().ok()) {
+    } else {
+        let idx = attr_local(node, "indexed")?.parse::<usize>().ok()?;
         match idx {
             64 => [0x00, 0x00, 0x00],
             65 => [0xFF, 0xFF, 0xFF],
             _ => *indexed_colors.get(idx)?,
         }
-    } else {
-        return None;
     };
 
     if let Some(tint) = attr_local(node, "tint").and_then(|v| v.parse::<f32>().ok()) {
@@ -1655,9 +1654,7 @@ fn resolve_page_setup(root: Node<'_>, visible_col_count: usize) -> (String, bool
     let landscape = ps
         .and_then(|p| attr_local(p, "orientation"))
         .map_or(visible_col_count > 6, |o| o == "landscape");
-    if landscape && w < h {
-        std::mem::swap(&mut w, &mut h);
-    } else if !landscape && w > h {
+    if (landscape && w < h) || (!landscape && w > h) {
         std::mem::swap(&mut w, &mut h);
     }
     (
@@ -2061,8 +2058,9 @@ fn match_ampm(rest: &str) -> Option<(FmtToken, usize)> {
 }
 
 fn parse_bracket_condition(inner: &str) -> Option<SectionCond> {
+    type CondBuilder = fn(f64) -> SectionCond;
     let s = inner.trim();
-    let ops: [(&str, fn(f64) -> SectionCond); 6] = [
+    let ops: [(&str, CondBuilder); 6] = [
         ("<=", SectionCond::Le),
         (">=", SectionCond::Ge),
         ("<>", SectionCond::Ne),
@@ -2944,7 +2942,7 @@ mod tests {
 
         // Month vs minute disambiguation, 12-hour AM/PM, 1900 leap bug & 1904 epoch.
         assert_eq!(
-            format_excel_number(45_306.5625, "yyyy-mm-dd h:mm AM/PM", false),
+            format_excel_number(45_306.562_5, "yyyy-mm-dd h:mm AM/PM", false),
             "2024-01-15 1:30 PM"
         );
         assert_eq!(format_excel_number(60.0, "yyyy-mm-dd", false), "1900-02-29");

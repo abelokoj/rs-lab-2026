@@ -367,10 +367,10 @@ fn text_without_annotations(node: Node<'_>) -> String {
                 NodeKind::Text | NodeKind::CData => {
                     out.push_str(child.value().unwrap_or_default());
                 }
-                NodeKind::Element => {
-                    if !matches!(child.local_name(), "annotation" | "tracked-changes") {
-                        walk(child, out, depth + 1);
-                    }
+                NodeKind::Element
+                    if !matches!(child.local_name(), "annotation" | "tracked-changes") =>
+                {
+                    walk(child, out, depth + 1);
                 }
                 _ => {}
             }

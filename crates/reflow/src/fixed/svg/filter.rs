@@ -25,6 +25,9 @@ use crate::fixed::geometry::{numbers, rect_path};
 use crate::fixed::gradient::{to_linear, to_srgb};
 use crate::html::css::token::Token;
 
+/// Resolved `<feImage>` content: a page-space [`DisplayList`] plus optional raster `(Image, Matrix)`.
+pub(super) type FeImageData = (Arc<DisplayList>, Option<(Image, Matrix)>);
+
 /// Pixels of filter images for each CSS pixel, which is 216 per inch.
 const DENSITY: f32 = 2.25;
 /// Most pixels of a filter image; larger ones get a lower density.
@@ -498,12 +501,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn step(
-        &mut self,
-        node: Node<'a>,
-        style: &Style,
-        fe_image: Option<(Arc<DisplayList>, Option<(Image, Matrix)>)>,
-    ) {
+    fn step(&mut self, node: Node<'a>, style: &Style, fe_image: Option<FeImageData>) {
         let number = |name| numbers(node.attr(name)?).first().copied();
         // One number stands for both directions.
         let pair = |name| match *numbers(node.attr(name).unwrap_or_default()) {

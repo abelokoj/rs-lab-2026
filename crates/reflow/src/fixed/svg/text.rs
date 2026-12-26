@@ -649,9 +649,10 @@ impl<'a> Painter<'a> {
     }
 
     fn shape_piece(&mut self, piece: &Piece<'_>, language: Option<&str>, items: &mut Vec<Item>) {
+        type SubPiece = ((usize, usize), usize, usize, Option<Font>);
         let style = piece.style;
         if self.has_ranged_faces() {
-            let mut sub_pieces: Vec<((usize, usize), usize, usize, Option<Font>)> = Vec::new();
+            let mut sub_pieces: Vec<SubPiece> = Vec::new();
             for (char_idx, (byte_offset, c)) in piece.text.char_indices().enumerate() {
                 let byte_end = byte_offset + c.len_utf8();
                 let font = match sub_pieces.last() {

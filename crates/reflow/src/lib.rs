@@ -9,5 +9,6 @@ pub mod fixed;
 pub mod html;
 mod options;
 
+pub use books::NotesPlacement;
 pub use error::ReflowError;
 pub use options::{OfficeOptions, OpenOptions, TrackedChanges};

@@ -2045,7 +2045,7 @@ mod tests {
         struct EmptyValidation;
         impl ValidationSource for EmptyValidation {
             fn fetch(&self, _request: &ValidationRequest) -> Result<Vec<u8>, ExternalError> {
-                Err(ExternalError::new("no network"))
+                Err("no network".into())
             }
         }
 

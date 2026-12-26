@@ -371,52 +371,6 @@ pub(super) fn apply_lum([r, g, b]: [u8; 3], lum_mod: f32, lum_off: f32) -> [u8; 
     [byte(r1), byte(g1), byte(b1)]
 }
 
-/// Reads a `DrawingML` color child (`srgbClr`, `schemeClr`, `prstClr`, `sysClr`) with modifiers.
-pub(super) fn drawing_color(parent: Node<'_>, theme: &Theme) -> Option<String> {
-    let (node, mut rgb) = if let Some(n) = parent.child("srgbClr") {
-        (n, parse_hex_rgb(attr_local(n, "val")?)?)
-    } else if let Some(n) = parent.child("schemeClr") {
-        (n, theme.color(attr_local(n, "val")?)?)
-    } else if let Some(n) = parent.child("prstClr") {
-        (n, preset_color(attr_local(n, "val")?)?)
-    } else {
-        let n = parent.child("sysClr")?;
-        let rgb = attr_local(n, "lastClr")
-            .and_then(parse_hex_rgb)
-            .or_else(|| preset_color(attr_local(n, "val").unwrap_or_default()))?;
-        (n, rgb)
-    };
-
-    let mut lum_mod = 1.0_f32;
-    let mut lum_off = 0.0_f32;
-    let mut has_lum = false;
-    for child in node.elements() {
-        let val = attr_local(child, "val")
-            .and_then(|v| v.parse::<f32>().ok())
-            .map(|v| v / 100_000.0);
-        let Some(v) = val else {
-            continue;
-        };
-        match child.local_name() {
-            "tint" => rgb = apply_tint(rgb, v),
-            "shade" => rgb = apply_shade(rgb, v),
-            "lumMod" => {
-                lum_mod = v;
-                has_lum = true;
-            }
-            "lumOff" => {
-                lum_off = v;
-                has_lum = true;
-            }
-            _ => {}
-        }
-    }
-    if has_lum {
-        rgb = apply_lum(rgb, lum_mod, lum_off);
-    }
-    Some(format_rgb(rgb))
-}
-
 /// Resolves common `DrawingML` preset color names to RGB triples.
 pub(super) fn preset_color(name: &str) -> Option<[u8; 3]> {
     Some(match name.to_ascii_lowercase().as_str() {

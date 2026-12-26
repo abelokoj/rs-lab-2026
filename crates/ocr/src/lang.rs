@@ -149,6 +149,12 @@ impl Script {
         }
     }
 
+    /// Alias for [`Self::default_direction`].
+    #[must_use]
+    pub const fn direction(self) -> WritingDirection {
+        self.default_direction()
+    }
+
     /// Returns `true` when words in this script are normally written without inter-word spaces.
     #[must_use]
     pub const fn is_spaceless(self) -> bool {

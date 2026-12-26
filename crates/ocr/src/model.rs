@@ -1340,8 +1340,9 @@ impl ModelStore {
     ) -> Result<Vec<(crate::lang::LanguageCode, LoadedModelBundle)>, OcrError> {
         let langs = language.languages();
         if langs.len() <= 1 {
-            let single = self.load_single_language_bundle(language.primary(), limits)?;
-            return Ok(vec![(language.primary(), single)]);
+            let primary = language.primary();
+            let single = self.load_single_language_bundle(primary, limits)?;
+            return Ok(vec![(primary.clone(), single)]);
         }
 
         let max_weights = limits.max_decoded_stream.max(64 * 1024 * 1024);
@@ -1364,21 +1365,21 @@ impl ModelStore {
                 }
                 let bundle =
                     self.instantiate_bundle(source.as_ref(), prefix, manifest, max_weights)?;
-                return Ok(vec![(language.primary(), bundle)]);
+                return Ok(vec![(language.primary().clone(), bundle)]);
             }
         }
 
         let mut loaded = Vec::with_capacity(langs.len());
-        for &lang_code in langs {
+        for lang_code in langs {
             let bundle = self.load_single_language_bundle(lang_code, limits)?;
-            loaded.push((lang_code, bundle));
+            loaded.push((lang_code.clone(), bundle));
         }
         Ok(loaded)
     }
 
     fn load_single_language_bundle(
         &self,
-        lang: crate::lang::LanguageCode,
+        lang: &crate::lang::LanguageCode,
         limits: &Limits,
     ) -> Result<LoadedModelBundle, OcrError> {
         let candidates = single_language_manifest_candidates(lang);
@@ -1437,7 +1438,7 @@ impl ModelStore {
 }
 
 fn single_language_manifest_candidates(
-    lang: crate::lang::LanguageCode,
+    lang: &crate::lang::LanguageCode,
 ) -> Vec<(String, String, bool)> {
     let code = lang.canonical();
     let family = lang.script().model_family();
@@ -1459,7 +1460,7 @@ fn single_language_manifest_candidates(
 
 fn manifest_supports_single_language(
     manifest: &ModelManifest,
-    req_lang: crate::lang::LanguageCode,
+    req_lang: &crate::lang::LanguageCode,
 ) -> bool {
     if manifest.languages.is_empty() {
         return true;
@@ -1487,7 +1488,7 @@ fn manifest_supports_all_languages(manifest: &ModelManifest, language: &Language
     language
         .languages()
         .iter()
-        .all(|&req| manifest_supports_single_language(manifest, req))
+        .all(|req| manifest_supports_single_language(manifest, req))
 }
 
 fn load_part_weights(

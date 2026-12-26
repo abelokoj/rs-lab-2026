@@ -2231,11 +2231,7 @@ fn translate_enhanced_path(path_str: &str, env: &FormulaEnv<'_>) -> Vec<SubPath>
                 }
             }
             'X' | 'Y' => {
-                if cmd == 'X' {
-                    quad_dir_x = true;
-                } else {
-                    quad_dir_x = false;
-                }
+                quad_dir_x = cmd == 'X';
                 while let (Some(x), Some(y)) =
                     (read_num(&tokens, &mut idx), read_num(&tokens, &mut idx))
                 {
@@ -3288,13 +3284,13 @@ impl NodeTextExt for Node<'_> {
                     NodeKind::Text | NodeKind::CData => {
                         buf.push_str(child.value().unwrap_or_default());
                     }
-                    NodeKind::Element => {
+                    NodeKind::Element
                         if !matches!(
                             child.local_name(),
                             "annotation" | "note" | "tracked-changes"
-                        ) {
-                            walk(child, buf, depth + 1);
-                        }
+                        ) =>
+                    {
+                        walk(child, buf, depth + 1);
                     }
                     _ => {}
                 }

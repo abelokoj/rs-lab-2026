@@ -124,11 +124,11 @@ impl OcrsEngine {
                     missing.push(format!("{primary}-detection.rten"));
                     missing.push(DEFAULT_DETECTION_MODEL_FILE.to_owned());
                 }
-                for &lang in langs {
+                for lang in langs {
                     if let Some(p) =
                         find_single_lang_model_in_dir(dir, lang, ModelRole::Recognition)
                     {
-                        rec_paths.push((lang, p));
+                        rec_paths.push((lang.clone(), p));
                     } else {
                         missing.push(format!("{}-recognition.rten", lang.canonical()));
                     }
@@ -411,7 +411,7 @@ impl ModelRole {
 
 fn find_single_lang_model_in_dir(
     dir: &Path,
-    lang: LanguageCode,
+    lang: &LanguageCode,
     role: ModelRole,
 ) -> Option<PathBuf> {
     let suffix = role.suffix();

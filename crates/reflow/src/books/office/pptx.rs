@@ -586,14 +586,13 @@ impl ColorSpec {
                 .and_then(parse_hex_rgb)
                 .or_else(|| preset_color(attr_local(n, "val").unwrap_or_default()))?;
             (n, BaseColorSpec::Srgb(rgb))
-        } else if let Some(n) = parent.child("scrgbClr") {
+        } else {
+            let n = parent.child("scrgbClr")?;
             let ch = |k| {
                 let pct = attr_local(n, k)?.parse::<f32>().ok()?;
                 Some(((pct / 100_000.0).clamp(0.0, 1.0) * 255.0).round() as u8)
             };
             (n, BaseColorSpec::Srgb([ch("r")?, ch("g")?, ch("b")?]))
-        } else {
-            return None;
         };
 
         let mut mods = Vec::new();

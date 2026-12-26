@@ -991,7 +991,7 @@ impl<'a> Painter<'a> {
         prim_to_page: Matrix,
         clip_area: Rect,
         viewport: (f32, f32),
-    ) -> Option<(Arc<DisplayList>, Option<(rupdf_display::Image, Matrix)>)> {
+    ) -> Option<super::filter::FeImageData> {
         let raw_addr = address(node)?.trim();
         if raw_addr.is_empty() {
             return None;
