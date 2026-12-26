@@ -3,6 +3,7 @@
 
 pub mod docx;
 pub mod hwpx;
+pub mod legacy;
 pub mod odp;
 pub mod ods;
 pub mod odt;

@@ -4512,6 +4512,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rupdf-mcp"
+version = "0.1.0"
+dependencies = [
+ "rupdf",
+ "rupdf-codec",
+ "rupdf-color",
+ "rupdf-core",
+ "rupdf-display",
+ "rupdf-output",
+ "rupdf-pdf",
+ "rupdf-render",
+ "rupdf-stext",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rupdf-ocr"
 version = "0.1.0"
 dependencies = [

@@ -380,6 +380,32 @@ impl Keymap {
             (KeyChord::ctrl_shift(KeyCode::Tab), Action::PrevTab),
             (KeyChord::bare(KeyCode::Tab), Action::FocusNextWidget),
             (KeyChord::shift(KeyCode::Tab), Action::FocusPrevWidget),
+            // Phase 21 viewing, printing, canvas tools, and accessibility panels
+            (KeyChord::ctrl(KeyCode::Char('p')), Action::Print),
+            (
+                KeyChord::ctrl_shift(KeyCode::Char('n')),
+                Action::ToggleNightLight,
+            ),
+            (
+                KeyChord::ctrl_shift(KeyCode::Char('m')),
+                Action::ToggleMarginAutoCrop,
+            ),
+            (
+                KeyChord::ctrl_shift(KeyCode::Char('a')),
+                Action::ToggleAltText,
+            ),
+            (
+                KeyChord::ctrl_shift(KeyCode::Char('e')),
+                Action::ToggleMediaPanel,
+            ),
+            (
+                KeyChord::ctrl_shift(KeyCode::Char('r')),
+                Action::ReadAloudToggle,
+            ),
+            (
+                KeyChord::ctrl_shift(KeyCode::Char('k')),
+                Action::CycleCanvasTool,
+            ),
         ];
         for &(chord, action) in entries {
             map.insert(chord.canonical(), action);

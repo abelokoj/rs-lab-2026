@@ -21,6 +21,7 @@ mod error;
 mod font;
 mod function;
 mod image;
+pub mod jxl_filter;
 mod loader;
 mod shading;
 
@@ -28,12 +29,14 @@ pub use color::PaintSpace;
 pub use error::ResourceError;
 pub use font::{CharCode, CharText, PdfFont, Type3Font, VerticalMetrics};
 pub use function::Function;
+pub use jxl_filter::{JxlFilterPolicy, decode_jxl_pdf_stream, decode_jxl_pdf_stream_with_options};
 pub use loader::{Loader, LoaderOptions};
 
 const _: () = {
     const fn assert_shared<T: Send + Sync + 'static>() {}
     assert_shared::<CharCode>();
     assert_shared::<Function>();
+    assert_shared::<JxlFilterPolicy>();
     assert_shared::<Loader>();
     assert_shared::<LoaderOptions>();
     assert_shared::<PaintSpace>();

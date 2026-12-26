@@ -20,6 +20,7 @@
 
 mod compare;
 mod document;
+mod edit_ext;
 mod error;
 mod hooks;
 mod open;
@@ -89,6 +90,9 @@ pub use compare::{
     TextChange, TextChangeKind, TextDiff, VisualDiff, compare_documents,
 };
 pub use document::Document;
+pub use edit_ext::{
+    InsertTextOptions, add_detected_web_links, insert_htmlbox, insert_image, insert_text,
+};
 pub use error::Error;
 pub use hooks::SvgGlyphRenderer;
 pub use open::OpenOptions;

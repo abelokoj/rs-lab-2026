@@ -1657,6 +1657,8 @@ impl UiCompositor {
             ("Hist", UiHitTarget::Panel(PanelKind::History)),
             ("JS", UiHitTarget::Panel(PanelKind::JsConsole)),
             ("Colr", UiHitTarget::Panel(PanelKind::Color)),
+            ("Alt", UiHitTarget::Panel(PanelKind::AltText)),
+            ("Med", UiHitTarget::Panel(PanelKind::Media)),
             ("HC", UiHitTarget::ToggleHighContrast),
             ("?", UiHitTarget::Action(Action::ToggleHelp)),
         ];
@@ -2472,6 +2474,21 @@ impl UiCompositor {
                             );
                             y += row_h;
                         }
+                        for change_line in SignaturesPanel::format_later_changes_details(report) {
+                            if y + row_h > y1 {
+                                break;
+                            }
+                            self.draw_str(
+                                fb,
+                                x0 + 16,
+                                y + 2,
+                                &format!("- {change_line}"),
+                                font_scale,
+                                x1 - 8,
+                                theme.text_muted,
+                            );
+                            y += row_h;
+                        }
                         y += 4;
                     } else {
                         let uf = unsigned_fields[entry_idx - tab.signatures.reports.len()];
@@ -2650,6 +2667,89 @@ impl UiCompositor {
                         target: UiHitTarget::ToggleSpotInk(ink.clone()),
                     });
                     y += row_h;
+                }
+            }
+            PanelKind::AltText => {
+                if let Some(msg) = &tab.alt_text.status_message
+                    && y + row_h <= y1
+                {
+                    self.draw_str(fb, x0 + 8, y, msg, font_scale, x1 - 8, theme.text_muted);
+                    y += row_h;
+                }
+                if tab.alt_text.items.is_empty() {
+                    self.draw_str(
+                        fb,
+                        x0 + 8,
+                        y,
+                        "(No figures on current page)",
+                        font_scale,
+                        x1 - 8,
+                        theme.text_muted,
+                    );
+                } else {
+                    let start = raw_scroll.min(tab.alt_text.items.len().saturating_sub(1));
+                    for item in tab.alt_text.items.iter().skip(start) {
+                        if y + row_h > y1 {
+                            break;
+                        }
+                        let mark = if item.approved { "[ok]" } else { "[?]" };
+                        let text = item.current_alt.as_deref().unwrap_or(&item.suggested_alt);
+                        self.draw_str(
+                            fb,
+                            x0 + 8,
+                            y + 3,
+                            &format!("{mark} Fig {}: {text}", item.figure_index + 1),
+                            font_scale,
+                            x1 - 8,
+                            theme.text,
+                        );
+                        y += row_h;
+                    }
+                }
+            }
+            PanelKind::Media => {
+                self.draw_str(
+                    fb,
+                    x0 + 8,
+                    y,
+                    &format!(
+                        "Read Aloud: {:?} ({:.1}x, {} sent.)",
+                        tab.read_aloud.state(),
+                        tab.read_aloud.rate(),
+                        tab.read_aloud.sentences().len()
+                    ),
+                    font_scale,
+                    x1 - 8,
+                    theme.text,
+                );
+                y += row_h + 4;
+                if tab.media.items.is_empty() {
+                    self.draw_str(
+                        fb,
+                        x0 + 8,
+                        y,
+                        "(No media annotations on page)",
+                        font_scale,
+                        x1 - 8,
+                        theme.text_muted,
+                    );
+                } else {
+                    let start = raw_scroll.min(tab.media.items.len().saturating_sub(1));
+                    for item in tab.media.items.iter().skip(start) {
+                        if y + row_h > y1 {
+                            break;
+                        }
+                        self.draw_str(
+                            fb,
+                            x0 + 8,
+                            y + 3,
+                            &format!("[{:?}] {}: {}", item.consent, item.kind.label(), item.title),
+                            font_scale,
+                            x1 - 8,
+                            theme.text,
+                        );
+                        y += row_h;
+                    }
                 }
             }
         }
@@ -2974,6 +3074,8 @@ pub fn dispatch_chrome_click(
                 PanelKind::History => Action::ToggleHistory,
                 PanelKind::JsConsole => Action::ToggleJsConsole,
                 PanelKind::Color => Action::ToggleColorPanel,
+                PanelKind::AltText => Action::ToggleAltText,
+                PanelKind::Media => Action::ToggleMediaPanel,
             };
             app.handle_action(act, None)
         }

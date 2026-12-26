@@ -30,6 +30,10 @@ pub enum PanelKind {
     JsConsole,
     /// Display color modes, ICC, overprint/proofing, and spot separations.
     Color,
+    /// Accessibility alt-text inspector and suggestion editor (`E-52`).
+    AltText,
+    /// Opt-in `RichMedia`/sound/screen inspector and Read Aloud controls (`E-73`, `E-77`).
+    Media,
 }
 
 impl PanelKind {
@@ -48,6 +52,8 @@ impl PanelKind {
             Self::History => "History",
             Self::JsConsole => "JS Console",
             Self::Color => "Color & Separations",
+            Self::AltText => "Alt Text",
+            Self::Media => "Media & Read Aloud",
         }
     }
 
@@ -64,6 +70,8 @@ impl PanelKind {
         Self::History,
         Self::JsConsole,
         Self::Color,
+        Self::AltText,
+        Self::Media,
     ];
 }
 
@@ -223,6 +231,22 @@ pub enum Action {
     FocusNextWidget,
     /// Move keyboard focus to previous interactive widget (`Shift+Tab`).
     FocusPrevWidget,
+
+    // --- Phase 21 Viewing, Printing, Canvas Tools & Accessibility ---
+    /// Toggle warm `NightLight` color-temperature filter (`Ctrl+Shift+N`).
+    ToggleNightLight,
+    /// Toggle automatic empty-margin cropping (`Ctrl+Shift+M`).
+    ToggleMarginAutoCrop,
+    /// Toggle Alt-Text inspector & suggestion panel (`Ctrl+Shift+A`).
+    ToggleAltText,
+    /// Toggle Opt-In Media & Read Aloud panel (`Ctrl+Shift+E`).
+    ToggleMediaPanel,
+    /// Print active document (`Ctrl+P`).
+    Print,
+    /// Toggle Read Aloud playback on the active page (`Ctrl+Shift+R`).
+    ReadAloudToggle,
+    /// Cycle the active interactive canvas drawing/annotation tool (`Ctrl+Shift+K`).
+    CycleCanvasTool,
 }
 
 impl Action {
@@ -299,6 +323,13 @@ impl Action {
             Self::PrevTab => "Switch to previous tab",
             Self::FocusNextWidget => "Focus next interactive form widget",
             Self::FocusPrevWidget => "Focus previous interactive form widget",
+            Self::ToggleNightLight => "Toggle warm NightLight color temperature filter",
+            Self::ToggleMarginAutoCrop => "Toggle automatic empty-margin cropping",
+            Self::ToggleAltText => "Toggle Alt-Text inspector panel",
+            Self::ToggleMediaPanel => "Toggle Media & Read Aloud panel",
+            Self::Print => "Print active document",
+            Self::ReadAloudToggle => "Toggle Read Aloud playback",
+            Self::CycleCanvasTool => "Cycle interactive canvas annotation tool",
         }
     }
 }
@@ -413,6 +444,8 @@ pub enum PlatformCommand {
     OpenExternalUri(String),
     /// Request opening a local file path (e.g. after confirming a `GoToR` remote file link).
     OpenLocalFile(PathBuf),
+    /// Request opening the platform print workflow for the active document.
+    PrintDocument,
     /// Request a screen-reader accessibility tree refresh.
     RefreshAccessibility,
     /// Schedule another frame redraw.

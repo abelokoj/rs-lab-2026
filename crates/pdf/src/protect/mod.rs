@@ -22,6 +22,7 @@
 //!   [`read_metadata`], [`set_metadata`], [`update_metadata`], and [`strip_metadata`].
 //! - **Structural audit:** [`audit`].
 
+mod assemble;
 mod attachments;
 mod audit;
 mod bake;
@@ -29,19 +30,35 @@ mod deduplicate;
 mod error;
 mod fields;
 mod image_rewrite;
+mod layers_edit;
 mod metadata;
 mod navigation;
+mod pdfa_convert;
 mod poster;
 mod read;
 mod recolor;
 mod redact;
+mod redact_search;
 mod resubset;
 mod sign;
 #[cfg(test)]
 mod testing;
 mod trim;
+mod trust_lotl;
 mod xfdf;
 mod zugferd;
+
+pub use assemble::{
+    Anchor, BatesOptions, BindingEdge, BookletMarks, BookletOptions, BookletPagesPerSide,
+    CellBorder, CollateOptions, CollateOrder, CutOptions, HeaderFooterBand, HeaderFooterOptions,
+    ImagePageOptions, ImagePageSize, NdownOptions, NupOptions, NupReadingOrder, OverlayMode,
+    OverlayOptions, PageFormObject, PaperSize, ResizeOptions, ScaleMode, SheetOrientation,
+    StampContent, StampFilter, StampId, StampInfo, StampKind, StampLayer, StampOptions,
+    StampPlacement, TransformedLink, apply_header_footer, apply_stamp, booklet, collate_interleave,
+    collect_pages, copy_page, cut_free_lines, flatten_rotation, image_as_page, list_stamps, ndown,
+    nup, overlay, page_as_form, remove_stamps, resize_pages, split_by_bookmarks,
+    split_by_max_bytes, split_every_n, underlay,
+};
 
 pub use attachments::{
     AfRelationship, AssociatedTarget, Collection, CollectionField, CollectionFieldKind,
@@ -57,6 +74,11 @@ pub use image_rewrite::{
     ImageClassSettings, ImageCompression, ImageRewriteOptions, ImageRewriteReport,
     ImageSubSettings, KeepLarger, rewrite_images,
 };
+pub use layers_edit::{
+    DeleteLayerMode, FontEmbedReport, LayerDefaultVisibility, LayerLockPolicy, LayerSpec,
+    assign_page_content_to_layer, create_layer, delete_layer, embed_missing_fonts, rename_layer,
+    replace_font, set_layer_default_visibility,
+};
 pub use metadata::{
     DocumentMetadata, Trapped, read_metadata, set_metadata, strip_metadata, update_metadata,
 };
@@ -64,12 +86,22 @@ pub use navigation::{
     named_destinations, page_labels, remove_named_destination, set_named_destination,
     set_named_destinations, set_outline, set_page_labels,
 };
+pub use pdfa_convert::{
+    ActionPolicy, ConversionAction, ConversionBlocker, ConversionReport, ExtendedPdfAProfile,
+    PdfAConvertOptions, PolicyFinding, PolicyReport, PolicyRule, check_policy, convert_to_pdfa,
+    fix_metadata_sync,
+};
 pub use poster::{HorizontalOrder, PosterOptions, VerticalOrder, poster};
 pub use recolor::{RecolorOptions, recolor};
 pub use redact::{
     AttachmentCheck, RedactAnnotations, RedactGraphicsMode, RedactImageMode, RedactOptions,
     RedactOverlay, RedactTextMode, RedactionArea, RedactionReport, apply_redact_annotations,
     redact, verify_text_absent,
+};
+pub use redact_search::{
+    IccRecolorOptions, InkCoverage, OutputIntentSubtype, PiiPattern, RedactionPreviewMatch,
+    RedactionQuery, page_ink_coverage, preview_redaction_matches, recolor_to_icc_profile,
+    redact_by_queries,
 };
 pub use resubset::{FormFontPolicy, ResubsetOptions, ResubsetReport, resubset_fonts};
 pub use sign::{
@@ -82,6 +114,14 @@ pub use sign::{
     verify, verify_signature,
 };
 pub use trim::{PageBox, TrimOptions, TrimOutside, TrimReport, trim};
+pub use trust_lotl::{
+    AiaFetchConfig, AiaValidationSource, CertificateLocations, CommandIoFormat,
+    CommandSignerBackend, ED25519_OID, ED25519_OID_DER, Ed25519CmsSigner, Ed25519Keypair,
+    Ed25519PublicKey, ExternalSignBackend, ExternalSignRequest, ExternalSigner,
+    FetchedValidationData, HttpFetcher, HttpSchemePolicy, LotlPointer, PrivateHostPolicy,
+    TrustList, TrustServiceProvider, TrustServiceStatus, TrustedService, ed25519_sign,
+    ed25519_verify, extract_certificate_locations, parse_trust_list_xml, verify_ed25519_cms,
+};
 pub use xfdf::{
     ExchangeScope, ExportOptions, ImportOptions, ImportReport, export_fdf, export_xfdf, import_fdf,
     import_xfdf,

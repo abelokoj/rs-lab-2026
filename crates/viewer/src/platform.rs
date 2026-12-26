@@ -532,6 +532,21 @@ impl DesktopRunner {
                     need_a11y = true;
                     need_redraw = true;
                 }
+                PlatformCommand::PrintDocument => {
+                    let spooler = crate::print_job::SystemCommandSpooler::in_memory_staging();
+                    let cfg = crate::print_job::PrintJobConfig::new(self.app.window_title());
+                    match self.app.print_active_tab(&cfg, &spooler) {
+                        Ok(summary) => {
+                            self.app.announce(format!(
+                                "Prepared print job {} ({} page(s), {} bytes)",
+                                summary.job_id, summary.pages_printed, summary.bytes_spooled
+                            ));
+                        }
+                        Err(err) => self.app.announce(format!("Print failed: {err}")),
+                    }
+                    need_a11y = true;
+                    need_redraw = true;
+                }
                 PlatformCommand::RefreshAccessibility => {
                     need_a11y = true;
                 }

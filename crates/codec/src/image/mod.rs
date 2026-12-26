@@ -11,6 +11,7 @@
 //! palette has three RGB bytes per entry. In CMYK 0 means no ink. Lab stores L from 0 to the
 //! largest value and a, b offset by half the range, the way TIFF's `ICCLab` does.
 
+pub mod avif;
 mod bmp;
 mod bytes;
 pub mod encode;
@@ -38,6 +39,8 @@ const DEFAULT_LIMIT: usize = 512 << 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ImageFormat {
+    /// `AV1` Image File Format (`AVIF`).
+    Avif,
     /// Windows and OS/2 bitmaps.
     Bmp,
     /// GIF, still or animated.
@@ -291,6 +294,8 @@ pub fn detect(data: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Psd)
     } else if pnm::is_pnm(data) {
         Some(ImageFormat::Pnm)
+    } else if avif::is_avif(data) {
+        Some(ImageFormat::Avif)
     } else if bmp::is_bmp(data) {
         Some(ImageFormat::Bmp)
     } else {
@@ -305,6 +310,7 @@ pub fn detect(data: &[u8]) -> Option<ImageFormat> {
 /// Fails if the format is unknown or its headers are damaged.
 pub fn info(data: &[u8]) -> Result<ImageInfo, CodecError> {
     match detect(data).ok_or(CodecError::Unsupported("image format"))? {
+        ImageFormat::Avif => avif::info(data),
         ImageFormat::Bmp => bmp::info(data),
         ImageFormat::Gif => gif::info(data),
         ImageFormat::Jbig2 => jbig2::info(data),
@@ -346,6 +352,7 @@ pub fn decode_image_checked(
         // These two shrink while decoding, which is faster.
         ImageFormat::Jpeg => return jpeg::decode(data, options),
         ImageFormat::Jpeg2000 => return jpeg2000::decode(data, options),
+        ImageFormat::Avif => avif::decode(data, options),
         ImageFormat::Bmp => bmp::decode(data, options),
         ImageFormat::Gif => gif::decode(data, options),
         ImageFormat::Jbig2 => jbig2::decode(data, options),

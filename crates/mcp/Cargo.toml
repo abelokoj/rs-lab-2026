@@ -1,0 +1,33 @@
+[package]
+name = "rupdf-mcp"
+description = "Model Context Protocol (MCP) JSON-RPC 2.0 server for RuPDF document inspection, search, rendering, and extraction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "rupdf_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rupdf-mcp"
+path = "src/main.rs"
+
+[dependencies]
+rupdf.workspace = true
+rupdf-codec.workspace = true
+rupdf-color.workspace = true
+rupdf-core.workspace = true
+rupdf-display.workspace = true
+rupdf-output.workspace = true
+rupdf-pdf.workspace = true
+rupdf-render.workspace = true
+rupdf-stext.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

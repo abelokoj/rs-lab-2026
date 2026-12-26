@@ -8,6 +8,7 @@
 //! Books protected against copying give [`ReflowError::Encrypted`]. Nothing is ever loaded from
 //! the network.
 
+pub mod chm;
 pub mod epub;
 pub mod fb2;
 pub mod markdown;
@@ -23,10 +24,10 @@ use std::sync::Arc;
 use rupdf_core::DocumentFormat;
 use rupdf_display::PagedDocument;
 
-use crate::fixed::{self, comics, gunzip, images, is_gzip, svg, xps};
+use crate::fixed::{self, comics, djvu, gunzip, images, is_gzip, ofd, svg, xps};
 use crate::{OpenOptions, ReflowError, html};
 
-pub use office::{NotesPlacement, docx, hwpx, odp, ods, odt, pptx, xlsx};
+pub use office::{NotesPlacement, docx, hwpx, legacy, odp, ods, odt, pptx, xlsx};
 
 /// Files wrapped in gzip more often than this are refused.
 const MAX_WRAPPERS: usize = 4;
@@ -81,6 +82,14 @@ pub fn open_as(
         DocumentFormat::Odt => odt::open(data, options),
         DocumentFormat::Ods => ods::open(data, options),
         DocumentFormat::Odp => odp::open(data, options),
+        DocumentFormat::DjVu => djvu::open(data, options),
+        DocumentFormat::Ofd => ofd::open(data, options),
+        DocumentFormat::Chm => chm::open(data, options),
+        DocumentFormat::Rtf => legacy::open_rtf(data, options),
+        DocumentFormat::Eml => legacy::open_eml(data, options),
+        DocumentFormat::Doc => legacy::open_legacy_doc(data, options),
+        DocumentFormat::Xls => legacy::open_legacy_xls(data, options),
+        DocumentFormat::Ppt => legacy::open_legacy_ppt(data, options),
         DocumentFormat::Svg => svg::open(data, options),
         DocumentFormat::Xps => xps::open(data, options),
         DocumentFormat::Cbz => comics::open(data, options),

@@ -57,6 +57,22 @@ pub enum DocumentFormat {
     Ods,
     /// `OpenDocument` presentation.
     Odp,
+    /// `DjVu` scanned document (`AT&TFORM` container).
+    DjVu,
+    /// Open Fixed-layout Document (`OFD`, `GB/T 33190`).
+    Ofd,
+    /// Microsoft Compiled HTML Help (`CHM` / `ITSF`).
+    Chm,
+    /// Rich Text Format (`RTF`).
+    Rtf,
+    /// Internet Message Format email (`EML`, `RFC 5322`).
+    Eml,
+    /// Legacy binary Microsoft Word document (`.doc`, `CFB`).
+    Doc,
+    /// Legacy binary Microsoft Excel workbook (`.xls`, `CFB` / `BIFF8`).
+    Xls,
+    /// Legacy binary Microsoft `PowerPoint` presentation (`.ppt`, `CFB`).
+    Ppt,
     /// Gzip data around another document.
     Gzip,
 }
@@ -163,6 +179,14 @@ fn from_mime_type(mime: &str) -> Option<DocumentFormat> {
         "application/hwp+zip" | "application/haansofthwpx" | "application/vnd.hancom.hwpx" => {
             Some(DocumentFormat::Hwpx)
         }
+        "image/vnd.djvu" | "image/x-djvu" => Some(DocumentFormat::DjVu),
+        "application/ofd" | "application/vnd.ofd" => Some(DocumentFormat::Ofd),
+        "application/vnd.ms-htmlhelp" | "application/x-chm" => Some(DocumentFormat::Chm),
+        "application/rtf" | "text/rtf" => Some(DocumentFormat::Rtf),
+        "message/rfc822" => Some(DocumentFormat::Eml),
+        "application/msword" => Some(DocumentFormat::Doc),
+        "application/vnd.ms-excel" => Some(DocumentFormat::Xls),
+        "application/vnd.ms-powerpoint" => Some(DocumentFormat::Ppt),
         "application/gzip" | "application/x-gzip" => Some(DocumentFormat::Gzip),
         _ => mime.starts_with("image/").then_some(DocumentFormat::Image),
     }
@@ -188,6 +212,14 @@ fn from_extension(extension: &str) -> Option<DocumentFormat> {
         "odt" | "ott" => DocumentFormat::Odt,
         "ods" | "ots" => DocumentFormat::Ods,
         "odp" | "otp" => DocumentFormat::Odp,
+        "djvu" | "djv" => DocumentFormat::DjVu,
+        "ofd" => DocumentFormat::Ofd,
+        "chm" => DocumentFormat::Chm,
+        "rtf" => DocumentFormat::Rtf,
+        "eml" => DocumentFormat::Eml,
+        "doc" => DocumentFormat::Doc,
+        "xls" => DocumentFormat::Xls,
+        "ppt" => DocumentFormat::Ppt,
         "gz" | "gzip" | "svgz" | "tgz" => DocumentFormat::Gzip,
         _ if is_image_extension(extension) => DocumentFormat::Image,
         _ => return None,
@@ -197,7 +229,8 @@ fn from_extension(extension: &str) -> Option<DocumentFormat> {
 fn is_image_extension(extension: &str) -> bool {
     matches!(
         extension,
-        "bmp"
+        "avif"
+            | "bmp"
             | "dib"
             | "gif"
             | "hdp"
@@ -261,9 +294,19 @@ fn detect_signature(bytes: &[u8]) -> Option<DocumentFormat> {
     if bytes.starts_with(b"%PDF-") {
         return Some(DocumentFormat::Pdf);
     }
+    if bytes.starts_with(b"AT&TFORM") {
+        return Some(DocumentFormat::DjVu);
+    }
+    if bytes.starts_with(b"ITSF") {
+        return Some(DocumentFormat::Chm);
+    }
+    if bytes.trim_ascii_start().starts_with(b"{\\rtf") {
+        return Some(DocumentFormat::Rtf);
+    }
     if IMAGES.iter().any(|signature| bytes.starts_with(signature))
         || is_webp(bytes)
         || is_bmp(bytes)
+        || is_avif_signature(bytes)
     {
         return Some(DocumentFormat::Image);
     }
@@ -287,6 +330,29 @@ fn detect_signature(bytes: &[u8]) -> Option<DocumentFormat> {
 
 fn is_webp(bytes: &[u8]) -> bool {
     bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|tag| tag == b"WEBP")
+}
+
+fn is_avif_signature(bytes: &[u8]) -> bool {
+    let Some(size_bytes) = bytes.get(0..4) else {
+        return false;
+    };
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let box_size =
+        u32::from_be_bytes([size_bytes[0], size_bytes[1], size_bytes[2], size_bytes[3]]) as usize;
+    let end = box_size.clamp(16, bytes.len().min(64));
+    let Some(major) = bytes.get(8..12) else {
+        return false;
+    };
+    if major == b"avif" || major == b"avis" {
+        return true;
+    }
+    if major == b"mif1" || major == b"msf1" {
+        let compat = bytes.get(16..end).unwrap_or_default();
+        return compat.chunks_exact(4).any(|b| b == b"avif" || b == b"avis");
+    }
+    false
 }
 
 /// Two letters are a weak signature, so this also checks the size of the second header.
@@ -342,6 +408,8 @@ fn detect_zip(bytes: &[u8]) -> Option<DocumentFormat> {
         Some(DocumentFormat::Xlsx)
     } else if any(&names, |name| name.starts_with("ppt/")) {
         Some(DocumentFormat::Pptx)
+    } else if any(&names, |name| name == "ofd.xml") {
+        Some(DocumentFormat::Ofd)
     } else if any(&names, |name| {
         name.ends_with(".fdseq") || name.ends_with(".fpage")
     }) {

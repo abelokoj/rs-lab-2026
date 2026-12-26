@@ -272,7 +272,11 @@ impl AccessibilityTreeBuilder {
         let role = match panel {
             PanelKind::Outline | PanelKind::Layers => Role::Tree,
             PanelKind::Search => Role::Search,
-            PanelKind::Thumbnails | PanelKind::History | PanelKind::Annotations => Role::List,
+            PanelKind::Thumbnails
+            | PanelKind::History
+            | PanelKind::Annotations
+            | PanelKind::AltText
+            | PanelKind::Media => Role::List,
             _ => Role::Pane,
         };
         let mut container = Node::new(role);
@@ -439,13 +443,42 @@ impl AccessibilityTreeBuilder {
                 let id = self.alloc();
                 let mut info = Node::new(Role::Label);
                 info.set_value(format!(
-                    "Color filter: {:?}, ICC: {}, Overprint: {}",
+                    "Color filter: {:?}, ICC: {}, Overprint: {}, NightLight: {}",
                     tab.color.settings.filter_mode,
                     tab.color.settings.icc_enabled,
-                    tab.color.settings.overprint_emulation
+                    tab.color.settings.overprint_emulation,
+                    tab.color.settings.night_light.enabled
                 ));
                 container.push_child(id);
                 nodes.push((id, info));
+            }
+            PanelKind::AltText => {
+                for item in &tab.alt_text.items {
+                    let id = self.alloc();
+                    let mut row = Node::new(Role::ListItem);
+                    let desc = item.current_alt.as_deref().unwrap_or(&item.suggested_alt);
+                    let status = if item.approved { "approved" } else { "pending" };
+                    row.set_label(format!(
+                        "Figure {} ({status}): {desc}",
+                        item.figure_index + 1
+                    ));
+                    container.push_child(id);
+                    nodes.push((id, row));
+                }
+            }
+            PanelKind::Media => {
+                for item in &tab.media.items {
+                    let id = self.alloc();
+                    let mut row = Node::new(Role::ListItem);
+                    row.set_label(format!(
+                        "{}: {} ({:?})",
+                        item.kind.label(),
+                        item.title,
+                        item.consent
+                    ));
+                    container.push_child(id);
+                    nodes.push((id, row));
+                }
             }
         }
         container

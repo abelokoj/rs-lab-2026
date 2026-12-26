@@ -31,9 +31,11 @@ mod fonts;
 mod form;
 mod interact;
 mod layout;
+mod multifill;
 mod read;
 mod rich;
 mod script;
+mod tag_editor;
 
 pub use annotation::{
     Annotation, AnnotationKind, CaptionPosition, LineDetails, ReplyType, Review, ReviewState,
@@ -58,6 +60,10 @@ pub use interact::{
     InteractionOutcome, SelectionMode, TabDirection, TabOrder, TextSession, hit_test, hit_test_all,
     hit_test_user_space, next_focusable, tab_order,
 };
+pub use multifill::{
+    FlattenMode, MultifillOptions, UnknownFieldPolicy, multifill_forms, parse_csv_records,
+    parse_json_records,
+};
 pub use rich::{RichParagraph, RichRun, RichStyle, RichText, TextDirection};
 pub use script::{
     ActionEffect, AnnotActionKind, CommitOutcome, DocActionKind, FormScriptHost, KeystrokeInput,
@@ -67,6 +73,9 @@ pub use script::{
 pub use style::{
     AnnotationFlags, Border, BorderEffect, BorderStyle, Color, DefaultAppearance, FieldFlags,
     Highlight, LineEnding, TextAlign,
+};
+pub use tag_editor::{
+    AutoTagOptions, AutoTagReport, TagEditor, TagNode, TagNodeId, TagOverwritePolicy, auto_tag_pdf,
 };
 
 const _: () = {

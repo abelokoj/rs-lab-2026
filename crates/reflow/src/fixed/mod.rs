@@ -1,9 +1,11 @@
 //! Formats whose pages are already laid out: XPS, SVG, comics, and image files.
 
 pub mod comics;
+pub mod djvu;
 pub(crate) mod geometry;
 pub(crate) mod gradient;
 pub mod images;
+pub mod ofd;
 pub(crate) mod picture;
 pub mod svg;
 #[cfg(test)]

@@ -15,6 +15,7 @@ mod action;
 mod annotation;
 mod diff;
 pub(crate) mod document;
+mod edit;
 mod error;
 mod info;
 mod interpret;
@@ -35,6 +36,11 @@ mod usage;
 pub use action::Action;
 pub use annotation::{AppearanceBuilder, AppearanceRequest};
 pub use diff::PageChange;
+pub use edit::{
+    CaseSensitivity, InsertPathSpec, InsertTextSpec, PageEditor, PageObject, PageObjectColor,
+    PageObjectId, PageObjectKind, PathPaintMode, TextReflowMode, TextReplaceOptions,
+    TextReplaceReport,
+};
 pub use error::ContentError;
 pub use info::{Presentation, Transition, TransitionAxis, TransitionMotion, TransitionStyle};
 pub use layers::{

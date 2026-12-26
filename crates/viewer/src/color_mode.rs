@@ -1,4 +1,5 @@
-//! Display color pipeline: photo-preserving dark mode, invert, tint, gamma, ICC, and separations.
+//! Display color pipeline: photo-preserving dark mode, warm `NightLight` temperature filter,
+//! `MarginAutoCrop`, invert, tint, gamma, ICC, and separations.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -9,6 +10,220 @@ use rupdf_display::{DisplayList, Event, ImageKind};
 use rupdf_render::{AntiAliasing, OverprintMode, Pixmap, Samples};
 
 use crate::cli::{ColorFilterMode, DEFAULT_BLACK_TINT, DEFAULT_WHITE_TINT};
+
+/// Minimum supported `NightLight` color temperature in Kelvin (`2700K` warm candle amber).
+pub const MIN_NIGHT_LIGHT_KELVIN: u16 = 2700;
+
+/// Maximum supported `NightLight` color temperature in Kelvin (`6500K` neutral daylight D65).
+pub const MAX_NIGHT_LIGHT_KELVIN: u16 = 6500;
+
+/// Default warm `NightLight` color temperature in Kelvin (`3400K`).
+pub const DEFAULT_NIGHT_LIGHT_KELVIN: u16 = 3400;
+
+/// Default per-channel ink threshold below white (`255`) for [`MarginAutoCrop`].
+pub const DEFAULT_MARGIN_CROP_THRESHOLD: u8 = 245;
+
+/// Warm amber color-temperature filter (`E-75`) scaling RGB channels along a blackbody ramp
+/// between [`MIN_NIGHT_LIGHT_KELVIN`] (`2700K`) and [`MAX_NIGHT_LIGHT_KELVIN`] (`6500K`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NightLight {
+    /// Whether the warm color-temperature filter is enabled.
+    pub enabled: bool,
+    /// Color temperature in Kelvin (`2700..=6500`).
+    pub kelvin: u16,
+}
+
+impl Default for NightLight {
+    fn default() -> Self {
+        Self::off()
+    }
+}
+
+impl NightLight {
+    /// Returns a disabled `NightLight` filter initialized to [`DEFAULT_NIGHT_LIGHT_KELVIN`].
+    #[must_use]
+    pub const fn off() -> Self {
+        Self {
+            enabled: false,
+            kelvin: DEFAULT_NIGHT_LIGHT_KELVIN,
+        }
+    }
+
+    /// Returns an enabled `NightLight` filter clamped to `2700..=6500` Kelvin.
+    #[must_use]
+    pub const fn warm(kelvin: u16) -> Self {
+        let clamped = if kelvin < MIN_NIGHT_LIGHT_KELVIN {
+            MIN_NIGHT_LIGHT_KELVIN
+        } else if kelvin > MAX_NIGHT_LIGHT_KELVIN {
+            MAX_NIGHT_LIGHT_KELVIN
+        } else {
+            kelvin
+        };
+        Self {
+            enabled: true,
+            kelvin: clamped,
+        }
+    }
+
+    /// Computes normalized `[r, g, b]` channel multipliers in `0.0..=1.0` for [`Self::kelvin`].
+    ///
+    /// At `6500K` returns `[1.0, 1.0, 1.0]`. Lower temperatures smoothly attenuate blue and
+    /// slightly warm green to produce a comfortable amber reading tint.
+    #[must_use]
+    pub fn rgb_multipliers(self) -> [f32; 3] {
+        if !self.enabled {
+            return [1.0, 1.0, 1.0];
+        }
+        let k = self
+            .kelvin
+            .clamp(MIN_NIGHT_LIGHT_KELVIN, MAX_NIGHT_LIGHT_KELVIN);
+        let temp = f32::from(k) / 100.0;
+        let g = (99.470_8 * temp.ln() - 161.119_57).clamp(0.0, 255.0) / 255.0;
+        let b = if temp <= 19.0 {
+            0.0
+        } else {
+            (138.517_73 * (temp - 10.0).ln() - 305.044_8).clamp(0.0, 255.0) / 255.0
+        };
+        // Normalize against D65 (`6500K`) so `6500K` is strictly neutral `[1.0, 1.0, 1.0]`.
+        let g65 = (99.470_8 * 65.0_f32.ln() - 161.119_57).clamp(0.0, 255.0) / 255.0;
+        let b65 = (138.517_73 * 55.0_f32.ln() - 305.044_8).clamp(0.0, 255.0) / 255.0;
+        [
+            1.0,
+            (g / g65.max(1e-4)).clamp(0.45, 1.0),
+            (b / b65.max(1e-4)).clamp(0.20, 1.0),
+        ]
+    }
+}
+
+/// Automatic empty-margin cropping settings (`E-75`) for view mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MarginAutoCrop {
+    /// Whether automatic margin cropping is enabled.
+    pub enabled: bool,
+    /// Per-channel ink threshold (`0..=255`); pixels with any RGB/gray channel below `threshold`
+    /// count as page content.
+    pub threshold: u8,
+    /// Safety margin in pixels preserved around the detected content bounding box.
+    pub padding_px: i32,
+}
+
+impl Default for MarginAutoCrop {
+    fn default() -> Self {
+        Self::off()
+    }
+}
+
+impl MarginAutoCrop {
+    /// Returns a disabled [`MarginAutoCrop`] configuration with standard defaults.
+    #[must_use]
+    pub const fn off() -> Self {
+        Self {
+            enabled: false,
+            threshold: DEFAULT_MARGIN_CROP_THRESHOLD,
+            padding_px: 8,
+        }
+    }
+
+    /// Returns an enabled [`MarginAutoCrop`] configuration with explicit `threshold` and
+    /// `padding_px`.
+    #[must_use]
+    pub const fn enabled_with(threshold: u8, padding_px: i32) -> Self {
+        Self {
+            enabled: true,
+            threshold,
+            padding_px: if padding_px < 0 { 0 } else { padding_px },
+        }
+    }
+
+    /// Computes the cropped pixel rectangle for `pixmap`, preserving [`Self::padding_px`] clamped
+    /// inside `pixmap.area()`.
+    #[must_use]
+    pub fn crop_box(&self, pixmap: &Pixmap) -> IntRect {
+        let full = pixmap.area();
+        if !self.enabled {
+            return full;
+        }
+        let tight = detect_content_crop_box(pixmap, self.threshold);
+        let pad = self.padding_px.max(0);
+        IntRect::new(
+            (tight.x0 - pad).max(full.x0),
+            (tight.y0 - pad).max(full.y0),
+            (tight.x1 + pad).min(full.x1),
+            (tight.y1 + pad).min(full.y1),
+        )
+    }
+}
+
+/// Applies a warm [`NightLight`] color-temperature ramp directly to an RGBA8 buffer.
+pub fn apply_night_light_rgba8(rgba: &mut [u8], night_light: NightLight) {
+    if !night_light.enabled {
+        return;
+    }
+    let [mr, mg, mb] = night_light.rgb_multipliers();
+    if (mr - 1.0).abs() < 1e-4 && (mg - 1.0).abs() < 1e-4 && (mb - 1.0).abs() < 1e-4 {
+        return;
+    }
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[0] = (f32::from(px[0]) * mr + 0.5).clamp(0.0, 255.0) as u8;
+        px[1] = (f32::from(px[1]) * mg + 0.5).clamp(0.0, 255.0) as u8;
+        px[2] = (f32::from(px[2]) * mb + 0.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Detects the tightest pixel rectangle containing non-margin content in `pixmap` (`E-75`).
+///
+/// Any pixel with an RGB or grayscale channel strictly below `threshold` (with `255` representing
+/// bright white paper) is treated as content. If `pixmap` is blank or uses an unsupported sample
+/// depth, returns `pixmap.area()` unchanged.
+#[must_use]
+pub fn detect_content_crop_box(pixmap: &Pixmap, threshold: u8) -> IntRect {
+    let area = pixmap.area();
+    let width = pixmap.width() as usize;
+    let height = pixmap.height() as usize;
+    let channels = pixmap.channels();
+    let color_channels = if pixmap.has_alpha() {
+        channels.saturating_sub(1)
+    } else {
+        channels
+    };
+    if width == 0 || height == 0 || color_channels == 0 {
+        return area;
+    }
+    let Samples::Eight(_) = pixmap.samples() else {
+        return area;
+    };
+
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+
+    for row_idx in 0..height {
+        let py = area.y0 + row_idx as i32;
+        let Some(row) = pixmap.row_8(py) else {
+            continue;
+        };
+        for col_idx in 0..width {
+            let base = col_idx * channels;
+            let sample_count = color_channels.min(3);
+            let is_ink =
+                (0..sample_count).any(|ch| row.get(base + ch).copied().unwrap_or(255) < threshold);
+            if is_ink {
+                let px = area.x0 + col_idx as i32;
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px + 1);
+                max_y = max_y.max(py + 1);
+            }
+        }
+    }
+
+    if min_x < max_x && min_y < max_y {
+        IntRect::new(min_x, min_y, max_x, max_y)
+    } else {
+        area
+    }
+}
 
 /// Comfortable dark paper background color for photo-preserving dark mode (`#181A1F`).
 const DARK_PAPER_RGB: [f32; 3] = [24.0 / 255.0, 26.0 / 255.0, 31.0 / 255.0];
@@ -43,6 +258,10 @@ pub struct DisplayColorSettings {
     pub anti_aliasing: AntiAliasing,
     /// Per-spot-color separation overrides.
     pub separations: Separations,
+    /// Warm color-temperature filter (`2700K..=6500K`).
+    pub night_light: NightLight,
+    /// Automatic empty-margin cropping settings for view mode.
+    pub margin_auto_crop: MarginAutoCrop,
 }
 
 impl Default for DisplayColorSettings {
@@ -58,6 +277,8 @@ impl Default for DisplayColorSettings {
             overprint_emulation: false,
             anti_aliasing: AntiAliasing::Full,
             separations: Separations::new(),
+            night_light: NightLight::off(),
+            margin_auto_crop: MarginAutoCrop::off(),
         }
     }
 }
@@ -143,6 +364,8 @@ impl DisplayColorSettings {
         self.display_icc.is_some().hash(&mut h);
         self.overprint_emulation.hash(&mut h);
         self.anti_aliasing.hash(&mut h);
+        self.night_light.hash(&mut h);
+        self.margin_auto_crop.hash(&mut h);
         for sep in self.separations.iter() {
             sep.name().hash(&mut h);
             sep.behavior().hash(&mut h);
@@ -315,6 +538,9 @@ pub fn apply_color_settings_rgba8(
             apply_photo_preserving_dark_mode(rgba, area, photo_pixel_rects);
         }
     }
+
+    // 3. Optional warm `NightLight` color-temperature filter (`2700K..=6500K`).
+    apply_night_light_rgba8(rgba, settings.night_light);
 }
 
 /// Applies photo-preserving dark mode: transforms paper, text, and line art via hue-preserving
@@ -423,5 +649,47 @@ mod tests {
         apply_color_settings_rgba8(&mut tint_buf, area, &settings, &[]);
         assert_eq!(&tint_buf[0..3], &[0x30, 0x30, 0x30]);
         assert_eq!(&tint_buf[4..7], &[0xFF, 0xFF, 0xF0]);
+    }
+
+    #[test]
+    fn night_light_applies_warm_amber_ramp_and_6500k_is_neutral() {
+        let neutral = NightLight::warm(6500).rgb_multipliers();
+        assert!((neutral[0] - 1.0).abs() < 1e-3);
+        assert!((neutral[1] - 1.0).abs() < 1e-3);
+        assert!((neutral[2] - 1.0).abs() < 1e-3);
+
+        let warm = NightLight::warm(2700);
+        let mut rgba = vec![255, 255, 255, 255];
+        apply_night_light_rgba8(&mut rgba, warm);
+        // Red stays strongest, green moderately warm, blue strongly reduced.
+        assert_eq!(rgba[0], 255);
+        assert!(rgba[1] < 230 && rgba[1] > 140);
+        assert!(rgba[2] < rgba[1] && rgba[2] < 160);
+    }
+
+    #[test]
+    fn margin_auto_crop_detects_tight_content_box() {
+        use rupdf_render::{PixelFormat, Pixmap};
+
+        let area = IntRect::new(0, 0, 20, 20);
+        let fmt = PixelFormat::new(ColorSpace::device_rgb());
+        let mut samples = vec![255_u8; 20 * 20 * 3];
+        // Draw dark ink block inside x=[4..12), y=[6..15).
+        for y in 6..15 {
+            for x in 4..12 {
+                let idx = (y * 20 + x) * 3;
+                samples[idx] = 20;
+                samples[idx + 1] = 20;
+                samples[idx + 2] = 20;
+            }
+        }
+        let pixmap = Pixmap::from_samples(area, fmt, 20 * 3, Samples::Eight(samples), 1024 * 1024)
+            .expect("build pixmap");
+
+        let tight = detect_content_crop_box(&pixmap, 245);
+        assert_eq!(tight, IntRect::new(4, 6, 12, 15));
+
+        let cropper = MarginAutoCrop::enabled_with(245, 2);
+        assert_eq!(cropper.crop_box(&pixmap), IntRect::new(2, 4, 14, 17));
     }
 }

@@ -24,12 +24,13 @@ use rupdf_pdf::interactive::{
     make_editable,
 };
 use rupdf_pdf::protect::{
-    AttachmentCheck, ByteRangeCoverage, ChainEnd, KeySigner, RedactOptions, RedactOverlay,
-    RedactionArea, RedactionReport, SignOptions, SignatureReport, VerifyOptions,
-    apply_redact_annotations, clear_signature, redact, sign_document, verify, verify_text_absent,
+    AttachmentCheck, ByteRangeCoverage, CertificateChain, ChainEnd, ChainProblem, KeySigner,
+    RedactOptions, RedactOverlay, RedactionArea, RedactionReport, RevisionChange, RevisionInfo,
+    SignOptions, SignatureReport, Signer, VerifyOptions, apply_redact_annotations, clear_signature,
+    open_revision, redact, revisions, sign_document, verify, verify_text_absent,
 };
 use rupdf_pdf::resource::{Loader, LoaderOptions};
-use rupdf_pdf::syntax::{Edit, File as PdfFile, ObjRef};
+use rupdf_pdf::syntax::{Edit, File as PdfFile, ObjRef, OpenOptions as PdfOpenOptions};
 use rupdf_stext::{SearchDirection, SearchHit, SearchOptions, StextOptions};
 
 use crate::color_mode::DisplayColorSettings;
@@ -1403,7 +1404,7 @@ fn merge_redaction_report(dst: &mut RedactionReport, src: RedactionReport) {
 // 9. Digital Signatures Panel
 // =========================================================================
 
-/// Summary of an unsigned or signed signature field in [`SignaturesPanel`].
+/// Summary of an unsigned or signed signature field in [`SignaturesPanel`] (`E-63`).
 #[derive(Debug, Clone)]
 pub struct SignatureFieldInfo {
     /// Fully qualified signature field name.
@@ -1412,10 +1413,28 @@ pub struct SignatureFieldInfo {
     pub is_signed: bool,
     /// Optional 0-based page where the signature widget sits.
     pub page: Option<usize>,
+    /// Signer common name or `/Name` entry when signed.
+    pub signer_name: Option<String>,
+    /// Detailed `/ByteRange` coverage classification when signed.
+    pub coverage: Option<ByteRangeCoverage>,
+    /// Human-readable `/ByteRange` coverage summary.
+    pub coverage_summary: String,
+    /// Human-readable certificate chain trust summary.
+    pub trust_summary: String,
+    /// Whether the certificate chain leads cleanly to a caller-supplied trust anchor.
+    pub chain_trusted: bool,
+    /// Individual factual certificate chain problems, if any.
+    pub chain_problems: Vec<String>,
+    /// Detailed post-signature modification lines (semantic changes and lock violations).
+    pub later_changes: Vec<String>,
+    /// Whether all post-signature modifications were permitted by signature locks.
+    pub later_changes_allowed: bool,
+    /// 0-based revision index in `revisions(file)` matching this signature, if available.
+    pub revision_index: Option<usize>,
 }
 
-/// Interactive Digital Signatures panel listing fields, verification reports, PKCS#12 signing, and
-/// signature clearing.
+/// Interactive Digital Signatures panel listing fields, verification reports, PKCS#12/`Signer`
+/// signing, signed-revision inspection (`E-63`), and signature clearing.
 #[derive(Debug, Clone, Default)]
 pub struct SignaturesPanel {
     /// All `/FT /Sig` fields (signed and unsigned).
@@ -1448,20 +1467,69 @@ impl SignaturesPanel {
             Err(err) => self.status_message = Some(format!("Verification error: {err}")),
         }
 
-        let signed_names: HashSet<&str> =
-            self.reports.iter().map(|r| r.field_name.as_str()).collect();
+        let rev_list = revisions(file);
+        let build_info = |name: String,
+                          page: Option<usize>,
+                          report: Option<&SignatureReport>|
+         -> SignatureFieldInfo {
+            match report {
+                Some(rep) => {
+                    let chain_trusted = rep
+                        .chain
+                        .as_ref()
+                        .is_some_and(CertificateChain::leads_to_supplied_root);
+                    let chain_problems = rep
+                        .chain
+                        .as_ref()
+                        .map(|c| {
+                            c.problems
+                                .iter()
+                                .copied()
+                                .map(Self::format_chain_problem)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let revision_index = resolve_signature_revision_index(&rev_list, rep);
+                    SignatureFieldInfo {
+                        field_name: name,
+                        is_signed: true,
+                        page,
+                        signer_name: rep.signer_name.clone(),
+                        coverage: Some(rep.coverage.clone()),
+                        coverage_summary: Self::format_coverage_summary(rep),
+                        trust_summary: Self::format_trust_summary(rep),
+                        chain_trusted,
+                        chain_problems,
+                        later_changes: Self::format_later_changes_details(rep),
+                        later_changes_allowed: !rep.later_changes.has_changes
+                            || rep.later_changes.allowed_by_locks,
+                        revision_index,
+                    }
+                }
+                None => SignatureFieldInfo {
+                    field_name: name,
+                    is_signed: false,
+                    page,
+                    signer_name: None,
+                    coverage: None,
+                    coverage_summary: "Coverage: Unsigned".to_owned(),
+                    trust_summary: "Trust: Unsigned".to_owned(),
+                    chain_trusted: false,
+                    chain_problems: Vec::new(),
+                    later_changes: Vec::new(),
+                    later_changes_allowed: true,
+                    revision_index: None,
+                },
+            }
+        };
 
         let form = Form::new(file);
         for field in form.fields() {
             if field.kind() == Some(FieldKind::Signature) {
                 let name = field.full_name().to_owned();
-                let is_signed = signed_names.contains(name.as_str());
+                let report = self.reports.iter().find(|r| r.field_name == name);
                 let page = field.widgets().first().and_then(|w| w.page());
-                self.fields.push(SignatureFieldInfo {
-                    field_name: name,
-                    is_signed,
-                    page,
-                });
+                self.fields.push(build_info(name, page, report));
             }
         }
         // Include any certifying `/Perms /DocMDP` signatures detached from `/AcroForm`.
@@ -1471,13 +1539,36 @@ impl SignaturesPanel {
                 .iter()
                 .any(|f| f.field_name == report.field_name)
             {
-                self.fields.push(SignatureFieldInfo {
-                    field_name: report.field_name.clone(),
-                    is_signed: true,
-                    page: None,
-                });
+                self.fields
+                    .push(build_info(report.field_name.clone(), None, Some(report)));
             }
         }
+    }
+
+    /// Signs `file` incrementally using any [`Signer`] implementation (such as [`KeySigner`]),
+    /// updating verification reports and returning the signed [`PdfFile`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if signing fails or the target field is locked/invalid.
+    pub fn sign_with_signer(
+        &mut self,
+        file: &PdfFile,
+        signer: &dyn Signer,
+        field_name: Option<String>,
+    ) -> Result<PdfFile, ViewerError> {
+        let mut opts = SignOptions::default();
+        opts.field_name = field_name;
+        if !self.sign_reason.is_empty() {
+            opts.reason = Some(self.sign_reason.clone());
+        }
+        if !self.sign_location.is_empty() {
+            opts.location = Some(self.sign_location.clone());
+        }
+        let signed = sign_document(file, signer, &opts)?;
+        self.refresh_and_verify(&signed);
+        self.status_message = Some("Document signed incrementally".to_owned());
+        Ok(signed)
     }
 
     /// Signs `file` incrementally using raw PKCS#12 bytes and `password`, returning the signed
@@ -1494,18 +1585,60 @@ impl SignaturesPanel {
         field_name: Option<String>,
     ) -> Result<PdfFile, ViewerError> {
         let signer = KeySigner::from_pkcs12(pkcs12_bytes, password)?;
-        let mut opts = SignOptions::default();
-        opts.field_name = field_name;
-        if !self.sign_reason.is_empty() {
-            opts.reason = Some(self.sign_reason.clone());
+        self.sign_with_signer(file, &signer, field_name)
+    }
+
+    /// Opens the exact historical PDF revision snapshot covered by signature `sig_index` (`E-63`).
+    ///
+    /// Allows inspecting what the document looked like at the instant that signature was applied,
+    /// independent of any later incremental updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if `sig_index` is out of range, `file` has no revision bytes, or
+    /// reopening the revision fails.
+    pub fn inspect_signed_revision(
+        file: &PdfFile,
+        sig_index: usize,
+    ) -> Result<PdfFile, ViewerError> {
+        Self::inspect_signed_revision_with_options(file, sig_index, &VerifyOptions::default())
+    }
+
+    /// Opens the historical PDF revision snapshot covered by signature `sig_index` using explicit
+    /// [`VerifyOptions`] (e.g. a decryption password for encrypted PDFs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if `sig_index` is out of range or reopening the revision fails.
+    pub fn inspect_signed_revision_with_options(
+        file: &PdfFile,
+        sig_index: usize,
+        options: &VerifyOptions,
+    ) -> Result<PdfFile, ViewerError> {
+        let reports = verify(file, options)?;
+        let report = reports.get(sig_index).ok_or_else(|| {
+            ViewerError::InvalidState(format!(
+                "signature index {sig_index} out of range (found {})",
+                reports.len()
+            ))
+        })?;
+        let rev_list = revisions(file);
+        if rev_list.is_empty() {
+            return Err(ViewerError::InvalidState(
+                "document has no raw source revisions to inspect".to_owned(),
+            ));
         }
-        if !self.sign_location.is_empty() {
-            opts.location = Some(self.sign_location.clone());
-        }
-        let signed = sign_document(file, &signer, &opts)?;
-        self.refresh_and_verify(&signed);
-        self.status_message = Some("Document signed incrementally".to_owned());
-        Ok(signed)
+        let rev_index = resolve_signature_revision_index(&rev_list, report).ok_or_else(|| {
+            ViewerError::InvalidState(format!(
+                "could not locate signed revision for `{}`",
+                report.field_name
+            ))
+        })?;
+        let open_opts = PdfOpenOptions {
+            password: options.password.clone(),
+            ..PdfOpenOptions::default()
+        };
+        Ok(open_revision(file, rev_index, &open_opts)?)
     }
 
     /// Clears the signature from `field_name` and refreshes reports.
@@ -1522,6 +1655,80 @@ impl SignaturesPanel {
         self.refresh_and_verify(&cleared);
         self.status_message = Some(format!("Cleared signature '{field_name}'"));
         Ok(cleared)
+    }
+
+    /// Formats a single [`ChainProblem`] for signature diagnostics display.
+    #[must_use]
+    pub fn format_chain_problem(problem: ChainProblem) -> String {
+        match problem {
+            ChainProblem::NotYetValid { index } => format!("Cert #{index} not yet valid"),
+            ChainProblem::Expired { index } => format!("Cert #{index} expired"),
+            ChainProblem::Revoked { index } => format!("Cert #{index} revoked"),
+            ChainProblem::NotAnAuthority { index } => format!("Cert #{index} is not a CA"),
+            ChainProblem::ChainTooLong { index } => format!("Cert #{index} exceeds path length"),
+            ChainProblem::UnknownExtension { index } => {
+                format!("Cert #{index} has unknown critical extension")
+            }
+            ChainProblem::WrongUsage => "Signer key usage does not allow signing".to_owned(),
+            ChainProblem::UncheckedSignature { index } => {
+                format!("Cert #{index} signature check failed")
+            }
+            _ => "Unknown certificate chain issue".to_owned(),
+        }
+    }
+
+    /// Formats one post-signature [`RevisionChange`] into a concise human-readable line.
+    #[must_use]
+    pub fn format_revision_change(change: &RevisionChange) -> String {
+        match change {
+            RevisionChange::DssAndVri => "Added LTV validation info (/DSS, /VRI)".to_owned(),
+            RevisionChange::SignatureAdded { field } => format!("Added signature `{field}`"),
+            RevisionChange::DocumentTimestampAdded { field } => {
+                format!("Added document timestamp `{field}`")
+            }
+            RevisionChange::FormFieldChanged { field } => {
+                format!("Modified form field `{field}`")
+            }
+            RevisionChange::AnnotationChanged { page } => {
+                format!("Modified annotations on page {}", page + 1)
+            }
+            RevisionChange::PageContentChanged { page } => {
+                format!("Modified page {} content or resources", page + 1)
+            }
+            RevisionChange::PageCountChanged { before, after } => {
+                format!("Changed page count from {before} to {after}")
+            }
+            RevisionChange::MetadataChanged => "Modified document metadata".to_owned(),
+            RevisionChange::CatalogEntryChanged { key } => {
+                format!("Modified catalog entry `/{key}`")
+            }
+            RevisionChange::OtherObjectChanged { number } => {
+                format!("Modified indirect object #{number}")
+            }
+            _ => "Modified document structure".to_owned(),
+        }
+    }
+
+    /// Returns a detailed list of every post-signature change and any lock-violation explanation
+    /// detected in `report.later_changes`.
+    #[must_use]
+    pub fn format_later_changes_details(report: &SignatureReport) -> Vec<String> {
+        if !report.later_changes.has_changes {
+            return Vec::new();
+        }
+        let mut lines: Vec<String> = report
+            .later_changes
+            .changes
+            .iter()
+            .map(Self::format_revision_change)
+            .collect();
+        for reason in &report.later_changes.disallowed_reasons {
+            lines.push(format!("Disallowed: {reason}"));
+        }
+        if lines.is_empty() {
+            lines.push("Incremental update appended after signature".to_owned());
+        }
+        lines
     }
 
     /// Formats the trust chain status of a [`SignatureReport`] for UI display.
@@ -1580,6 +1787,31 @@ impl SignaturesPanel {
                 .max(1);
             format!("Later changes: {count} disallowed")
         }
+    }
+}
+
+fn resolve_signature_revision_index(
+    revs: &[RevisionInfo],
+    report: &SignatureReport,
+) -> Option<usize> {
+    if let Some(info) = revs
+        .iter()
+        .find(|info| info.signed_by.iter().any(|name| name == &report.field_name))
+    {
+        return Some(info.index);
+    }
+    match report.coverage {
+        ByteRangeCoverage::WholeFile => revs.last().map(|info| info.index),
+        ByteRangeCoverage::SignedRevision { revision_end, .. } => revs
+            .iter()
+            .find(|info| info.byte_range.end == revision_end)
+            .map(|info| info.index),
+        _ => report.byte_range.and_then(|[_, _, o1, l1]| {
+            let end = o1.checked_add(l1)?;
+            revs.iter()
+                .find(|info| info.byte_range.end == end)
+                .map(|info| info.index)
+        }),
     }
 }
 

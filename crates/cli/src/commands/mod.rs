@@ -1,5 +1,7 @@
 //! Subcommand dispatch and top-level help text for `rupdf` / `mutool`.
 
+pub(crate) mod assemble_cmds;
+pub(crate) mod automation;
 pub(crate) mod clean;
 pub(crate) mod convert;
 pub(crate) mod create;
@@ -10,6 +12,7 @@ pub(crate) mod inspect_cmds;
 pub(crate) mod merge;
 pub(crate) mod pages_cmd;
 pub(crate) mod phase12_cmds;
+pub(crate) mod phase19_20_cmds;
 pub(crate) mod poster;
 pub(crate) mod protect_cmds;
 pub(crate) mod run_cmd;
@@ -59,6 +62,18 @@ RuPDF superset commands:
 \tocr       -- run selective or full parallel OCR with local models or built-in template engine
 \tform      -- import or export AcroForm fields and annotations in FDF or XFDF format
 \tattach    -- manage embedded files, Factur-X/ZUGFeRD invoices, and PDF portfolios
+\tassemble  -- impose N-up, booklets, overlays, resize, cut, ndown, image pages, flatten rotation
+\tsplit     -- split a PDF every N pages, by bookmarks, or by maximum output byte size
+\tstamp     -- apply, list, or cleanly remove stamps, watermarks, headers, footers, and Bates numbers
+\tredact    -- preview or apply true redaction by text, regex, PII pattern, or coordinates
+\tpdfa      -- convert an existing PDF to PDF/A with a detailed conformance report
+\ttag       -- inspect, edit, or auto-tag PDF structure trees and alt text
+\tjson      -- lossless PDF/JSON conversion, QDF export/repair, linearization check, inline images
+\tmultifill -- batch-fill AcroForm PDFs from CSV or JSON records
+\tchunks    -- extract heading-contextualized RAG text chunks as JSON/JSONL
+\tjob       -- run a batch JSON CLI pipeline file
+\tcompletions -- generate shell completion scripts (bash, zsh, fish, powershell)
+\tdebug-layout -- render visual word/line/block/table overlay PNG for debugging
 
 Global notes:
 \tPass --json on any command for machine-readable output.
@@ -96,12 +111,24 @@ pub(crate) fn dispatch(command: &str, args: &[String], io: &mut RunIo<'_>) -> Cl
         "compare" => superset_cmds::run_compare(args, io),
         "validate" => superset_cmds::run_validate(args, io),
         "ocr" => phase12_cmds::run_ocr(args, io).map(|()| EXIT_OK),
+        "assemble" => assemble_cmds::run_assemble(args, io).map(|()| EXIT_OK),
+        "split" => assemble_cmds::run_split(args, io).map(|()| EXIT_OK),
+        "stamp" => assemble_cmds::run_stamp(args, io).map(|()| EXIT_OK),
+        "redact" => phase19_20_cmds::run_redact(args, io).map(|()| EXIT_OK),
+        "pdfa-convert" | "pdfa" => phase19_20_cmds::run_pdfa_convert(args, io).map(|()| EXIT_OK),
+        "tag" => phase19_20_cmds::run_tag(args, io).map(|()| EXIT_OK),
+        "json" => automation::run_json_cmd(args, io),
+        "multifill" => automation::run_multifill_cmd(args, io),
+        "chunks" => automation::run_chunks_cmd(args, io),
+        "job" => automation::run_job_cmd(args, io),
+        "completions" => automation::run_completions_cmd(args, io),
+        "debug-layout" => automation::run_debug_layout_cmd(args, io),
         "version" | "-v" | "--version" => {
             if io.global_json || args.iter().any(|a| a == "--json") {
                 io.write_json(&json!({
                     "program": io.program,
                     "version": VERSION,
-                    "commands": 25,
+                    "commands": 37,
                 }))?;
             } else {
                 writeln!(

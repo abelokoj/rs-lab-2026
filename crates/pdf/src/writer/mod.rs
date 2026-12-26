@@ -24,11 +24,13 @@ mod conformance;
 mod document;
 mod error;
 mod fonts;
+mod json_qdf;
 mod navigation;
 mod objects;
 mod ocr;
 mod options;
 mod page_device;
+mod pdfx;
 mod resources;
 mod stroke;
 mod structure;
@@ -39,12 +41,19 @@ pub use conformance::{ConformanceReport, ConformanceViolation, check_conformance
 pub use document::{PdfWriter, convert_document, convert_document_pages};
 pub use error::WritePdfError;
 pub use fonts::StandardFont;
+pub use json_qdf::{
+    JsonLayout, LinearizationReport, PdfJsonOptions, StreamJsonMode, check_linearization,
+    copy_encryption_settings, externalize_inline_images, fix_qdf, json_to_pdf, pdf_to_json,
+    read_page_thumbnail, remove_page_thumbnails, remove_usage_restrictions, update_from_json,
+    write_page_thumbnail, write_qdf,
+};
 pub use ocr::{OcrLayerOptions, OcrLine, OcrPage, OcrWord, add_ocr_layer_to_page, emit_ocr_events};
 pub use options::{
     Conformance, ConformanceMode, DocumentMetadata, Duplex, ImageCompression, OutputIntentSpec,
     PageLayout, PageMode, PdfALevel, PdfUaLevel, PdfWriteOptions, PrintScaling, ReadingDirection,
     Trapped, ViewerPreferences,
 };
+pub use pdfx::{ExtendedProfile, PdfXLevel, PdfXOptions, check_extended_conformance, prepare_pdfx};
 pub use structure::{StructureAttributes, StructureBuilder, StructureNodeId, TableScope};
 pub use xmp::XmpPacket;
 

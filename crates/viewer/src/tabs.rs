@@ -16,18 +16,23 @@ use rupdf_pdf::interactive::{
     ActionEffect, AnnotActionKind, AnnotationKind, FieldKind, FieldValue, Form, Interaction,
     InteractiveError, ScriptEngine, TabDirection, TabOrder, WritePolicy,
 };
-use rupdf_pdf::syntax::write::WriteOptions;
-use rupdf_pdf::syntax::{File as PdfFile, Permissions};
+use rupdf_pdf::syntax::write::{WriteMode, WriteOptions};
+use rupdf_pdf::syntax::{File as PdfFile, ObjRef, Permissions};
 use rupdf_stext::{SearchDirection, SelectionMode, StextOptions, TextPage};
 
+use crate::accessibility_media::{MediaPanel, ReadAloudController, ViewerOcrController};
 use crate::actions::{
     Action, CursorKind, FullscreenState, PanelKind, PlatformCommand, PointerButton, PointerEvent,
+};
+use crate::canvas_tools::{
+    AltTextPanel, CanvasDraftCommit, CanvasToolState, MeasureTool, MeasureUnit,
 };
 use crate::cli::{
     ColorFilterMode, DEFAULT_DPI, DocumentTarget, InitialZoomMode, OpenTarget, ViewerConfig,
 };
 use crate::color_mode::DisplayColorSettings;
 use crate::error::ViewerError;
+use crate::gestures::{GestureEvent, GestureRecognizer, SwipeDirection, TouchPhase, TouchPoint};
 use crate::http::{HttpConfig, HttpProgress, HttpRangeSource, HttpTransport, UreqTransport};
 use crate::keymap::{KeyChord, KeyCode, KeyResolution, Keymap, PrefixState};
 use crate::panels::{
@@ -35,6 +40,7 @@ use crate::panels::{
     LayersPanel, OutlinePanel, RedactionPanel, SearchPanel, SignaturesPanel, SnapshotHistory,
     ThumbnailPanel, page_rect_to_pdf_rect, pdf_rect_to_page_rect, with_disabled_script_engine,
 };
+use crate::print_job::{PrintJobConfig, PrintJobSummary, PrintSpooler, execute_print_job};
 use crate::tiles::{
     AsyncTileWorker, PreviewKey, RenderOutput, ThumbnailKey, TileCache, build_page_display_list,
     render_page_transition_frame, render_visible_tiles_sync, visible_tile_specs,
@@ -285,6 +291,20 @@ pub struct DocumentTab {
     pub js_console: JsConsolePanel,
     /// Display color, ICC, proofing, and spot separations panel.
     pub color: ColorPanel,
+    /// Interactive canvas annotation, drawing, measurement, and `OCR` tool state (`E-71`).
+    pub canvas_tools: CanvasToolState,
+    /// Accessibility alt-text inspector and suggestion editor panel (`E-52`).
+    pub alt_text: AltTextPanel,
+    /// Calibrated distance, perimeter, and area measurement controller (`E-72`).
+    pub measure_tool: MeasureTool,
+    /// Sentence-stepping Read Aloud controller (`E-73`).
+    pub read_aloud: ReadAloudController,
+    /// In-viewer page/region `OCR` controller and cache (`E-76`).
+    pub ocr: ViewerOcrController,
+    /// Opt-in `RichMedia`/sound/movie/screen media inspector panel (`E-77`).
+    pub media: MediaPanel,
+    /// Multi-touch gesture recognizer and pen-pressure stroke shaper (`E-79`).
+    pub gestures: GestureRecognizer,
     /// Whether hyperlink bounding boxes are highlighted (`L`).
     pub link_highlights: bool,
     /// Whether interactive form fields are highlighted (`F`).
@@ -306,7 +326,7 @@ pub struct DocumentTab {
     /// Whether the user dismissed the current diagnostics banner.
     pub warnings_dismissed: bool,
     /// Per-panel vertical list scroll offsets (in rows/items).
-    panel_scroll: [usize; 11],
+    panel_scroll: [usize; 13],
     /// Lazily extracted structured text pages (cleared on edit/reload/reflow).
     cached_text: HashMap<usize, Arc<TextPage>>,
     /// Lazily cached page links (cleared on edit/reload/reflow).
@@ -405,6 +425,13 @@ impl DocumentTab {
                 settings: color_settings,
                 page_inks: Vec::new(),
             },
+            canvas_tools: CanvasToolState::new(),
+            alt_text: AltTextPanel::new(),
+            measure_tool: MeasureTool::default(),
+            read_aloud: ReadAloudController::new(),
+            ocr: ViewerOcrController::new(),
+            media: MediaPanel::new(),
+            gestures: GestureRecognizer::new(),
             link_highlights: false,
             form_highlights: false,
             presentation_mode: false,
@@ -415,7 +442,7 @@ impl DocumentTab {
             hover_tooltip: None,
             warnings: Vec::new(),
             warnings_dismissed: false,
-            panel_scroll: [0; 11],
+            panel_scroll: [0; 13],
             cached_text: HashMap::new(),
             cached_links: HashMap::new(),
         };
@@ -449,6 +476,9 @@ impl DocumentTab {
             self.annotations.refresh(&pdf_file, page);
             self.forms.refresh(&pdf_file);
             self.signatures.refresh_and_verify(&pdf_file);
+            self.media.refresh(&pdf_file, page);
+            self.measure_tool =
+                MeasureTool::for_pdf_page(&pdf_file, page, self.measure_tool.scale.unit);
             if let Some(pdf_doc) = self.document.as_pdf() {
                 self.color.refresh_page_inks(pdf_doc, page, cancel);
             }
@@ -474,6 +504,8 @@ impl DocumentTab {
             PanelKind::History => 8,
             PanelKind::JsConsole => 9,
             PanelKind::Color => 10,
+            PanelKind::AltText => 11,
+            PanelKind::Media => 12,
         }
     }
 
@@ -660,8 +692,11 @@ impl DocumentTab {
     /// Returns [`ViewerError`] if this document is not a PDF, is locked, or saving fails.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), ViewerError> {
         let path_ref = path.as_ref();
-        self.document
-            .save_pdf_to_path(path_ref, &WriteOptions::default())?;
+        let write_opts = WriteOptions {
+            mode: WriteMode::Incremental,
+            ..WriteOptions::default()
+        };
+        self.document.save_pdf_to_path(path_ref, &write_opts)?;
         self.drain_document_warnings();
         if let Some(history) = &mut self.history {
             history.mark_saved();
@@ -773,9 +808,46 @@ impl DocumentTab {
         self.annotations.refresh(new_file, page);
         self.forms.refresh(new_file);
         self.signatures.refresh_and_verify(new_file);
+        self.media.refresh(new_file, page);
+        self.ocr.invalidate_page(page);
         if let Some(pdf_doc) = self.document.as_pdf() {
             self.color.refresh_page_inks(pdf_doc, page, cancel);
         }
+    }
+
+    /// Commits a completed [`CanvasDraftCommit`] directly onto this tab's PDF snapshot, preserving
+    /// chronological undo/redo history and surgical tile invalidation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if this tab is not an editable PDF or annotation creation fails.
+    pub fn commit_canvas_draft(
+        &mut self,
+        draft: &CanvasDraftCommit,
+        cancel: &CancelToken,
+    ) -> Result<ObjRef, ViewerError> {
+        draft.commit_to_tab(self, cancel)
+    }
+
+    /// Refreshes [`Self::alt_text`] from the active page's extracted figure blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if text/figure extraction fails or is cancelled.
+    pub fn refresh_alt_text(&mut self, cancel: &CancelToken) -> Result<usize, ViewerError> {
+        let page = self.viewport.current_page();
+        self.alt_text.refresh_page(&self.document, page, cancel)
+    }
+
+    /// Loads sentences for the active page into [`Self::read_aloud`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if structured text extraction fails.
+    pub fn load_read_aloud_current_page(&mut self) -> Result<usize, ViewerError> {
+        let page = self.viewport.current_page();
+        let text_page = self.text_page(page)?;
+        Ok(self.read_aloud.load_text_page(page, &text_page))
     }
 
     /// Returns lazily extracted structured [`TextPage`] for `page_index`.
@@ -1000,6 +1072,13 @@ impl DocumentTab {
         self.thumbnails.selected_page = page;
         if let Some(pdf_file) = self.document.pdf_file().cloned() {
             self.annotations.refresh(&pdf_file, page);
+            self.media.refresh(&pdf_file, page);
+            self.measure_tool = MeasureTool::for_pdf_page(
+                &pdf_file,
+                page,
+                MeasureUnit::from_pdf_label(self.measure_tool.scale.unit.symbol())
+                    .unwrap_or(MeasureUnit::Points),
+            );
             if let Some(pdf_doc) = self.document.as_pdf() {
                 self.color.refresh_page_inks(pdf_doc, page, cancel);
             }
@@ -3233,6 +3312,64 @@ impl ViewerApp {
             Action::FocusPrevWidget => {
                 cmds.extend(self.step_form_focus(TabDirection::Backward));
             }
+
+            // --- Phase 21 Viewing, Printing, Canvas Tools & Accessibility ---
+            Action::ToggleNightLight => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.color.settings.night_light.enabled =
+                        !tab.color.settings.night_light.enabled;
+                    let on = tab.color.settings.night_light.enabled;
+                    let kelvin = tab.color.settings.night_light.kelvin;
+                    self.announce(if on {
+                        format!("NightLight: ON ({kelvin}K)")
+                    } else {
+                        "NightLight: OFF".to_owned()
+                    });
+                    self.schedule_visible_tiles();
+                }
+            }
+            Action::ToggleMarginAutoCrop => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.color.settings.margin_auto_crop.enabled =
+                        !tab.color.settings.margin_auto_crop.enabled;
+                    let on = tab.color.settings.margin_auto_crop.enabled;
+                    self.announce(format!(
+                        "Margin auto-crop: {}",
+                        if on { "ON" } else { "OFF" }
+                    ));
+                    self.schedule_visible_tiles();
+                }
+            }
+            Action::ToggleAltText => {
+                let opening = self.active_panel != Some(PanelKind::AltText);
+                if opening && let Some(tab) = self.active_tab_mut() {
+                    let _ = tab.refresh_alt_text(&cancel);
+                }
+                self.toggle_panel(PanelKind::AltText, &mut cmds);
+            }
+            Action::ToggleMediaPanel => self.toggle_panel(PanelKind::Media, &mut cmds),
+            Action::Print => {
+                cmds.push(PlatformCommand::PrintDocument);
+            }
+            Action::ReadAloudToggle => {
+                if let Some(tab) = self.active_tab_mut() {
+                    if tab.read_aloud.sentences().is_empty() {
+                        let _ = tab.load_read_aloud_current_page();
+                    }
+                    let count = tab.read_aloud.sentences().len();
+                    self.announce(format!("Read Aloud ready ({count} sentence(s) on page)"));
+                    cmds.push(PlatformCommand::RefreshAccessibility);
+                }
+            }
+            Action::CycleCanvasTool => {
+                if let Some(tab) = self.active_tab_mut() {
+                    let next = tab.canvas_tools.active_tool.next();
+                    tab.canvas_tools.select_tool(next);
+                    self.announce(format!("Canvas tool: {}", next.label()));
+                    cmds.push(PlatformCommand::SetCursor(next.cursor()));
+                    cmds.push(PlatformCommand::RefreshAccessibility);
+                }
+            }
         }
 
         cmds.push(PlatformCommand::RequestRedraw);
@@ -4690,6 +4827,71 @@ impl ViewerApp {
                 PlatformCommand::RequestRedraw,
             ]
         }
+    }
+
+    /// Executes a print job for the active document tab through `spooler`, respecting
+    /// cooperative cancellation (`E-64`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if no tab is open, `config` is invalid, rendering fails, or the
+    /// spooler fails.
+    pub fn print_active_tab(
+        &self,
+        config: &PrintJobConfig,
+        spooler: &dyn PrintSpooler,
+    ) -> Result<PrintJobSummary, ViewerError> {
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| ViewerError::InvalidState("no active document to print".to_owned()))?;
+        execute_print_job(&tab.document, config, spooler, &self.cancel)
+    }
+
+    /// Processes a multi-touch contact event through the active tab's [`GestureRecognizer`],
+    /// dispatching pinch-zoom, two-finger pan, and horizontal swipe page turns (`E-79`).
+    pub fn handle_touch(&mut self, phase: TouchPhase, point: TouchPoint) -> Vec<PlatformCommand> {
+        let origin = self.canvas_origin();
+        let vp_pt = TouchPoint::new(point.id, point.x - origin.x, point.y - origin.y);
+        let events = if let Some(tab) = self.active_tab_mut() {
+            tab.gestures.on_touch(phase, vp_pt)
+        } else {
+            return Vec::new();
+        };
+
+        let mut cmds = Vec::new();
+        let mut need_tiles = false;
+        for ev in events {
+            match ev {
+                GestureEvent::PinchZoom {
+                    scale_factor,
+                    focal,
+                } => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.viewport.zoom_by_at(scale_factor, focal);
+                        let _ = tab.sync_layer_audience();
+                        need_tiles = true;
+                    }
+                }
+                GestureEvent::Pan { dx, dy } => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.viewport.pan_immediate(-dx, -dy);
+                        need_tiles = true;
+                    }
+                }
+                GestureEvent::SwipePage { direction } => {
+                    let act = match direction {
+                        SwipeDirection::Left => Action::NextPage,
+                        SwipeDirection::Right => Action::PrevPage,
+                    };
+                    cmds.extend(self.handle_action(act, None));
+                }
+            }
+        }
+        if need_tiles {
+            self.schedule_visible_tiles();
+            cmds.push(PlatformCommand::RequestRedraw);
+        }
+        cmds
     }
 }
 

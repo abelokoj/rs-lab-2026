@@ -16,6 +16,7 @@ members = [
     "crates/reflow",
     "crates/rupdf",
     "crates/cli",
+    "crates/mcp",
     "crates/viewer",
     "crates/parity",
     "crates/xtask",

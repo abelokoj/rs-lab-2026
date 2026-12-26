@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 pub mod device;
+pub mod doc_intel;
 pub mod engine;
 mod error;
 pub mod lang;
@@ -42,6 +43,10 @@ pub mod preprocess;
 pub mod selective;
 
 pub use device::{OcrDevice, emit_ocr_result};
+pub use doc_intel::{
+    ChartKind, ClassifiedBlock, DocBlockKind, ExtractedChartTable, KeyValuePair, LayoutClassifier,
+    extract_charts_from_display_list, extract_key_value_pairs,
+};
 pub use engine::{
     DEFAULT_LATIN_CHARSET, DeskewMode, NeuralOcrEngine, OcrBlock, OcrChar, OcrEngine,
     OcrEngineKind, OcrLine, OcrOptions, OcrResult, OcrWord, OrientationMode, TemplateOcrEngine,
@@ -84,6 +89,12 @@ pub use selective::{
 const _: () = {
     const fn assert_shared<T: Send + Sync + 'static>() {}
     assert_shared::<OcrError>();
+    assert_shared::<DocBlockKind>();
+    assert_shared::<ClassifiedBlock>();
+    assert_shared::<LayoutClassifier>();
+    assert_shared::<ChartKind>();
+    assert_shared::<ExtractedChartTable>();
+    assert_shared::<KeyValuePair>();
     assert_shared::<Script>();
     assert_shared::<WritingDirection>();
     assert_shared::<LanguageCode>();

@@ -16,7 +16,7 @@ use rupdf_pdf::resource::LoaderOptions;
 use rupdf_pdf::syntax::{Available, File as PdfFile, OpenOptions as PdfOpenOptions, SyntaxError};
 use rupdf_reflow::books::text::LineMode;
 use rupdf_reflow::fixed::svg::Rasterizer;
-use rupdf_reflow::fixed::{comics, gunzip, images, is_gzip, svg, xps};
+use rupdf_reflow::fixed::{comics, djvu, gunzip, images, is_gzip, ofd, svg, xps};
 use rupdf_reflow::{OfficeOptions, OpenOptions as ReflowOpenOptions, books, html};
 use rupdf_render::SvgGlyphs;
 
@@ -289,6 +289,24 @@ pub(crate) fn open_bytes_as(
                 svg_glyphs,
             ))
         }
+        DocumentFormat::DjVu => {
+            let doc = djvu::open(bytes, &options.reflow_options(&svg_glyphs))?;
+            Ok(Document::from_backend(
+                DocumentFormat::DjVu,
+                Backend::Other(doc),
+                options,
+                svg_glyphs,
+            ))
+        }
+        DocumentFormat::Ofd => {
+            let doc = ofd::open(bytes, &options.reflow_options(&svg_glyphs))?;
+            Ok(Document::from_backend(
+                DocumentFormat::Ofd,
+                Backend::Other(doc),
+                options,
+                svg_glyphs,
+            ))
+        }
         DocumentFormat::Svg => {
             let doc = svg::open(bytes, &options.reflow_options(&svg_glyphs))?;
             Ok(Document::from_backend(
@@ -336,7 +354,13 @@ pub(crate) fn open_bytes_as(
         | DocumentFormat::Odt
         | DocumentFormat::Ods
         | DocumentFormat::Odp
-        | DocumentFormat::Hwpx => {
+        | DocumentFormat::Hwpx
+        | DocumentFormat::Chm
+        | DocumentFormat::Rtf
+        | DocumentFormat::Eml
+        | DocumentFormat::Doc
+        | DocumentFormat::Xls
+        | DocumentFormat::Ppt => {
             let doc: Arc<dyn PagedDocument> =
                 books::open_as(format, bytes, &options.reflow_options(&svg_glyphs))?;
             Ok(Document::from_backend(

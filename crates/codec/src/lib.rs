@@ -12,6 +12,7 @@ mod predictor;
 mod run_length;
 mod stream;
 pub mod tiff;
+mod zopfli;
 
 use std::error::Error;
 use std::fmt;
@@ -22,6 +23,7 @@ pub use flate::{encode_brotli, encode_flate};
 pub use predictor::apply_png_predictor;
 pub use run_length::{decode_packbits, encode_packbits, encode_run_length};
 pub use stream::FilterReader;
+pub use zopfli::{encode_deflate_optimal, encode_zlib_optimal};
 
 /// Why decoding stopped early.
 #[derive(Debug, Clone, PartialEq, Eq)]

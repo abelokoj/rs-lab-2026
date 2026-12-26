@@ -34,6 +34,7 @@ mod page_edit;
 mod pages;
 mod parser;
 mod repair;
+mod security_ext;
 mod serialize;
 mod stream_end;
 mod string;
@@ -56,6 +57,13 @@ pub use object::{
 };
 pub use pages::Page;
 pub use parser::Parser;
+pub use security_ext::{
+    AttachmentAuthHandler, EncryptMetadataPolicy, MacLocation, PdfMacInfo, ProgressiveOutcome,
+    ProgressivePdfLoader, ProtectedAttachmentOptions, PubSecOptions, PubSecRecipient,
+    RecipientEnvelope, RecipientKey, attach_protected_file, compute_pdf_mac,
+    decrypt_with_recipient_key, embed_pdf_mac, encrypt_for_certificates, read_protected_attachment,
+    verify_pdf_mac,
+};
 pub use string::{PdfDate, PdfString, decode_pdf_doc, encode_pdf_doc};
 pub use trees::{
     LabelRange, LabelStyle, find_in_name_tree, find_in_number_tree, label_from, read_name_tree,

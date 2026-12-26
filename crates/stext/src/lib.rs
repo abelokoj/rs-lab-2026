@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 mod assemble;
+mod autolink;
 mod bidi;
 mod blocks;
 mod cover;
@@ -35,6 +36,7 @@ mod decorate;
 mod device;
 mod flat;
 mod frame;
+mod fuzzy;
 mod index;
 mod joined;
 mod letters;
@@ -49,11 +51,14 @@ mod select;
 mod shapes;
 mod style;
 mod table;
+mod table_multi;
 mod tags;
 mod tuning;
 
+pub use autolink::{DetectedWebLink, WebLinkKind, detect_web_links};
 pub use device::TextDevice;
 pub use flat::FlatText;
+pub use fuzzy::{CaseMode, FuzzySearchHit, FuzzySearchOptions, OcrConfusionWeights, search_fuzzy};
 pub use index::{IndexError, SearchIndex};
 pub use joined::{TablePart, join_tables};
 pub use model::{
@@ -68,6 +73,11 @@ pub use output::{ImageOutput, OutputFormat, OutputOptions, TextWriter};
 pub use search::{SearchDirection, SearchError, SearchHit, Searcher};
 pub use select::{Selection, SelectionMode};
 pub use style::Style;
+pub use table_multi::{
+    ExtractedFormula, RunningMarginConfig, RunningMargins, ScoredTable, TableQualityScore,
+    TableStrategy, detect_running_headers_footers, detect_tables_with_strategy,
+    extract_mathml_from_page, score_table, strip_running_headers_footers,
+};
 pub use tuning::Tuning;
 
 const _: () = {

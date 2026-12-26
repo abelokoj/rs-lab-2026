@@ -27,7 +27,9 @@
 mod cbz;
 mod deflate;
 mod error;
+mod exact_html;
 mod format;
+mod hocr_alto;
 mod office;
 mod pages;
 mod params;
@@ -41,7 +43,12 @@ mod webfont;
 mod zip;
 
 pub use error::OutputError;
+pub use exact_html::{
+    ChunkBBox, ChunkBoundary, ChunkOptions, DocumentChunk, ExactHtmlOptions, PageShadowMode,
+    TableLayoutMode, extract_rag_chunks, write_chunks_json, write_exact_html,
+};
 pub use format::OutputFormat;
+pub use hocr_alto::{write_alto_v4, write_bbox_layout_xhtml, write_hocr, write_tsv_words};
 pub use pages::{DocumentInfo, DocumentWriter, PageExtras, WriterOptions, create_writer};
 pub use sink::{PagePattern, SharedBuffer, Sink};
 pub use zip::{ZipEntry, ZipMethod, ZipWriter};
