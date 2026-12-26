@@ -3900,9 +3900,11 @@ mod tests {
 
         let loader = test_loader(file.clone());
         let area = RedactionArea::rect(0, Rect::new(5.0, 5.0, 95.0, 95.0));
-        let mut opts = RedactOptions::default();
-        opts.scrub_attachments = true;
-        opts.extra_terms = vec!["SECRET".to_owned()];
+        let opts = RedactOptions {
+            scrub_attachments: true,
+            extra_terms: vec!["SECRET".to_owned()],
+            ..RedactOptions::default()
+        };
         let (clean, report) =
             redact(&file, &loader, &[area], &opts, &CancelToken::default()).expect("redacts");
 

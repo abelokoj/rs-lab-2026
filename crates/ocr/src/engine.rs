@@ -731,7 +731,7 @@ impl OcrEngine for NeuralOcrEngine {
                     }
                 };
                 if replace {
-                    best_candidate = Some((*lang_code, decoded));
+                    best_candidate = Some((lang_code.clone(), decoded));
                 }
             }
 
