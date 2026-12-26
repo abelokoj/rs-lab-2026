@@ -260,6 +260,8 @@ pub(crate) fn run_recolor(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> 
         short: "p:c:o:",
         long: &[
             LongFlag::switch("strip-output-intents"),
+            LongFlag::value("profile"),
+            LongFlag::value("output-condition"),
             LongFlag::value("font-dir"),
             LongFlag::value("cmap-dir"),
         ],
@@ -316,12 +318,37 @@ pub(crate) fn run_recolor(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> 
         },
     )?;
     let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+    let pages_opt = if page_specs.is_empty() {
+        None
+    } else {
+        Some(parse_page_ranges(page_specs, file.page_count())?)
+    };
+
+    if let Some(profile_path) = parsed.long_value("profile") {
+        let out_file = crate::commands::phase19_20_cmds::run_recolor_profile(
+            &file,
+            &loader,
+            Path::new(profile_path),
+            pages_opt,
+            parsed.long_value("output-condition"),
+            &CancelToken::new(),
+        )?;
+        save(&out_file, &output_path, &WriteOptions::default())?;
+        if json_mode {
+            io.write_json(&json!({
+                "command": "recolor",
+                "input": input_path,
+                "output": output_path,
+                "profile": profile_path,
+                "pages": out_file.page_count(),
+            }))?;
+        }
+        return Ok(());
+    }
 
     let mut opts = RecolorOptions::new(target);
     opts.strip_output_intents = parsed.has_long("strip-output-intents");
-    if !page_specs.is_empty() {
-        opts.pages = Some(parse_page_ranges(page_specs, file.page_count())?);
-    }
+    opts.pages = pages_opt;
 
     let out_file = recolor(&file, &loader, &opts, &CancelToken::new())?;
     save(&out_file, &output_path, &WriteOptions::default())?;

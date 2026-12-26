@@ -72,7 +72,7 @@ fn decode_hex(hex: &str) -> Vec<u8> {
     let bytes = hex.as_bytes();
     assert_eq!(bytes.len() % 2, 0, "hex length must be even");
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = char::from(pair[0]).to_digit(16).expect("valid hex hi");
         let lo = char::from(pair[1]).to_digit(16).expect("valid hex lo");
         out.push(((hi << 4) | lo) as u8);

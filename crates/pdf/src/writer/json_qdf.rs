@@ -2329,7 +2329,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, WritePdfError> {
         return Err(WritePdfError::InvalidInput("invalid Base64 length"));
     }
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let a = b64_val(chunk[0])?;
         let b = b64_val(chunk[1])?;
         out.push(((a << 2) | (b >> 4)) as u8);
@@ -2374,7 +2374,7 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, WritePdfError> {
         ));
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
-    for pair in clean.chunks_exact(2) {
+    for pair in clean.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0]).ok_or(WritePdfError::InvalidInput("invalid hex digit"))?;
         let lo = hex_nibble(pair[1]).ok_or(WritePdfError::InvalidInput("invalid hex digit"))?;
         out.push((hi << 4) | lo);

@@ -1619,7 +1619,7 @@ impl CmykInkRasterizer {
 
             match rule {
                 FillRule::EvenOdd => {
-                    for pair in crossings.chunks_exact(2) {
+                    for pair in crossings.as_chunks::<2>().0 {
                         let x0 = pair[0].0.floor().max(0.0) as usize;
                         let x1 = pair[1].0.ceil().min(self.width as f32).max(0.0) as usize;
                         for x in x0..x1 {

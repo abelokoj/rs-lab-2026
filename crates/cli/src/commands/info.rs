@@ -12,6 +12,7 @@ use rupdf_pdf::syntax::{Dict, File, Object};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
+use crate::commands::phase19_20_cmds::{compute_ink_report, write_ink_report};
 use crate::commands::protect_cmds::{
     apply_embed_invoice, apply_portfolio_layout, collection_view_name,
 };
@@ -30,6 +31,8 @@ const INFO_LONG: &[LongFlag] = &[
     LongFlag::value("invoice-profile"),
     LongFlag::value("portfolio"),
     LongFlag::value("collection"),
+    LongFlag::switch("ink"),
+    LongFlag::value("ink-dpi"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
 ];
@@ -136,6 +139,34 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     } else {
         parse_page_ranges(page_specs, page_count)?
     };
+
+    if parsed.has_long("ink") {
+        let Some(pdf) = doc.as_pdf() else {
+            return Err(CliError::usage("--ink requires a PDF document"));
+        };
+        let ink_dpi = match parsed.long_value("ink-dpi") {
+            Some(raw) => raw.parse::<f32>().map_err(|_| {
+                CliError::usage(format!(
+                    "invalid --ink-dpi {raw:?}; expected positive float"
+                ))
+            })?,
+            None => 72.0,
+        };
+        let coverages = compute_ink_report(
+            pdf.file(),
+            pdf.loader(),
+            &selected,
+            ink_dpi,
+            &CancelToken::new(),
+        )?;
+        if !any_section {
+            write_ink_report(io, &coverages, json_mode)?;
+            return Ok(());
+        }
+        if !json_mode {
+            write_ink_report(io, &coverages, false)?;
+        }
+    }
 
     let mut media_boxes: Vec<Value> = Vec::new();
     let mut fonts_list: Vec<Value> = Vec::new();

@@ -652,7 +652,7 @@ fn package_merge<const N: usize>(freqs: &[u32; N], max_bits: usize) -> [u8; N] {
     for _ in 1..max_bits {
         // Pair adjacent items from previous level.
         let mut packages: Vec<(u64, usize)> = Vec::with_capacity(level.len() / 2);
-        for pair in level.chunks_exact(2) {
+        for pair in level.as_chunks::<2>().0 {
             let idx = arena.len();
             arena.push(PmNode::Pair(pair[0].1, pair[1].1));
             packages.push((pair[0].0.saturating_add(pair[1].0), idx));
@@ -1076,7 +1076,7 @@ impl BitWriter {
     }
 
     const fn bit_offset(&self) -> usize {
-        usize::from(self.bits)
+        self.bits as usize
     }
 
     #[inline]

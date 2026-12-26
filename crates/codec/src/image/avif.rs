@@ -417,10 +417,15 @@ fn read_sample(plane: &[u8], index: usize, bytes_per_sample: usize) -> f32 {
 
 fn scale_high_depth_to_16(src: &[u8], bit_depth: u8, dst: &mut [u8]) {
     let shift = 16_u8.saturating_sub(bit_depth);
-    for (in_chunk, out_chunk) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
-        let sample = u16::from_le_bytes([in_chunk[0], in_chunk[1]]);
+    for (in_chunk, out_chunk) in src
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<2>().0.iter_mut())
+    {
+        let sample = u16::from_le_bytes(*in_chunk);
         let scaled = sample.wrapping_shl(u32::from(shift));
-        out_chunk.copy_from_slice(&scaled.to_be_bytes());
+        *out_chunk = scaled.to_be_bytes();
     }
 }
 
@@ -500,10 +505,8 @@ fn parse_ftyp(data: &[u8]) -> Option<Ftyp> {
     }
     let major_brand: [u8; 4] = first.payload[0..4].try_into().ok()?;
     let mut compatible_brands = Vec::new();
-    for chunk in first.payload[8..].chunks_exact(4).take(64) {
-        if let Ok(brand) = <[u8; 4]>::try_into(chunk) {
-            compatible_brands.push(brand);
-        }
+    for &brand in first.payload[8..].as_chunks::<4>().0.iter().take(64) {
+        compatible_brands.push(brand);
     }
     Some(Ftyp {
         major_brand,

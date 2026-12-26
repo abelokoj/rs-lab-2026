@@ -80,6 +80,26 @@ pub fn run_cli_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
         } else if first.starts_with("--font-dir=") || first.starts_with("--cmap-dir=") {
             forwarded_global.push(first.clone());
             slice = rest;
+        } else if first == "--job" {
+            let Some((job_path, _)) = rest.split_first() else {
+                let _ = writeln!(io.stderr, "error: option '--job' requires a file path");
+                return EXIT_USAGE;
+            };
+            return match commands::automation::run_job_json(job_path, io) {
+                Ok(code) => code,
+                Err(err) => {
+                    let _ = writeln!(io.stderr, "error: {err}");
+                    err.exit_code()
+                }
+            };
+        } else if let Some(job_path) = first.strip_prefix("--job=") {
+            return match commands::automation::run_job_json(job_path, io) {
+                Ok(code) => code,
+                Err(err) => {
+                    let _ = writeln!(io.stderr, "error: {err}");
+                    err.exit_code()
+                }
+            };
         } else {
             break;
         }

@@ -2,7 +2,7 @@
 
 use std::fs::{self, File as FsFile};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 use std::time::Instant;
@@ -67,6 +67,8 @@ const DRAW_LONG: &[LongFlag] = &[
     LongFlag::value("tracked-changes"),
     LongFlag::switch("include-comments"),
     LongFlag::switch("include-hidden"),
+    LongFlag::value("separations"),
+    LongFlag::value("clip"),
 ];
 
 /// Runs the `draw` command.
@@ -154,6 +156,49 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let show_features = show_flags.contains('f');
     let show_md5 = show_flags.contains('5');
 
+    if let Some(sep_dir) = parsed.long_value("separations") {
+        let Some(pdf) = custom_pdf.as_ref().or_else(|| doc.as_pdf()) else {
+            return Err(CliError::usage("--separations requires a PDF document"));
+        };
+        let exported = crate::commands::phase19_20_cmds::export_separations(
+            pdf,
+            &selected_pages,
+            dpi_x,
+            Path::new(sep_dir),
+            doc.cancel_token(),
+        )?;
+        if json_mode {
+            let plates: Vec<Value> = exported
+                .iter()
+                .map(|p| {
+                    json!({
+                        "page": p.page + 1,
+                        "plate": p.plate,
+                        "path": p.path.display().to_string(),
+                        "width": p.width,
+                        "height": p.height,
+                        "mean_coverage_pct": p.mean_coverage_pct,
+                    })
+                })
+                .collect();
+            io.write_json(&json!({
+                "command": "draw-separations",
+                "input": input_path,
+                "output_dir": sep_dir,
+                "plates": plates,
+            }))?;
+        } else if !quiet {
+            writeln!(
+                io.stdout,
+                "Exported {} separation plate(s) to {sep_dir}",
+                exported.len()
+            )?;
+        }
+        if output_path.is_none() {
+            return Ok(());
+        }
+    }
+
     if output_path.is_none() && show_flags.is_empty() && !parsed.has('Y') && !quiet && !json_mode {
         writeln!(
             io.stderr,
@@ -178,8 +223,17 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         }
     };
 
+    let mut clip_rect = parsed
+        .long_value("clip")
+        .map(crate::commands::automation::parse_clip_rect)
+        .transpose()?;
+
     let mut filtered_extra_opts: Vec<&str> = Vec::new();
     for group in parsed.values('O') {
+        if let Some(spec) = group.trim().strip_prefix("clip=") {
+            clip_rect = Some(crate::commands::automation::parse_clip_rect(spec)?);
+            continue;
+        }
         for tok in group.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             match tok {
                 "0" => {
@@ -332,6 +386,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             custom_pdf.as_ref(),
                             page_idx,
                             page_box_name,
+                            clip_rect,
                             clip_filter,
                             disable_icc,
                         )?;
@@ -630,6 +685,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         custom_pdf.as_ref(),
                         page_idx,
                         page_box_name,
+                        clip_rect,
                         clip_filter,
                         disable_icc,
                     )?;
@@ -738,6 +794,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                 custom_pdf_ref,
                                 idx,
                                 page_box_name,
+                                clip_rect,
                                 clip_filter,
                                 disable_icc,
                             );
@@ -940,6 +997,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                 custom_pdf_ref,
                                 page_idx,
                                 page_box_name,
+                                clip_rect,
                                 clip_filter,
                                 disable_icc,
                             );
@@ -961,6 +1019,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         custom_pdf.as_ref(),
                         page_idx,
                         page_box_name,
+                        clip_rect,
                         clip_filter,
                         disable_icc,
                     );
@@ -1137,6 +1196,7 @@ fn load_page_list(
     custom_pdf: Option<&PdfDocument>,
     page_idx: usize,
     page_box_name: Option<&str>,
+    clip_rect: Option<Rect>,
     clip_filter: ClipFilter,
     disable_icc: bool,
 ) -> CliResult<Arc<DisplayList>> {
@@ -1152,12 +1212,18 @@ fn load_page_list(
         None => doc.page(page_idx)?.display_list_with(&page_opts)?,
     };
 
-    let cropped = if let Some(box_name) = page_box_name
+    let boxed = if let Some(box_name) = page_box_name
         && let Some(pdf) = doc.as_pdf()
     {
         apply_pdf_box_crop(pdf, page_idx, raw, box_name)?
     } else {
         raw
+    };
+
+    let cropped = if let Some(rect) = clip_rect {
+        apply_rect_crop(boxed, rect)
+    } else {
+        boxed
     };
 
     let icc_stripped = if disable_icc {
@@ -1667,11 +1733,15 @@ fn apply_pdf_box_crop(
         })
         .unwrap_or_else(|| page.media_box(file));
     let page_rect = geom.to_page().transform_rect(pdf_rect);
-    if !page_rect.is_valid() || page_rect.is_empty() {
-        return Ok(list);
+    Ok(apply_rect_crop(list, page_rect))
+}
+
+fn apply_rect_crop(list: Arc<DisplayList>, rect: Rect) -> Arc<DisplayList> {
+    if !rect.is_valid() || rect.is_empty() {
+        return list;
     }
-    let shift = Matrix::translate(-page_rect.x0, -page_rect.y0);
-    let bounds = Rect::new(0.0, 0.0, page_rect.width(), page_rect.height());
+    let shift = Matrix::translate(-rect.x0, -rect.y0);
+    let bounds = Rect::new(0.0, 0.0, rect.width(), rect.height());
     let mut builder = DisplayList::builder(bounds);
     let replay = ReplayOptions {
         transform: shift,
@@ -1679,7 +1749,7 @@ fn apply_pdf_box_crop(
         cancel: CancelToken::new(),
     };
     let _ = list.replay(&mut builder, &replay);
-    Ok(Arc::new(builder.finish()))
+    Arc::new(builder.finish())
 }
 
 fn parse_resolution(raw: Option<&str>) -> CliResult<(f32, f32)> {

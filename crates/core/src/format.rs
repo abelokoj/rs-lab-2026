@@ -350,7 +350,11 @@ fn is_avif_signature(bytes: &[u8]) -> bool {
     }
     if major == b"mif1" || major == b"msf1" {
         let compat = bytes.get(16..end).unwrap_or_default();
-        return compat.chunks_exact(4).any(|b| b == b"avif" || b == b"avis");
+        return compat
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|b| b == b"avif" || b == b"avis");
     }
     false
 }

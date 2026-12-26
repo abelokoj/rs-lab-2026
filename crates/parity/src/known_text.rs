@@ -279,7 +279,7 @@ pub(crate) fn build_document(index: usize) -> KnownTextDoc {
     let header_footer = (layout == Layout::HeadersFootersLists).then(|| {
         (
             format!("{} | {id}", bank.headings[index % bank.headings.len()]),
-            format!("{} — {id}", bank.footer_label),
+            format!("{} - {id}", bank.footer_label),
         )
     });
     write_preamble(&mut typ, script, layout, &page_spec, header_footer.as_ref());
@@ -289,7 +289,7 @@ pub(crate) fn build_document(index: usize) -> KnownTextDoc {
     }
 
     let title = format!(
-        "{} — {} #{:03}",
+        "{} - {} #{:03}",
         bank.titles[rng.pick(bank.titles.len())],
         layout.name(),
         index

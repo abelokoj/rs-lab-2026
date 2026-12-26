@@ -1942,10 +1942,8 @@ impl EdPoint {
 
 fn scalar_from_le_bytes(bytes: &[u8; 32]) -> [u64; 4] {
     let mut words = [0u64; 4];
-    for (index, chunk) in bytes.chunks_exact(8).enumerate() {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(chunk);
-        words[index] = u64::from_le_bytes(buf);
+    for (index, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+        words[index] = u64::from_le_bytes(*chunk);
     }
     words
 }
@@ -2185,7 +2183,7 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(filtered.len() / 2);
-    for pair in filtered.chunks_exact(2) {
+    for pair in filtered.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         out.push((hi << 4) | lo);

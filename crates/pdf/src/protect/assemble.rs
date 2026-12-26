@@ -5187,8 +5187,8 @@ mod tests {
     fn image_as_page_supports_png_rgba_and_jpeg_passthrough() {
         let mut rgba =
             ImageData::new(4, 4, 8, SampleModel::Rgb, AlphaMode::Straight, 1024).expect("image");
-        for chunk in rgba.data.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&[200, 100, 50, 180]);
+        for chunk in rgba.data.as_chunks_mut::<4>().0 {
+            *chunk = [200, 100, 50, 180];
         }
         let png_bytes = encode_png(&rgba).expect("encodes png");
 
