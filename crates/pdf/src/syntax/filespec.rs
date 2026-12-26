@@ -40,6 +40,15 @@ pub struct FileSpec {
 }
 
 impl FileSpec {
+    /// Creates a file specification with the given file name.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
     /// Reads a file specification: a dictionary, or a plain string with the name.
     #[must_use]
     pub fn read(file: &File, object: &Object) -> Option<Self> {

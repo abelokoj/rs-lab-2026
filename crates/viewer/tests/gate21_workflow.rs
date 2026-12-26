@@ -712,11 +712,8 @@ SyncTeX Version:1
         });
         sound.finish(&mut looks).expect("finish sound");
 
-        let spec = FileSpec {
-            name: "demo.webm".to_owned(),
-            mime_type: Some("video/webm".to_owned()),
-            ..FileSpec::default()
-        };
+        let mut spec = FileSpec::new("demo.webm");
+        spec.mime_type = Some("video/webm".to_owned());
         let fs_ref = edit.embed_file(&spec, b"WEBM-PAYLOAD");
         let mut assets = Dict::new();
         assets.set(

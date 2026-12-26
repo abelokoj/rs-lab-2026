@@ -497,6 +497,8 @@ struct SpoolJobBuffer {
     pwg_bytes: Vec<u8>,
 }
 
+type CompletedSpoolJob = (String, Vec<u8>, Option<PathBuf>);
+
 /// Non-blocking OS print spooler preparing PWG Raster (`RaS2`) spool files and `CUPS`/`lp`
 /// command arguments without stalling the UI thread.
 #[derive(Debug)]
@@ -504,7 +506,7 @@ pub struct SystemCommandSpooler {
     next_id: AtomicU64,
     spool_dir: Option<PathBuf>,
     in_flight: Mutex<HashMap<String, SpoolJobBuffer>>,
-    last_completed: Mutex<Option<(String, Vec<u8>, Option<PathBuf>)>>,
+    last_completed: Mutex<Option<CompletedSpoolJob>>,
 }
 
 impl Default for SystemCommandSpooler {

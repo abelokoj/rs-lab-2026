@@ -1251,11 +1251,8 @@ mod tests {
         annot.finish(&mut looks).expect("finish sound");
 
         // Also add a RichMedia annotation with an embedded asset.
-        let spec = FileSpec {
-            name: "clip.mp4".to_owned(),
-            mime_type: Some("video/mp4".to_owned()),
-            ..FileSpec::default()
-        };
+        let mut spec = FileSpec::new("clip.mp4");
+        spec.mime_type = Some("video/mp4".to_owned());
         let fs_ref = edit.embed_file(&spec, b"MP4-TEST-BYTES");
         let mut assets = Dict::new();
         assets.set(

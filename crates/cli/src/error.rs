@@ -206,3 +206,9 @@ impl_from_error!(SearchError => Search);
 impl_from_error!(PixmapError => Pixmap);
 impl_from_error!(OptionError => Option);
 impl_from_error!(serde_json::Error => Json);
+
+impl From<rupdf_core::Cancelled> for CliError {
+    fn from(value: rupdf_core::Cancelled) -> Self {
+        Self::Runtime(value.to_string())
+    }
+}
