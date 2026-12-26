@@ -111,6 +111,7 @@ pub(crate) struct PdfDocState {
     pub(crate) edit: Edit,
     pub(crate) journal: Option<DocJournal>,
     pub(crate) unsaved_changes: bool,
+    pub(crate) signed_verbatim: bool,
     pub(crate) layer_state: Option<LayerState>,
     pub(crate) editing_widgets: HashSet<ObjRef>,
     pub(crate) page_default_cs: HashMap<usize, DefaultColorSpaces>,
@@ -123,6 +124,7 @@ impl PdfDocState {
             edit: Edit::new(&file),
             journal: None,
             unsaved_changes: false,
+            signed_verbatim: false,
             layer_state: None,
             editing_widgets: HashSet::new(),
             page_default_cs: HashMap::new(),
@@ -140,6 +142,13 @@ impl PdfDocState {
     pub(crate) fn replace_file(&mut self, file: PdfFile) {
         self.edit = Edit::new(&file);
         self.unsaved_changes = true;
+        self.signed_verbatim = false;
+    }
+
+    pub(crate) fn replace_signed_file(&mut self, file: PdfFile) {
+        self.edit = Edit::new(&file);
+        self.unsaved_changes = true;
+        self.signed_verbatim = true;
     }
 
     pub(crate) fn ensure_layers(&mut self) -> &mut LayerState {
@@ -2709,7 +2718,7 @@ fn register_pdf_document(
             let file = this.0.borrow().edit.file().clone();
             let signed = sign_document(&file, signer.as_ref(), &opts)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            this.0.borrow_mut().replace_file(signed);
+            this.0.borrow_mut().replace_signed_file(signed);
             Ok(Value::Bool(true))
         })
         .method("clearSignature", 1, |this, scope, args| {
@@ -2723,20 +2732,34 @@ fn register_pdf_document(
         // Persistence
         .method("save", 2, |this, scope, args| {
             let path = val_to_string(scope, arg(args, 0))?;
+            let raw_opts = val_to_string(scope, arg(args, 1))?;
             let opts = parse_pdf_save_options(scope, arg(args, 1))?;
-            let file = this.0.borrow().edit.file().clone();
-            let out =
-                write_pdf_file(&file, &opts).map_err(|err| ScriptError::error(err.to_string()))?;
+            let (file, verbatim) = {
+                let guard = this.0.borrow();
+                (guard.edit.file().clone(), guard.signed_verbatim)
+            };
+            let out = if raw_opts.trim().is_empty() && verbatim && !file.source().is_empty() {
+                file.source().to_vec()
+            } else {
+                write_pdf_file(&file, &opts).map_err(|err| ScriptError::error(err.to_string()))?
+            };
             let fs_state = Rc::clone(&this.0.borrow().file_state);
             fs_state.borrow().write_file(&path, &out)?;
             this.0.borrow_mut().unsaved_changes = false;
             Ok(Value::Undefined)
         })
         .method("saveToBuffer", 1, |this, scope, args| {
+            let raw_opts = val_to_string(scope, arg(args, 0))?;
             let opts = parse_pdf_save_options(scope, arg(args, 0))?;
-            let file = this.0.borrow().edit.file().clone();
-            let out =
-                write_pdf_file(&file, &opts).map_err(|err| ScriptError::error(err.to_string()))?;
+            let (file, verbatim) = {
+                let guard = this.0.borrow();
+                (guard.edit.file().clone(), guard.signed_verbatim)
+            };
+            let out = if raw_opts.trim().is_empty() && verbatim && !file.source().is_empty() {
+                file.source().to_vec()
+            } else {
+                write_pdf_file(&file, &opts).map_err(|err| ScriptError::error(err.to_string()))?
+            };
             scope.charge(out.len())?;
             Ok(Value::Object(scope.create(JsBuffer::new(out))?))
         })

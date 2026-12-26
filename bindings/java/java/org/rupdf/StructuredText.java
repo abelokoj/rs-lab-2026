@@ -96,16 +96,20 @@ public class StructuredText extends NativeHandle {
         return Rect.fromArray(NativeBridge.stextBounds(requireHandle()));
     }
 
-    public int getBlockCount() {
+    public int getCharCount() {
         return NativeBridge.stextStats(requireHandle())[0];
     }
 
-    public int getLineCount() {
+    public int getWordCount() {
         return NativeBridge.stextStats(requireHandle())[1];
     }
 
-    public int getCharCount() {
+    public int getLineCount() {
         return NativeBridge.stextStats(requireHandle())[2];
+    }
+
+    public int getBlockCount() {
+        return NativeBridge.stextStats(requireHandle())[3];
     }
 
     public boolean isEmpty() {

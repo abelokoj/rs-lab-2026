@@ -635,7 +635,15 @@ pub(crate) fn js_value_to_json(scope: &mut Scope<'_>, v: &Value, depth: usize) -
         Value::Undefined | Value::Null => JsonValue::Null,
         Value::Bool(b) => JsonValue::Bool(*b),
         Value::Number(n) => {
-            serde_json::Number::from_f64(*n).map_or(JsonValue::Null, JsonValue::Number)
+            if n.is_finite()
+                && n.fract() == 0.0
+                && *n >= -9_007_199_254_740_991.0
+                && *n <= 9_007_199_254_740_991.0
+            {
+                JsonValue::Number((*n as i64).into())
+            } else {
+                serde_json::Number::from_f64(*n).map_or(JsonValue::Null, JsonValue::Number)
+            }
         }
         Value::String(s) => JsonValue::String(s.clone()),
         Value::Array(items) => JsonValue::Array(

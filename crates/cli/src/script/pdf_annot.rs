@@ -3409,7 +3409,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
             }
             let signed_file = sign_document(&file, signer.as_ref(), &opts)
                 .map_err(|err| ScriptError::error(format!("signing failed: {err}")))?;
-            this.doc.borrow_mut().replace_file(signed_file);
+            this.doc.borrow_mut().replace_signed_file(signed_file);
             Ok(Value::Bool(true))
         })
         .method("clearSignature", 0, |this, _, _| {

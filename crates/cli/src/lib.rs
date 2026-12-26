@@ -2344,11 +2344,21 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "expected imported FDF field value, got: {show_form_out}"
         );
 
-        // Attach file + embed Factur-X invoice + set portfolio layout (`attach` and `info`).
+        // Attach file + set portfolio layout, and embed Factur-X invoice on a PDF/A-3b-clean PDF (`attach` and `info`).
         let invoice_xml = tmp.file("factur-x.xml");
         let note_file = tmp.file("notes.txt");
+        let attached_pdf = tmp.file("attached.pdf");
+        let invoice_src_txt = tmp.file("invoice_src.txt");
+        let invoice_src_pdf = tmp.file("invoice_src.pdf");
         let portfolio_pdf = tmp.file("portfolio.pdf");
         fs::write(&note_file, "Portfolio attachment payload").expect("write note");
+        fs::write(
+            &invoice_src_txt,
+            "%%MediaBox 0 0 120 80\n0.2 0.3 0.4 rg 10 10 50 40 re f\n",
+        )
+        .expect("write invoice src");
+        let (code, _, err) = exec(&["create", "-o", &invoice_src_pdf, &invoice_src_txt]);
+        assert_eq!(code, EXIT_OK, "create invoice_src stderr: {err}");
         fs::write(
             &invoice_xml,
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -2364,10 +2374,21 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         )
         .expect("write invoice xml");
 
-        let (code, attach_out, err) = exec(&[
+        let (code, _, err) = exec(&[
             "attach",
             "--add",
             &note_file,
+            "--portfolio",
+            "tile",
+            "-o",
+            &attached_pdf,
+            "--json",
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "attach --add stderr: {err}");
+
+        let (code, attach_out, err) = exec(&[
+            "attach",
             "--embed-invoice",
             &invoice_xml,
             "--portfolio",
@@ -2375,7 +2396,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "-o",
             &portfolio_pdf,
             "--json",
-            &pdf,
+            &invoice_src_pdf,
         ]);
         assert_eq!(code, EXIT_OK, "attach stderr: {err}");
         let att_j: Value = serde_json::from_str(&attach_out).expect("attach json");
