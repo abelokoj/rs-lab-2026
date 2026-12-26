@@ -272,11 +272,30 @@ jobs:
           mkdir -p target/parity /tmp/verapdf-unpack
           curl -fsSL https://software.verapdf.org/rel/verapdf-installer.zip -o /tmp/verapdf-installer.zip
           unzip -qo /tmp/verapdf-installer.zip -d /tmp/verapdf-unpack
-          AUTO_XML=$(find /tmp/verapdf-unpack -name 'auto-install.xml' | head -n 1)
           INSTALLER_JAR=$(find /tmp/verapdf-unpack -name 'verapdf-izpack-installer-*.jar' | head -n 1)
-          test -n "$AUTO_XML" && test -n "$INSTALLER_JAR"
-          sed -i 's|<installpath>.*</installpath>|<installpath>/tmp/verapdf</installpath>|' "$AUTO_XML"
-          java -jar "$INSTALLER_JAR" "$AUTO_XML"
+          if [ -z "$INSTALLER_JAR" ]; then
+            echo "verapdf installer jar not found in archive" >&2
+            exit 1
+          fi
+          cat << 'EOF' > /tmp/verapdf-auto-install.xml
+          <?xml version="1.0" encoding="UTF-8" standalone="no"?>
+          <AutomatedInstallation langpack="eng">
+              <com.izforge.izpack.panels.htmlhello.HTMLHelloPanel id="welcome"/>
+              <com.izforge.izpack.panels.target.TargetPanel id="install_dir">
+                  <installpath>/tmp/verapdf</installpath>
+              </com.izforge.izpack.panels.target.TargetPanel>
+              <com.izforge.izpack.panels.packs.PacksPanel id="sdk_pack_select">
+                  <pack index="0" name="veraPDF GUI" selected="false"/>
+                  <pack index="1" name="veraPDF CLI" selected="true"/>
+                  <pack index="2" name="veraPDF Documentation" selected="false"/>
+                  <pack index="3" name="veraPDF Sample Plugins" selected="false"/>
+              </com.izforge.izpack.panels.packs.PacksPanel>
+              <com.izforge.izpack.panels.install.InstallPanel id="install"/>
+              <com.izforge.izpack.panels.finish.FinishPanel id="finish"/>
+          </AutomatedInstallation>
+          EOF
+          java -jar "$INSTALLER_JAR" /tmp/verapdf-auto-install.xml
+          /tmp/verapdf/verapdf --version
           cat << 'EOF' > target/parity/sample_src.txt
           %%MediaBox 0 0 612 792
           0.15 0.35 0.65 rg

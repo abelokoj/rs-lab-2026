@@ -984,6 +984,7 @@ fn defined_name(head: &str) -> Option<&str> {
 /// # Errors
 ///
 /// Returns one message for each unfinished or unexplained row.
+#[cfg(test)]
 pub(crate) fn check(rows: &[Row], phase: u8) -> Result<(), Vec<String>> {
     check_inner(rows, phase, None)
 }

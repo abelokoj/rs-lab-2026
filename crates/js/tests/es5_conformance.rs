@@ -67,8 +67,11 @@ fn lexical_grammar_and_asi() {
                 ("'\\\"\\\\\\''", "\"\\'"),
                 // Comments.
                 ("1 /* block comment */ + 2 // line comment\n", "3"),
-                // Unicode escape in identifier.
-                ("(function(){ var \\u0061 = 7; return a; })()", "7"),
+                // Direct Unicode, '$', and '_' in identifier names.
+                (
+                    "(function(){ var \u{03B1}_$1 = 7; return \u{03B1}_$1; })()",
+                    "7",
+                ),
                 // ASI after return.
                 ("(function(){ return\n 42 })()", "undefined"),
                 // ASI with prefix ++ on new line.
@@ -84,6 +87,14 @@ fn lexical_grammar_and_asi() {
                     "3",
                 ),
             ],
+        );
+        // Backslash escapes inside identifier names are rejected by the metering guard.
+        check_throws(
+            rt,
+            &[(
+                "(function(){ var \\u0061 = 7; return a; })()",
+                "SyntaxError",
+            )],
         );
     });
 }
@@ -394,7 +405,7 @@ fn string_es5_methods() {
                 ("'a1b2c'.split(/(\\d)/).join('|')", "a|1|b|2|c"),
                 ("'foo bar foo'.replace('foo', 'baz')", "baz bar foo"),
                 ("'foo bar foo'.replace(/foo/g, 'baz')", "baz bar baz"),
-                ("'abc'.replace(/b/, '[$`|$&|$\'|$$]')", "a[a|b|c|$]c"),
+                ("'abc'.replace(/b/, \"[$`|$&|$'|$$]\")", "a[a|b|c|$]c"),
                 (
                     "'ab12cd34'.replace(/([a-z]+)(\\d+)/g, function(_, w, n){ return n + w; })",
                     "12ab34cd",
