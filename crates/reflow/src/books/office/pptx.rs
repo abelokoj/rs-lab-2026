@@ -1782,6 +1782,26 @@ fn lookup_placeholder<'a>(ctx: &'a ShapeCtx<'_>, key: &PhKey) -> Option<&'a Plac
     })
 }
 
+fn default_placeholder_rect(kind: &str) -> RectPt {
+    let (x, y, w, h) = match kind {
+        "title" | "ctrTitle" => (36.0, 24.0, 648.0, 90.0),
+        "subTitle" => (72.0, 132.0, 576.0, 84.0),
+        "dt" => (36.0, 500.0, 160.0, 28.0),
+        "ftr" => (220.0, 500.0, 280.0, 28.0),
+        "sldNum" => (524.0, 500.0, 160.0, 28.0),
+        _ => (36.0, 126.0, 648.0, 360.0),
+    };
+    RectPt {
+        x,
+        y,
+        w,
+        h,
+        rot_deg: 0.0,
+        flip_h: false,
+        flip_v: false,
+    }
+}
+
 fn resolve_shape_rect(shape: Node<'_>, ctx: &ShapeCtx<'_>, xform: Transform) -> Option<RectPt> {
     if let Some(sp_pr) = shape.child("spPr")
         && let Some(r) = read_xfrm(sp_pr)
@@ -1792,7 +1812,11 @@ fn resolve_shape_rect(shape: Node<'_>, ctx: &ShapeCtx<'_>, xform: Transform) -> 
         return Some(xform.map_rect(r));
     }
     let key = placeholder_key(shape)?;
-    lookup_placeholder(ctx, &key)?.rect
+    Some(
+        lookup_placeholder(ctx, &key)
+            .and_then(|ph| ph.rect)
+            .unwrap_or_else(|| xform.map_rect(default_placeholder_rect(&key.kind))),
+    )
 }
 
 fn apply_rect_css(css: &mut Css, rect: RectPt) {
